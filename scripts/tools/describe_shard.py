@@ -8,7 +8,7 @@ from pydantic_settings import CliApp
 
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import FingerprintConfig, GraphConfig
-from scripts.pipeline.prepare import STEREO_MARKS, describe_smiles
+from enveda_casmi.data.structures import STEREO_MARKS, describe_smiles
 
 SMILES = "smiles.parquet"
 SETTINGS = "settings.json"

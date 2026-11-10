@@ -24,12 +24,6 @@ def chosen_nll(
     return (totals.log() - shifted[firsts]).log1p().mean()
 
 
-def first_choice_loss(scores: torch.Tensor) -> torch.Tensor:
-    return F.cross_entropy(
-        scores.float(), scores.new_zeros(len(scores), dtype=torch.long)
-    )
-
-
 def rewired(bonds: torch.Tensor) -> torch.Tensor:
     size = bonds.shape[1]
     rows = torch.arange(len(bonds), device=bonds.device)

@@ -210,8 +210,8 @@ def search(
 
 
 def coconut_leaders(config) -> pl.DataFrame:
-    from scripts.pipeline.prepare import store_dir, store_parts
-    from scripts.pipeline.pretrain import coconut_smiles, labelled_keys
+    from enveda_casmi.data.sources import coconut_smiles, labelled_keys
+    from enveda_casmi.data.structures import store_parts
 
     inputs = (
         pl.Series("smiles", coconut_smiles(config), dtype=pl.String)
@@ -219,7 +219,7 @@ def coconut_leaders(config) -> pl.DataFrame:
         .with_row_index("index")
         .with_columns(first=pl.col("smiles").hash(0), second=pl.col("smiles").hash(1))
     )
-    store = store_dir(config)
+    store = config.described_dir
     found = []
     for part in tqdm(store_parts(store), desc="COCONUT in store"):
         path = store / part["name"]

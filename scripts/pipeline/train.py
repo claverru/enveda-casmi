@@ -1,18 +1,17 @@
 import pytorch_lightning as L
-from pydantic import ConfigDict, Field
+from pydantic import Field
 from pytorch_lightning.callbacks import ModelCheckpoint
 
+from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
 from enveda_casmi.training.lightning import MoleculeDataModule, MoleculeModule
 from enveda_casmi.training.runs import keep_metrics, run_trainer, write_run
 
 
 class TrainOptions(ConfigOptions):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "description": "Train the YAML's folds into a fresh named run; a dotted "
-            "flag overrides that field of the YAML"
-        }
+    model_config = describe(
+        "Train the YAML's folds into a fresh named run; a dotted "
+        "flag overrides that field of the YAML"
     )
 
     run_id: str = Field(description="Run name under the output root")

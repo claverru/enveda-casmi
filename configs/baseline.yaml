@@ -92,14 +92,10 @@ pretraining:
   pubchem_molecules: 124859499
 
 encoder_pretraining:
-  objective: replaced
   epochs: 1
   batch_size: 512
   learning_rate: 0.0004
   warmup_steps: 4096
   pass_decay: 0.5
   replace_fraction: 0.185
-  mask_fraction: 0.3
   donor_window: 8
-  generator_dim: 64
-  generator_layers: 2

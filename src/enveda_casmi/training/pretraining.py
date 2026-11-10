@@ -1,6 +1,3 @@
-from pathlib import Path
-
-import pytorch_lightning as L
 import torch
 
 from enveda_casmi.config import ExperimentConfig
@@ -12,7 +9,9 @@ from enveda_casmi.training.losses import graph_losses
 from enveda_casmi.training.runs import (
     LOG_STEPS,
     RECOMPILE_LIMIT,
-    clip_gradients,
+    ClippedModule,
+    save_pass,
+    step_schedule,
     warmed_pass_decay,
 )
 
@@ -41,7 +40,7 @@ def pretraining_losses(
     return losses, sum(losses.values())
 
 
-class DecoderPretraining(L.LightningModule):
+class DecoderPretraining(ClippedModule):
     def __init__(self, config: dict):
         super().__init__()
         self.save_hyperparameters()
@@ -87,12 +86,7 @@ class DecoderPretraining(L.LightningModule):
         return total
 
     def on_train_epoch_end(self) -> None:
-        directory = Path(self.trainer.default_root_dir)
-        self.trainer.save_checkpoint(directory / "checkpoints" / "last.ckpt")
-        torch.save(
-            self.decoder_state(),
-            directory / f"decoder-pass-{self.current_epoch + 1}.pt",
-        )
+        save_pass(self.trainer, self.decoder_state(), "decoder")
 
     def configure_optimizers(self):
         parameters = [
@@ -112,15 +106,7 @@ class DecoderPretraining(L.LightningModule):
             self.trainer.estimated_stepping_batches // self.trainer.max_epochs,
             self.config.pretraining.pass_decay,
         )
-        return {
-            "optimizer": optimizer,
-            "lr_scheduler": {"scheduler": scheduler, "interval": "step"},
-        }
-
-    def configure_gradient_clipping(
-        self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
-    ) -> None:
-        clip_gradients(optimizer, gradient_clip_val)
+        return step_schedule(optimizer, scheduler)
 
     def decoder_state(self) -> dict:
         return {

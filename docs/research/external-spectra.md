@@ -25,7 +25,7 @@ from spectra per kB in sampled ranges times the file size. The overlap check dow
 Key: the competition metric key (`enveda_casmi.chemistry.metric_key`: no stereo, RDKit canonical tautomer, InChIKey
 first block) of every train `normalized_smiles` (274,195 keys) and every external SMILES. A structure is ours when
 its key matches a train metric key or `inchikey14`. "Passing" means our structure-cache filter (`describe` in
-`scripts/pipeline/prepare.py`: ≤80 heavy atoms, C/N/O/F/P/S/Cl/Br/I, no isotopes, radicals or charges except
+`src/enveda_casmi/data/structures.py`: ≤80 heavy atoms, C/N/O/F/P/S/Cl/Br/I, no isotopes, radicals or charges except
 isocyanide, one fragment, kekulizable). From `train.parquet` only `normalized_smiles`, `inchikey14`, `ingest_lib` and
 `instrument_type` were read. Work files: `data/external/overlap-check/` (git-ignored; `work/library_keys.parquet` has
 one row per external spectrum with its key and filter status).

@@ -1,17 +1,16 @@
 import torch
-from pydantic import ConfigDict, Field
+from pydantic import Field
 
+from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.training.lightning import MoleculeDataModule, MoleculeModule
 
 
 class RefreshOptions(ConfigOptions):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "description": "Embed every training spectrum with a checkpoint's encoder "
-            "and save a checkpoint whose live neighbour table is complete"
-        }
+    model_config = describe(
+        "Embed every training spectrum with a checkpoint's encoder "
+        "and save a checkpoint whose live neighbour table is complete"
     )
 
     checkpoint: str = Field(description="Checkpoint to read")

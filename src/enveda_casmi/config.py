@@ -19,6 +19,8 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from enveda_casmi.cli import describe
+
 Fold = Annotated[StrictInt, Field(ge=0)]
 PositiveInt = Annotated[int, Field(gt=0)]
 PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -135,31 +137,13 @@ class PretrainingConfig(ConfigModel):
 
 
 class EncoderPretrainingConfig(ConfigModel):
-    objective: Literal[
-        "replaced",
-        "generator",
-        "masked",
-        "latent",
-        "rescan",
-        "intensity",
-        "heldout",
-        "samerun",
-        "dino",
-        "mixed",
-        "sinkhorn",
-        "gauge",
-        "graded",
-    ]
     epochs: PositiveInt
     batch_size: PositiveInt
     learning_rate: PositiveFloat
     warmup_steps: PositiveInt
     pass_decay: Annotated[float, Field(gt=0, le=1)]
     replace_fraction: Annotated[float, Field(gt=0, lt=1)]
-    mask_fraction: Annotated[float, Field(gt=0, lt=1)]
     donor_window: PositiveInt
-    generator_dim: PositiveInt
-    generator_layers: PositiveInt
 
 
 class ExperimentConfig(ConfigModel):
@@ -182,12 +166,30 @@ class ExperimentConfig(ConfigModel):
         return self.paths.data_root / "raw"
 
     @property
-    def structures_dir(self) -> Path:
-        settings = {
+    def structure_settings(self) -> dict:
+        return {
             "fingerprint": self.fingerprint.model_dump(),
             "graph": self.graph.model_dump(),
         }
-        return self.prepared_root / f"structures-{settings_hash(settings)}"
+
+    @property
+    def pretraining_settings(self) -> dict:
+        return self.structure_settings | {
+            "pubchem_molecules": self.pretraining.pubchem_molecules,
+            "seed": self.seed,
+        }
+
+    @property
+    def structures_dir(self) -> Path:
+        return (
+            self.prepared_root / f"structures-{settings_hash(self.structure_settings)}"
+        )
+
+    @property
+    def described_dir(self) -> Path:
+        return (
+            self.prepared_root / f"described-{settings_hash(self.structure_settings)}"
+        )
 
     @property
     def spectra_dir(self) -> Path:
@@ -198,13 +200,8 @@ class ExperimentConfig(ConfigModel):
 
     @property
     def pretraining_dir(self) -> Path:
-        settings = {
-            "fingerprint": self.fingerprint.model_dump(),
-            "graph": self.graph.model_dump(),
-            "pubchem_molecules": self.pretraining.pubchem_molecules,
-            "seed": self.seed,
-        }
-        return self.prepared_root / f"pretraining-{settings_hash(settings)}"
+        name = f"pretraining-{settings_hash(self.pretraining_settings)}"
+        return self.prepared_root / name
 
     @property
     def prepared_root(self) -> Path:
@@ -263,12 +260,10 @@ def parse_experiment_arguments[T: BaseModel](options: type[T]) -> tuple[T, dict]
 
 
 class ConfigOptions(BaseModel):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "description": "Print the effective experiment configuration. A dotted "
-            "flag overrides that field of the YAML; the defaults and required marks "
-            "shown are the schema's, not the YAML's"
-        }
+    model_config = describe(
+        "Print the effective experiment configuration. A dotted "
+        "flag overrides that field of the YAML; the defaults and required marks "
+        "shown are the schema's, not the YAML's"
     )
 
     config: CliPositionalArg[Path] = Field(description="Experiment YAML file")

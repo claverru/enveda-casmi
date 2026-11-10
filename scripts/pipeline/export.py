@@ -1,7 +1,5 @@
 import json
 import shutil
-import subprocess
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,7 +9,7 @@ from pydantic import Field
 from pydantic_settings import CliApp
 
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.kaggle import KAGGLE_PLATFORM, KAGGLE_PYTHON, OFFLINE_WHEELS
+from enveda_casmi.kaggle import copy_package, download_wheels
 from enveda_casmi.provenance import git_revision, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,34 +17,8 @@ MODEL = "model.pt"
 PREFIX = "model."
 
 
-def download_wheels(directory: Path) -> None:
-    directory.mkdir()
-    subprocess.run(
-        [
-            "uvx",
-            "pip",
-            "download",
-            "--no-deps",
-            "--only-binary",
-            ":all:",
-            "--python-version",
-            KAGGLE_PYTHON,
-            "--platform",
-            KAGGLE_PLATFORM,
-            "--dest",
-            str(directory),
-            *OFFLINE_WHEELS,
-        ],
-        check=True,
-        stdout=sys.stderr,
-    )
-
-
 def copy_code(directory: Path) -> None:
-    ignore = shutil.ignore_patterns("__pycache__", "*.egg-info")
-    shutil.copytree(
-        ROOT / "src" / "enveda_casmi", directory / "enveda_casmi", ignore=ignore
-    )
+    copy_package(directory)
     pipeline = directory / "scripts" / "pipeline"
     pipeline.mkdir(parents=True)
     for name in ("__init__.py", "predict.py"):

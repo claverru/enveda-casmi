@@ -3,21 +3,20 @@ from pathlib import Path
 
 import h5py
 import numpy as np
-from pydantic import ConfigDict, Field
+from pydantic import Field
 from tqdm import tqdm
 
+from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
 
 BLOCK = 81_938
 
 
 class GemsOptions(ConfigOptions):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "description": "Convert a GeMS HDF5 file of unlabelled spectra into "
-            "memory-mapped peak arrays for encoder pretraining, keeping the strongest "
-            "peaks up to the precursor plus the margin, as the labelled spectra cache does"
-        }
+    model_config = describe(
+        "Convert a GeMS HDF5 file of unlabelled spectra into "
+        "memory-mapped peak arrays for encoder pretraining, keeping the strongest "
+        "peaks up to the precursor plus the margin, as the labelled spectra cache does"
     )
 
     source: Path = Field(description="GeMS HDF5 file")

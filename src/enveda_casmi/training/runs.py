@@ -47,21 +47,35 @@ def warmed_pass_decay(
     )
 
 
-def scheduled(
-    optimizer: torch.optim.Optimizer, trainer: L.Trainer, warmup_fraction: float
+def step_schedule(
+    optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler.LRScheduler
 ) -> dict:
-    scheduler = cosine_schedule(
-        optimizer, int(trainer.estimated_stepping_batches), warmup_fraction
-    )
     return {
         "optimizer": optimizer,
         "lr_scheduler": {"scheduler": scheduler, "interval": "step"},
     }
 
 
-def clip_gradients(optimizer: torch.optim.Optimizer, value: float) -> None:
-    parameters = [p for group in optimizer.param_groups for p in group["params"]]
-    torch.nn.utils.clip_grad_norm_(parameters, value)
+def configure_compiler() -> None:
+    torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
+    torch._dynamo.config.specialize_float = True
+    torch.fx.experimental._config.use_duck_shape = False
+    torch._inductor.config.shape_padding = False
+    torch._inductor.config.triton.coalesce_tiling_analysis = False
+
+
+class ClippedModule(L.LightningModule):
+    def configure_gradient_clipping(
+        self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
+    ) -> None:
+        parameters = [p for group in optimizer.param_groups for p in group["params"]]
+        torch.nn.utils.clip_grad_norm_(parameters, gradient_clip_val)
+
+
+def save_pass(trainer: L.Trainer, state: dict, name: str) -> None:
+    directory = Path(trainer.default_root_dir)
+    trainer.save_checkpoint(directory / "checkpoints" / "last.ckpt")
+    torch.save(state, directory / f"{name}-pass-{trainer.current_epoch + 1}.pt")
 
 
 def write_run(

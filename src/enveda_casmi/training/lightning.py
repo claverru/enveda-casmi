@@ -29,12 +29,14 @@ from enveda_casmi.inference.generation import (
 )
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.modeling.model import MoleculeModel
+from enveda_casmi.modeling.tokens import ConditionedTokens
 from enveda_casmi.training.losses import chosen_nll, graph_losses
 from enveda_casmi.training.runs import (
     LOG_STEPS,
-    RECOMPILE_LIMIT,
-    clip_gradients,
-    scheduled,
+    ClippedModule,
+    configure_compiler,
+    cosine_schedule,
+    step_schedule,
 )
 
 NATURAL_PRODUCT_LIBRARY = "enveda-np-examples"
@@ -100,6 +102,10 @@ def fold_rows(config: ExperimentConfig, fold: int) -> tuple[pl.DataFrame, pl.Dat
     ).filter(listed).sort("row")
 
 
+def row_mean(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    return (values * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1)
+
+
 def token_auc(scores: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     above = scores.unsqueeze(2) > scores.unsqueeze(1)
     ties = scores.unsqueeze(2) == scores.unsqueeze(1)
@@ -110,6 +116,21 @@ def token_auc(scores: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 
 def answer_rank(guesses: list[Candidate], answer: str) -> float:
     return reciprocal_rank([item.key for item in guesses], answer)
+
+
+def formula_rank(formulas: np.ndarray, truth: np.ndarray) -> int:
+    matches = np.flatnonzero((formulas == truth).all(axis=1))
+    return int(matches[0]) if len(matches) else -1
+
+
+def formula_fields(precision: float, bit_metrics: dict, rank: int) -> dict:
+    return {
+        "bit_precision": precision,
+        **bit_metrics,
+        "formula_top1": rank == 0,
+        "formula_top5": 0 <= rank < FORMULA_LIST,
+        "formula_listed": rank >= 0,
+    }
 
 
 class MoleculeDataModule(L.LightningDataModule):
@@ -142,7 +163,7 @@ class MoleculeDataModule(L.LightningDataModule):
         return data_loader(self.validation_set, self.config, training=False)
 
 
-class MoleculeModule(L.LightningModule):
+class MoleculeModule(ClippedModule):
     def __init__(self, config: dict):
         super().__init__()
         self.save_hyperparameters()
@@ -151,11 +172,7 @@ class MoleculeModule(L.LightningModule):
         self.validation_rows = []
 
     def setup(self, stage: str) -> None:
-        torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
-        torch._dynamo.config.specialize_float = True
-        torch.fx.experimental._config.use_duck_shape = False
-        torch._inductor.config.shape_padding = False
-        torch._inductor.config.triton.coalesce_tiling_analysis = False
+        configure_compiler()
         if not self.config.trainer.encoder_only:
             denoiser = self.model.denoiser
             denoiser.forward = torch.compile(denoiser.forward, dynamic=True)
@@ -245,22 +262,16 @@ class MoleculeModule(L.LightningModule):
             "bit_recall": hits.sum(dim=1) / on_bits,
             "rare_recall": (hits * rare[chosen]).sum(dim=1) / rare_bits.clamp(min=1),
             "rare_bits": rare_bits,
-            "strength_true": (strengths * hits).sum(dim=1)
-            / hits.sum(dim=1).clamp(min=1),
-            "strength_false": (strengths * (1 - hits)).sum(dim=1)
-            / (1 - hits).sum(dim=1).clamp(min=1),
-            "gate_true": (gates * chosen_true).sum(dim=1)
-            / chosen_true.sum(dim=1).clamp(min=1),
-            "gate_false": (gates * chosen_false).sum(dim=1)
-            / chosen_false.sum(dim=1).clamp(min=1),
+            "strength_true": row_mean(strengths, hits),
+            "strength_false": row_mean(strengths, 1 - hits),
+            "gate_true": row_mean(gates, chosen_true),
+            "gate_false": row_mean(gates, chosen_false),
             "gate_auc": token_auc(gates, chosen_true),
             "strength_auc": token_auc(
                 probabilities.gather(1, tokens.chosen), chosen_true
             ),
-            "false_closed": (closed * chosen_false).sum(dim=1)
-            / chosen_false.sum(dim=1).clamp(min=1),
-            "true_closed": (closed * chosen_true).sum(dim=1)
-            / chosen_true.sum(dim=1).clamp(min=1),
+            "false_closed": row_mean(closed, chosen_false),
+            "true_closed": row_mean(closed, chosen_true),
             "mass_ratio": probabilities.sum(dim=1) / on_bits,
             "true_mass": (probabilities * fingerprints).sum(dim=1) / on_bits,
         }
@@ -289,17 +300,10 @@ class MoleculeModule(L.LightningModule):
         for group, truth, result, precision, extra in zip(
             groups, truths, results, precisions, bit_metrics, strict=True
         ):
-            matches = np.flatnonzero((result.formulas == truth).all(axis=1))
-            rank = int(matches[0]) if len(matches) else -1
-            structure = int(dataset.group_structures[group])
-            answer = keys[structure]
-            offsets = dataset.graphs.atom_offsets
+            answer = keys[int(dataset.group_structures[group])]
             self.validation_rows.append(
                 {
-                    "library": dataset.group_libraries[group],
-                    "structure": structure,
-                    "nearest": self.trainer.datamodule.nearest[structure],
-                    "atoms": int(offsets[structure + 1] - offsets[structure]),
+                    **self.molecule_fields(dataset, group),
                     "reciprocal_rank": answer_rank(
                         rank_by_count(result.candidates, generation.guesses), answer
                     ),
@@ -315,19 +319,32 @@ class MoleculeModule(L.LightningModule):
                         )
                         for source in SOURCES
                     },
-                    "bit_precision": precision,
-                    **extra,
-                    "formula_top1": rank == 0,
-                    "formula_top5": 0 <= rank < FORMULA_LIST,
-                    "formula_listed": rank >= 0,
+                    **formula_fields(
+                        precision, extra, formula_rank(result.formulas, truth)
+                    ),
                     "samples": result.samples,
                     "valid": result.valid,
                     "matched": result.matched,
                 }
             )
 
+    def molecule_fields(self, dataset: MoleculeDataset, group: int) -> dict:
+        structure = int(dataset.group_structures[group])
+        offsets = dataset.graphs.atom_offsets
+        return {
+            "library": dataset.group_libraries[group],
+            "structure": structure,
+            "nearest": self.trainer.datamodule.nearest[structure],
+            "atoms": int(offsets[structure + 1] - offsets[structure]),
+        }
+
     def encoder_rows(
-        self, batch: dict, tokens, dataset, precisions: list, bit_metrics: list
+        self,
+        batch: dict,
+        tokens: ConditionedTokens,
+        dataset: MoleculeDataset,
+        precisions: list,
+        bit_metrics: list,
     ) -> None:
         means, log_variances = self.model.predict_formula(tokens)
         means = means.float().cpu().numpy()
@@ -335,7 +352,6 @@ class MoleculeModule(L.LightningModule):
         masses = batch["neutral_masses"].tolist()
         truths = batch["formulas"].cpu().numpy()
         votes = tokens.votes
-        offsets = dataset.graphs.atom_offsets
         for index, group in enumerate(batch["groups"].tolist()):
             formulas, _ = ranked_formulas(
                 means[index],
@@ -344,20 +360,14 @@ class MoleculeModule(L.LightningModule):
                 self.config.generation.mass_tolerance_ppm,
                 None if votes is None else votes[index],
             )
-            matches = np.flatnonzero((formulas == truths[index]).all(axis=1))
-            rank = int(matches[0]) if len(matches) else -1
-            structure = int(dataset.group_structures[group])
             self.validation_rows.append(
                 {
-                    "library": dataset.group_libraries[group],
-                    "structure": structure,
-                    "nearest": self.trainer.datamodule.nearest[structure],
-                    "atoms": int(offsets[structure + 1] - offsets[structure]),
-                    "bit_precision": precisions[index],
-                    **bit_metrics[index],
-                    "formula_top1": rank == 0,
-                    "formula_top5": 0 <= rank < FORMULA_LIST,
-                    "formula_listed": rank >= 0,
+                    **self.molecule_fields(dataset, group),
+                    **formula_fields(
+                        precisions[index],
+                        bit_metrics[index],
+                        formula_rank(formulas, truths[index]),
+                    ),
                 }
             )
 
@@ -445,11 +455,6 @@ class MoleculeModule(L.LightningModule):
             self.log("val/mrr25_np", natural["reciprocal_rank"].mean())
             self.log("val/formula_top1_np", natural["formula_top1"].mean())
 
-    def configure_gradient_clipping(
-        self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
-    ) -> None:
-        clip_gradients(optimizer, gradient_clip_val)
-
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
             self.parameters(),
@@ -457,4 +462,9 @@ class MoleculeModule(L.LightningModule):
             weight_decay=self.config.trainer.weight_decay,
             fused=True,
         )
-        return scheduled(optimizer, self.trainer, self.config.trainer.warmup_fraction)
+        scheduler = cosine_schedule(
+            optimizer,
+            int(self.trainer.estimated_stepping_batches),
+            self.config.trainer.warmup_fraction,
+        )
+        return step_schedule(optimizer, scheduler)

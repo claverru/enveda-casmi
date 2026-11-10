@@ -45,17 +45,9 @@ class SpectrumBackbone(nn.Module):
         return (context + self.adduct(batch["adducts"])).unsqueeze(1)
 
     def backbone_tokens(
-        self,
-        batch: dict,
-        hidden: torch.Tensor | None = None,
-        blank: torch.Tensor | None = None,
-        quiet: torch.Tensor | None = None,
-        hush: torch.Tensor | None = None,
+        self, batch: dict
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        context = self.spectrum_context(batch)
-        peaks, padding, strengths = self.peaks(
-            batch, context, hidden, blank, quiet, hush
-        )
+        peaks, padding, strengths = self.peaks(batch, self.spectrum_context(batch))
         return peaks, padding, strengths, peaks[:, 0]
 
 

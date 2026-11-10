@@ -40,7 +40,7 @@ unchanged):
   (hundreds of tautomers, up to the 1,000 limit) take 67% of the time and the slowest 10% take 95%. RDKit's source at
   `Release_2026_03_3` leaves no exact shortcut inside canonicalisation; its parameters change results when the limits
   are hit.
-- `prepare.describe` now parses once and rejects charged, radical, isotope, H-atom and non-kekulizable inputs before
+- `prepare.describe` (now `enveda_casmi.data.structures.describe`) parses once and rejects charged, radical, isotope, H-atom and non-kekulizable inputs before
   canonicalising (canonicalisation never changed charge or radical state on 8,668 such molecules; the `[C-]#[NH+]`
   zwitterion, which becomes HCN, is kept), and `describe_smiles` describes each stereo-free SMILES once.
   `describe_shard.py` groups rows by the hash of that stereo-free SMILES so duplicates share a shard. Stereo variants

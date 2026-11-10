@@ -17,9 +17,14 @@ supervised training, (3) the joint fine-tune with the pretrained decoder. Stage 
 
 ## Task: replaced-peak detection (ELECTRA style)
 
-`ReplacedPeakModule` (`src/enveda_casmi/training/encoder_pretraining.py`) trains `SpectrumBackbone` (the peak
+`EncoderPretrainingModule` (`src/enveda_casmi/training/encoder_pretraining.py`) trains `SpectrumBackbone` (the peak
 transformer, context MLP and adduct embedding, shared by name with `SpectrumEncoder`) plus a per-token linear
-detector. Per batch of 512 spectra, 15% of real peaks (`encoder_pretraining.replace_fraction`) get the m/z of a
+detector. It is the only objective in the code since 2026-11-10, with the clean donor draw of
+[Queued after `mixed`](#queued-after-mixed-2026-11-09) (`replace_fraction` .185); the closed objectives below
+(`generator`, `masked`, `latent`, `intensity`, `heldout`, `rescan`, `samerun`, `dino`, `sinkhorn`, `mixed`, `gauge`,
+`graded`), the `encoder_pretraining.objective`, `mask_fraction`, `generator_dim` and `generator_layers` fields and the
+same-run window sampler were removed then; their code is in the last revision before that refactor. The first
+version, described next, drew donor peaks with replacement. Per batch of 512 spectra, 15% of real peaks (`encoder_pretraining.replace_fraction`) get the m/z of a
 random peak from a donor spectrum within 8 positions in precursor order (`donor_window`), only below the spectrum's
 own precursor and at least 10 mDa from the original; intensities and peak count stay, the precursor token is never
 replaced. Loss: binary cross-entropy over real peak tokens. Cosine schedule with 5% warmup, 4e-4.

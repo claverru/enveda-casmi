@@ -2,8 +2,8 @@ import gzip
 import zipfile
 
 import polars as pl
-from pydantic import ConfigDict
 
+from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
 from enveda_casmi.data.dataset import LABELS
 
@@ -14,11 +14,9 @@ PUBCHEM = "pubchem/CID-InChI-Key.gz"
 
 
 class NoveltyOptions(ConfigOptions):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "description": "List structures absent from PubChem and COCONUT, as a "
-            "Class 3 proxy for validation"
-        }
+    model_config = describe(
+        "List structures absent from PubChem and COCONUT, as a "
+        "Class 3 proxy for validation"
     )
 
 

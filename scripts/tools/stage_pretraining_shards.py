@@ -4,17 +4,18 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-from pydantic import ConfigDict, Field
+from pydantic import Field
 
+from enveda_casmi.cli import describe
 from enveda_casmi.config import (
     ConfigOptions,
     ExperimentConfig,
     load_config,
     parse_experiment_arguments,
 )
-from scripts.pipeline.export import download_wheels
-from scripts.pipeline.prepare import smiles_keys, store_dir, stored_keys, unknown
-from scripts.pipeline.pretrain import pretraining_batches
+from enveda_casmi.data.sources import pretraining_batches
+from enveda_casmi.data.structures import smiles_keys, stored_keys, unknown
+from enveda_casmi.kaggle import copy_package, download_wheels
 from scripts.tools.describe_shard import SETTINGS, SMILES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,12 +23,7 @@ KERNEL_CODE = "shard.py"
 SHARD = "shard-{shard:03d}.parquet"
 INPUTS = "inputs.parquet"
 FAST_HOSTS = ("AMD EPYC",)
-CODE = (
-    "scripts/__init__.py",
-    "scripts/pipeline/__init__.py",
-    "scripts/pipeline/prepare.py",
-    "scripts/tools/describe_shard.py",
-)
+CODE = ("scripts/__init__.py", "scripts/tools/describe_shard.py")
 KERNEL = """import os
 import subprocess
 import sys
@@ -73,12 +69,10 @@ subprocess.run(
 
 
 class StageOptions(ConfigOptions):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "description": "Stage this config's pretraining SMILES missing from the "
-            "described store, with code and wheels, as a private Kaggle dataset, with "
-            "one CPU kernel per shard"
-        }
+    model_config = describe(
+        "Stage this config's pretraining SMILES missing from the "
+        "described store, with code and wheels, as a private Kaggle dataset, with "
+        "one CPU kernel per shard"
     )
     output: Path = Field(description="New staging directory")
     shards: int = Field(gt=0, description="Shard count, one Kaggle kernel each")
@@ -94,26 +88,12 @@ class StageOptions(ConfigOptions):
     )
 
 
-def identity(config: ExperimentConfig) -> dict:
-    return {
-        "fingerprint": config.fingerprint.model_dump(),
-        "graph": config.graph.model_dump(),
-        "pubchem_molecules": config.pretraining.pubchem_molecules,
-        "seed": config.seed,
-    }
-
-
 def shard_name(shard: int) -> str:
     return SHARD.format(shard=shard)
 
 
 def write_code(directory: Path, files: tuple[str, ...], owner: str, name: str) -> None:
-    ignore = shutil.ignore_patterns("__pycache__", "*.egg-info")
-    shutil.copytree(
-        ROOT / "src" / "enveda_casmi",
-        directory / "code" / "enveda_casmi",
-        ignore=ignore,
-    )
+    copy_package(directory / "code")
     for file in files:
         (directory / "code" / file).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / file, directory / "code" / file)
@@ -133,7 +113,7 @@ def write_code(directory: Path, files: tuple[str, ...], owner: str, name: str) -
 
 def write_dataset(directory: Path, config: ExperimentConfig, args: StageOptions):
     directory.mkdir(parents=True)
-    known = stored_keys(store_dir(config), public=True)
+    known = stored_keys(config.described_dir, public=True)
     parts = directory.parent / "parts"
     parts.mkdir()
     for number, smiles in enumerate(pretraining_batches(config)):
@@ -158,7 +138,8 @@ def write_dataset(directory: Path, config: ExperimentConfig, args: StageOptions)
     pl.scan_parquet(fresh).sink_parquet(directory / SMILES)
     shutil.rmtree(parts)
     (directory / SETTINGS).write_text(
-        json.dumps(identity(config) | {"shards": args.shards}, indent=2) + "\n"
+        json.dumps(config.pretraining_settings | {"shards": args.shards}, indent=2)
+        + "\n"
     )
     write_code(directory, CODE, args.owner, args.name)
 

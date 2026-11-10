@@ -49,13 +49,7 @@ class LightPeakEncoder(nn.Module):
         torch.backends.mha.set_fastpath_enabled(False)
 
     def forward(
-        self,
-        batch: dict,
-        context: torch.Tensor,
-        hidden: torch.Tensor | None = None,
-        blank: torch.Tensor | None = None,
-        quiet: torch.Tensor | None = None,
-        hush: torch.Tensor | None = None,
+        self, batch: dict, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         precursors = batch["precursors"].unsqueeze(1)
         mzs = torch.cat([precursors, batch["mzs"]], dim=1)
@@ -68,13 +62,7 @@ class LightPeakEncoder(nn.Module):
         )
         losses = precursors - mzs
         masses = self.inputs(torch.cat([encode_mz(mzs), encode_mz(losses)], dim=-1))
-        if hidden is not None:
-            hidden = torch.cat([torch.zeros_like(hidden[:, :1]), hidden], dim=1)
-            masses = torch.where(hidden.unsqueeze(-1), blank.to(masses.dtype), masses)
         signals = self.signals(torch.stack([strengths, strengths.sqrt()], dim=-1))
-        if quiet is not None:
-            quiet = torch.cat([torch.zeros_like(quiet[:, :1]), quiet], dim=1)
-            signals = torch.where(quiet.unsqueeze(-1), hush.to(signals.dtype), signals)
         padding = mzs == 0
         tokens = masses + signals + context
         for layer in self.layers.layers:

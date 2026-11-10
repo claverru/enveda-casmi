@@ -61,10 +61,7 @@ class OnBits:
     def __getitem__(self, structures: np.ndarray) -> np.ndarray:
         starts = self.offsets[structures]
         sizes = self.offsets[structures + 1] - starts
-        ends = np.cumsum(sizes)
-        positions = np.repeat(starts - ends + sizes, sizes) + np.arange(
-            int(sizes.sum())
-        )
+        positions = run_positions(starts, sizes)
         dense = np.zeros((len(structures), self.width * 8), dtype=np.uint8)
         dense[np.repeat(np.arange(len(structures)), sizes), self.indices[positions]] = 1
         return np.packbits(dense, axis=1)

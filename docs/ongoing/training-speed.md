@@ -62,7 +62,7 @@ baseline epoch was about 11 minutes: 2,286 training steps at 166 ms (about 380 s
 | Recompile fixes: `use_duck_shape = False`, contiguous padding from `SpectrumEncoder.assemble`, memory average computed in `load_structures`, `shape_padding = False` | 14 recompiles to 8, all one-time; compile cost about 3.5 minutes per run, so it pays off from the first 5-epoch run |
 | `coalesce_tiling_analysis = False` | Works around an inductor assertion (`get_pw_red_splits`) when compiling the whole loss |
 | Validation losses stay eager | Compiling them under inference mode hit a dynamo guard bug (dispatch-key mismatch on the NumPy formula votes) |
-| Fused AdamW with `clip_gradients` (shared with pretraining) | About 1% here, since the step is GPU-bound |
+| Fused AdamW with gradient clipping in `ClippedModule` (`training/runs.py`, shared with pretraining) | About 1% here, since the step is GPU-bound |
 | `generation.sample_batch` 128 to 512 | Validation sampling about 18% faster on small and medium molecules, none on the largest batch; peak 7.8 GiB there |
 
 Parity: same-seed losses over steps 100-600 match within run-to-run noise. Two eager baselines differ by .0065 in
