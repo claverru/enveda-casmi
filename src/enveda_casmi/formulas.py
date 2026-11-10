@@ -1,0 +1,66 @@
+from functools import cache
+
+import numpy as np
+
+EXACT_MASSES = np.array(
+    [
+        1.00782503207,
+        12.0,
+        14.0030740048,
+        15.99491461956,
+        18.99840322,
+        30.97376163,
+        31.972071,
+        34.96885268,
+        78.9183371,
+        126.904473,
+    ]
+)
+HETERO_LIMITS = (16, 40, 9, 3, 4, 6, 3, 3)
+MAX_MASS = 1300.0
+MAX_CARBONS = 110
+FORMULA_SCALE = 10.0
+
+
+@cache
+def hetero_table() -> tuple[np.ndarray, np.ndarray]:
+    grids = np.meshgrid(
+        *[np.arange(limit + 1, dtype=np.int16) for limit in HETERO_LIMITS],
+        indexing="ij",
+    )
+    counts = np.stack([grid.ravel() for grid in grids], axis=1)
+    masses = counts @ EXACT_MASSES[2:]
+    keep = np.flatnonzero(masses <= MAX_MASS)
+    order = keep[np.argsort(masses[keep])]
+    return masses[order], counts[order]
+
+
+@cache
+def carbon_hydrogen_table() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    carbons = np.arange(1, MAX_CARBONS + 1, dtype=np.int16)
+    pairs = [(c, h) for c in carbons for h in range(2 * c + 20)]
+    counts = np.array(pairs, dtype=np.int16)
+    return counts[:, 0], counts[:, 1], counts @ EXACT_MASSES[[1, 0]]
+
+
+def candidate_formulas(mass: float, tolerance_ppm: float) -> np.ndarray:
+    tolerance = mass * tolerance_ppm * 1e-6
+    masses, hetero = hetero_table()
+    carbons, hydrogens, base = carbon_hydrogen_table()
+    starts = np.searchsorted(masses, mass - tolerance - base)
+    stops = np.searchsorted(masses, mass + tolerance - base, side="right")
+    sizes = stops - starts
+    pairs = np.repeat(np.arange(len(base)), sizes)
+    offsets = np.arange(sizes.sum()) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+    rows = starts[pairs] + offsets
+    formulas = np.column_stack([hydrogens[pairs], carbons[pairs], hetero[rows]])
+    h, c, n, _, f, p, _, cl, br, i = formulas.T.astype(np.int32)
+    unsaturation = 2 * c + 2 + n + p - h - f - cl - br - i
+    return formulas[(unsaturation >= 0) & (unsaturation % 2 == 0)]
+
+
+def formula_scores(
+    formulas: np.ndarray, mean: np.ndarray, log_variance: np.ndarray
+) -> np.ndarray:
+    residual = formulas / FORMULA_SCALE - mean
+    return -0.5 * (residual**2 * np.exp(-log_variance) + log_variance).sum(axis=1)

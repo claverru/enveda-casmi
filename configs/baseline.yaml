@@ -1,0 +1,105 @@
+name: graph-diffusion
+seed: 20261101
+
+paths:
+  data_root: ../data
+  output_root: ../outputs/training
+  frigid_checkpoint: ../data/external/frigid/ckpt/frigid_pretrained_checkpoints/DLM.ckpt
+  frigid_tokenizer: ../data/external/frigid/tokenizer.json
+  frigid_lengths: ../data/external/frigid/lengths.npy
+  coconut: ../data/external/coconut/coconut_csv-11-2026.zip
+  pubchem: ../data/external/pubchem/CID-SMILES.gz
+  decoder_weights: null
+  encoder_weights: null
+  gems: ../data/prepared/gems-a
+
+spectra:
+  max_peaks: 100
+  precursor_margin: 2.0
+  min_peaks: 5
+  max_precursor_error_ppm: 20.0
+
+fingerprint:
+  radius: 2
+  bits: 4096
+
+graph:
+  max_atoms: 80
+
+validation:
+  fold_count: 5
+  folds: [0]
+  libraries:
+    - enveda-np-examples
+    - gnps
+    - riken
+    - massbank
+    - mona
+  held_out: 2048
+  molecules: 512
+
+model:
+  memory_rows: 2539608
+  memory_structures: 268643
+  dim: 256
+  graph_dim: 512
+  edge_dim: 64
+  graph_depth: 5
+  heads: 8
+  dropout: 0.0
+
+diffusion:
+  steps: 50
+  focus_fraction: 0.8
+
+trainer:
+  epochs: 5
+  batch_size: 128
+  learning_rate: 0.0004
+  weight_decay: 0.01
+  valence_weight: 0.1
+  hydrogen_total_weight: 0.001
+  hydrogen_weight: 0.1
+  ring_weight: 4.0
+  formula_weight: 0.01
+  retrieval_weight: 0.025
+  detection_weight: 0.1
+  warmup_fraction: 0.2
+  num_workers: 12
+  precision: bf16-mixed
+  library_weights:
+    enveda-np-examples: 3.0
+    gnps: 3.0
+    riken: 3.0
+    massbank: 3.0
+    mona: 3.0
+
+generation:
+  samples: 64
+  validation_samples: 16
+  sample_batch: 512
+  guesses: 25
+  mass_tolerance_ppm: 10.0
+  formula_temperature: 1.0
+  refine_start: 5
+  frigid_samples: 0
+
+pretraining:
+  epochs: 2
+  learning_rate: 0.0004
+  warmup_steps: 25000
+  pass_decay: 0.5
+  pubchem_molecules: 124859499
+
+encoder_pretraining:
+  objective: replaced
+  epochs: 1
+  batch_size: 512
+  learning_rate: 0.0004
+  warmup_steps: 4096
+  pass_decay: 0.5
+  replace_fraction: 0.185
+  mask_fraction: 0.3
+  donor_window: 8
+  generator_dim: 64
+  generator_layers: 2

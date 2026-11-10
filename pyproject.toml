@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools==84.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enveda-casmi"
+version = "0.1.0"
+description = "Enveda CASMI 2026 molecule identification experiments"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "h5py==3.14.0",
+    "numpy==2.1.3",
+    "polars==1.35.2",
+    "pydantic==2.14.1",
+    "pydantic-settings==2.15.0",
+    "pytorch-lightning==2.6.6",
+    "pyyaml==6.0.3",
+    "rdkit==2026.3.3",
+    "tokenizers==0.23.3",
+    "torch==2.11.0+cu130",
+    "tqdm==4.67.3",
+    "transformers==5.20.2",
+]
+
+[dependency-groups]
+dev = [
+    "ruff==0.16.6",
+    "rust-just==1.58.0",
+]
+notebooks = [
+    "ipykernel==7.2.0a0",
+    "matplotlib==3.10.8",
+]
+tools = [
+    "kaggle==2.0.2",
+    "six==1.17.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["enveda_casmi*"]
+namespaces = false
+
+[tool.uv]
+default-groups = ["dev", "notebooks", "tools"]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+constraint-dependencies = [
+    "anyio==4.15.1",
+    "charset-normalizer==3.4.9",
+    "cuda-bindings==13.0.3",
+    "cuda-pathfinder==1.8.4",
+    "debugpy==1.8.19",
+    "executing==2.2.1",
+    "filelock==4.2.4",
+    "fonttools==4.67.0",
+    "fsspec==2025.12.0",
+    "hf-xet==1.7.0",
+    "huggingface-hub==1.33.0",
+    "ipython==9.9.0",
+    "jupyter-client==8.8.0",
+    "multidict==6.9.1",
+    "platformdirs==4.13.5",
+    "psutil==7.2.1",
+    "python-dateutil==2.9.0.post0",
+    "pyzmq==27.0.2",
+    "rich==13.9.4",
+    "tornado==6.5.7",
+    "wcwidth==0.9.3",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

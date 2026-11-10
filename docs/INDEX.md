@@ -1,0 +1,11 @@
+# Documentation index
+
+| Read when | Document |
+|---|---|
+| Checking rules, deadlines, data columns, the metric, submission format or notebook limits | [Competition metadata](metadata/INDEX.md) |
+| Choosing validation procedures, finding experiment results or checking which run weights still exist | [Validation](validation/INDEX.md) |
+| Checking work in progress | [Ongoing work](ongoing/INDEX.md) |
+| Finding the analyses, design notes and literature reviews behind experiments, with what was adopted | [Research](research/INDEX.md) |
+| Finding ideas that were never run, with the evidence behind them | [Backlog](backlog/INDEX.md) |
+| Finding scripts and their usage guides | [Script index](../scripts/INDEX.md) |
+| Checking official competition information | [Competition page](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra) |
