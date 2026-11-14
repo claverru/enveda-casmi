@@ -8,6 +8,7 @@ from enveda_casmi.training.runs import (
     LOG_STEPS,
     ClippedModule,
     configure_compiler,
+    linear_cooldown,
     save_pass,
     step_schedule,
     warmed_pass_decay,
@@ -28,6 +29,7 @@ class EncoderPretrainingModule(ClippedModule):
         self.config = ExperimentConfig.model_validate(config)
         self.backbone = SpectrumBackbone(self.config)
         self.detector = nn.Linear(self.config.model.dim, 1)
+        self.cooldown: tuple[int, float] | None = None
 
     def setup(self, stage: str) -> None:
         configure_compiler()
@@ -125,12 +127,15 @@ class EncoderPretrainingModule(ClippedModule):
 
     def configure_optimizers(self):
         settings = self.config.encoder_pretraining
+        steps, rate = self.cooldown or (0, settings.learning_rate)
         optimizer = torch.optim.AdamW(
             self.parameters(),
-            lr=settings.learning_rate,
+            lr=rate,
             weight_decay=self.config.trainer.weight_decay,
             fused=True,
         )
+        if self.cooldown:
+            return step_schedule(optimizer, linear_cooldown(optimizer, steps))
         scheduler = warmed_pass_decay(
             optimizer,
             settings.warmup_steps,

@@ -213,7 +213,7 @@ weights, fingerprints and formulas.
 
 **Success.** On training structures alone it can at best be level. Pass if final precision ≥ .456 (within .01 of
 knngrad), relatives ≥ .55 and found ≥ 12%. Stop at epoch 1 if precision is below .40. A pass justifies the real test:
-the same code with the 5M pretraining structures in the pool (`data/prepared/pretraining-4a732d200b2c`, about 2.3 GB
+the same code with the 5M pretraining structures in the pool (`data/prepared/pretraining-v1.1-4a732d200b2c`, about 2.3 GB
 of keys and packed fingerprints on the GPU), judged on novel precision ≥ .35.
 
 ## Side note: warm memory at fit start (a fix, not an idea)

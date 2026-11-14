@@ -22,7 +22,11 @@ ADDUCT_SHIFTS = {
     "[M+CH2O2-H]-": 44.998203,
     "[M+Cl]-": 34.969402,
 }
-ADDUCTS = tuple(ADDUCT_SHIFTS)
+DIMER_SHIFTS = {"[2M+H]+": 1.007276, "[2M+Na]+": 22.989218, "[2M-H]-": -1.007276}
+SHIFTS = ADDUCT_SHIFTS | DIMER_SHIFTS
+ADDUCTS = tuple(SHIFTS)
+MULTIPLES = {name: 2 if name in DIMER_SHIFTS else 1 for name in ADDUCTS}
+TEST_ADDUCT_IDS = tuple(range(len(ADDUCT_SHIFTS)))
 OTHER_ADDUCT = len(ADDUCTS)
 SPLIT_HASH_BYTES = 4
 ELEMENTS = ("C", "N", "O", "F", "P", "S", "Cl", "Br", "I")
@@ -168,8 +172,7 @@ def describe_canonical(
     molecule: Chem.Mol, fingerprint: FingerprintConfig, graph: GraphConfig
 ) -> tuple[str, str, float, bytes, bytes, bytes, bytes] | None:
     key = molecule_key(molecule)
-    described = graph_of(molecule, graph)
-    if key is None or described is None:
+    if key is None:
         return None
     return (
         key,
@@ -177,7 +180,7 @@ def describe_canonical(
         Descriptors.ExactMolWt(molecule),
         packed_fingerprint(molecule, fingerprint).tobytes(),
         formula_counts(molecule).tobytes(),
-        *described,
+        *(graph_of(molecule, graph) or (b"", b"")),
     )
 
 

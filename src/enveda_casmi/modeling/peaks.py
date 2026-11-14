@@ -1,10 +1,10 @@
 import math
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.modeling.attention import PackedLayout, packed_layer
 
 MZ_WAVELENGTHS = (
     [1000.0 ** (index / 23) for index in range(24)]
@@ -13,7 +13,6 @@ MZ_WAVELENGTHS = (
 )
 MZ_FREQUENCIES = len(MZ_WAVELENGTHS)
 MZ_INVERSES = [1 / wavelength for wavelength in MZ_WAVELENGTHS]
-PEAK_LAYERS = 3
 PEAK_INPUTS = 4 * MZ_FREQUENCIES
 SIGNAL_INPUTS = 2
 PRECURSOR_STRENGTH = 1.1
@@ -42,10 +41,14 @@ class LightPeakEncoder(nn.Module):
                 batch_first=True,
                 norm_first=True,
             ),
-            PEAK_LAYERS,
+            config.model.peak_layers,
             enable_nested_tensor=False,
         )
         self.norm = nn.LayerNorm(dim)
+        head = dim // config.model.heads
+        layers = config.model.peak_layers
+        self.query_norms = nn.ModuleList(nn.LayerNorm(head) for _ in range(layers))
+        self.key_norms = nn.ModuleList(nn.LayerNorm(head) for _ in range(layers))
         torch.backends.mha.set_fastpath_enabled(False)
 
     def forward(
@@ -60,35 +63,16 @@ class LightPeakEncoder(nn.Module):
         strengths = torch.cat(
             [torch.full_like(precursors, PRECURSOR_STRENGTH), strengths], dim=1
         )
-        losses = precursors - mzs
-        masses = self.inputs(torch.cat([encode_mz(mzs), encode_mz(losses)], dim=-1))
-        signals = self.signals(torch.stack([strengths, strengths.sqrt()], dim=-1))
-        padding = mzs == 0
-        tokens = masses + signals + context
-        for layer in self.layers.layers:
-            tokens = encoder_layer(layer, tokens, padding)
-        return self.norm(tokens), padding, strengths
-
-
-def encoder_layer(
-    layer: nn.TransformerEncoderLayer, tokens: torch.Tensor, padding: torch.Tensor
-) -> torch.Tensor:
-    attention = layer.self_attn
-    batch, width, dim = tokens.shape
-    heads = attention.num_heads
-    drop = attention.dropout if layer.training else 0.0
-    projected = F.linear(
-        layer.norm1(tokens), attention.in_proj_weight, attention.in_proj_bias
-    )
-    queries, keys, values = (
-        projected.view(batch, width, 3, heads, dim // heads)
-        .permute(2, 0, 3, 1, 4)
-        .unbind(0)
-    )
-    mixed = F.scaled_dot_product_attention(
-        queries, keys, values, attn_mask=(~padding)[:, None, None, :], dropout_p=drop
-    )
-    mixed = attention.out_proj(mixed.transpose(1, 2).reshape(batch, width, dim))
-    tokens = tokens + layer.dropout1(mixed)
-    hidden = layer.dropout(layer.activation(layer.linear1(layer.norm2(tokens))))
-    return tokens + layer.dropout2(layer.linear2(hidden))
+        padding = ~(mzs > 0)
+        layout = PackedLayout.of(~padding, batch["peak_tokens"])
+        packed = mzs.flatten()[layout.flat]
+        losses = precursors.squeeze(1)[layout.rows] - packed
+        powers = strengths.flatten()[layout.flat]
+        masses = self.inputs(torch.cat([encode_mz(packed), encode_mz(losses)], dim=-1))
+        signals = self.signals(torch.stack([powers, powers.sqrt()], dim=-1))
+        tokens = masses + signals + context.squeeze(1)[layout.rows]
+        for layer, query_norm, key_norm in zip(
+            self.layers.layers, self.query_norms, self.key_norms, strict=True
+        ):
+            tokens = packed_layer(layer, tokens, layout, (query_norm, key_norm))
+        return layout.unpack(self.norm(tokens)), padding, strengths

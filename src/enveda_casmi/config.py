@@ -26,6 +26,15 @@ PositiveInt = Annotated[int, Field(gt=0)]
 PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
+RULE_VERSIONS = {
+    "structures": 2,
+    "described": 1,
+    "pretraining": 1,
+    "spectra": 3,
+    "retrieval": 1,
+}
+
+
 def settings_hash(settings: dict) -> str:
     identity = json.dumps(settings, sort_keys=True)
     return hashlib.sha256(identity.encode()).hexdigest()[:12]
@@ -84,6 +93,7 @@ class ModelConfig(ConfigModel):
     memory_rows: PositiveInt
     memory_structures: PositiveInt
     dim: PositiveInt
+    peak_layers: PositiveInt
     graph_dim: PositiveInt
     edge_dim: PositiveInt
     graph_depth: PositiveInt
@@ -181,27 +191,38 @@ class ExperimentConfig(ConfigModel):
 
     @property
     def structures_dir(self) -> Path:
-        return (
-            self.prepared_root / f"structures-{settings_hash(self.structure_settings)}"
-        )
+        version = RULE_VERSIONS["structures"]
+        name = f"structures-v{version}-{settings_hash(self.structure_settings)}"
+        return self.prepared_root / name
 
     @property
     def described_dir(self) -> Path:
-        return (
-            self.prepared_root / f"described-{settings_hash(self.structure_settings)}"
-        )
+        version = RULE_VERSIONS["described"]
+        name = f"described-v{version}-{settings_hash(self.structure_settings)}"
+        return self.prepared_root / name
 
     @property
     def spectra_dir(self) -> Path:
         settings = self.spectra.model_dump(
             exclude={"min_peaks", "max_precursor_error_ppm"}
         )
-        return self.prepared_root / f"spectra-{settings_hash(settings)}"
+        version = RULE_VERSIONS["spectra"]
+        return self.prepared_root / f"spectra-v{version}-{settings_hash(settings)}"
 
     @property
     def pretraining_dir(self) -> Path:
-        name = f"pretraining-{settings_hash(self.pretraining_settings)}"
+        version = f"{RULE_VERSIONS['described']}.{RULE_VERSIONS['pretraining']}"
+        name = f"pretraining-v{version}-{settings_hash(self.pretraining_settings)}"
         return self.prepared_root / name
+
+    @property
+    def retrieval_dir(self) -> Path:
+        inputs = {
+            "structures": self.structures_dir.name,
+            "pretraining": self.pretraining_dir.name,
+        }
+        version = RULE_VERSIONS["retrieval"]
+        return self.prepared_root / f"retrieval-v{version}-{settings_hash(inputs)}"
 
     @property
     def prepared_root(self) -> Path:

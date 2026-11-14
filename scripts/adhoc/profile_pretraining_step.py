@@ -6,7 +6,7 @@ import torch
 from tqdm import tqdm
 
 from enveda_casmi.config import load_config
-from enveda_casmi.data.dataset import StructureDataset, data_loader
+from enveda_casmi.data.dataset import StructureDataset, batch_to, data_loader
 from enveda_casmi.training.lightning import graph_losses
 from enveda_casmi.training.pretraining import DecoderPretraining, bit_tokens
 
@@ -35,12 +35,7 @@ loader = iter(data_loader(dataset, module.config, training=True))
 batches = []
 for _ in tqdm(range(BATCHES), desc="batches", mininterval=10):
     batch = next(loader)
-    batches.append(
-        {
-            k: v.to(device) if isinstance(v, torch.Tensor) else v
-            for k, v in batch.items()
-        }
-    )
+    batches.append(batch_to(batch, device))
 
 
 def step(batch):

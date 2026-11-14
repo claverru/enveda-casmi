@@ -5,7 +5,12 @@ import polars as pl
 from pydantic import Field
 
 from enveda_casmi.cli import describe
-from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
+from enveda_casmi.config import (
+    RULE_VERSIONS,
+    ConfigOptions,
+    load_config,
+    parse_experiment_arguments,
+)
 from enveda_casmi.data.dataset import MANIFEST
 from enveda_casmi.data.sources import labelled_keys
 from enveda_casmi.data.structures import (
@@ -45,6 +50,12 @@ def add_shards(store: Path, staged: Path, shards: int) -> None:
 def main() -> None:
     args, overrides = parse_experiment_arguments(MergeOptions)
     config = load_config(args.config, overrides=overrides)
+    if RULE_VERSIONS["described"] != RULE_VERSIONS["structures"]:
+        raise ValueError(
+            "the described store is at structure rule "
+            f"{RULE_VERSIONS['described']}, the code at {RULE_VERSIONS['structures']}; "
+            "re-describe the store before adding shards"
+        )
     settings = json.loads((args.staged / "dataset" / SETTINGS).read_text())
     expected = config.pretraining_settings
     if {key: settings[key] for key in expected} != expected:

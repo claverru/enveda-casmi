@@ -21,10 +21,16 @@ from enveda_casmi.chemistry import (
 )
 from enveda_casmi.config import ExperimentConfig, FingerprintConfig
 from enveda_casmi.data.dataset import pad_graphs
-from enveda_casmi.formulas import EXACT_MASSES, candidate_formulas, formula_scores
+from enveda_casmi.formulas import (
+    EXACT_MASSES,
+    candidate_formulas,
+    formula_keys,
+    formula_scores,
+)
 from enveda_casmi.inference.constraints import solve_bonds
 from enveda_casmi.inference.plausibility import implausible
 from enveda_casmi.modeling.frigid import FrigidDecoder
+from enveda_casmi.modeling.graph import CrossCondition
 from enveda_casmi.modeling.model import MoleculeModel
 from enveda_casmi.modeling.tokens import SpectrumTokens
 
@@ -34,6 +40,7 @@ VOTE_FLOOR = 1e-3
 MASS_ERROR_PPM = 2.0
 FRIGID_THRESHOLD = 0.187
 WORKERS = min(16, os.cpu_count())
+FULL_BATCH_ATOMS = 60
 
 
 @dataclass
@@ -218,6 +225,17 @@ class GraphReader:
         return job.get()[position]
 
 
+def vote_shares(
+    formulas: np.ndarray, voters: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    keys = formula_keys(voters)
+    unique = np.unique(np.append(keys, -1))
+    sums = ((unique[:, None] == keys) * weights).sum(axis=1)
+    wanted = formula_keys(formulas)
+    found = np.searchsorted(unique, wanted).clip(max=len(unique) - 1)
+    return np.where(unique[found] == wanted, sums[found], sums.dtype.type(0))
+
+
 def ranked_formulas(
     mean: np.ndarray,
     log_variance: np.ndarray,
@@ -230,9 +248,9 @@ def ranked_formulas(
     errors = (formulas @ EXACT_MASSES - mass) / mass * 1e6
     scores = scores - 0.5 * (errors / MASS_ERROR_PPM) ** 2
     if votes is not None:
-        voters, weights = votes
-        shares = ((formulas[:, None] == voters).all(axis=2) * weights).sum(axis=1)
-        scores = scores + VOTE_WEIGHT * np.log(shares + VOTE_FLOOR)
+        scores = scores + VOTE_WEIGHT * np.log(
+            vote_shares(formulas, *votes) + VOTE_FLOOR
+        )
     order = np.argsort(-scores, kind="stable")
     return formulas[order], scores[order]
 
@@ -270,7 +288,7 @@ def atom_tensors(
 @torch.inference_mode()
 def denoise_bonds(
     model: MoleculeModel,
-    tokens: SpectrumTokens,
+    condition: CrossCondition,
     atoms: torch.Tensor,
     mask: torch.Tensor,
     formulas: torch.Tensor,
@@ -282,7 +300,7 @@ def denoise_bonds(
     for step in range(start, 0, -1):
         time = torch.full((len(atoms),), step / diffusion.steps, device=atoms.device)
         logits, hydrogen_logits = model.denoiser(
-            atoms, bonds, hydrogens, time, formulas, tokens, mask
+            atoms, bonds, hydrogens, time, formulas, condition, mask
         )
         clean = logits.float().softmax(-1)
         bonds = diffusion.previous(bonds, clean, step, mask)
@@ -303,7 +321,7 @@ def collect_graphs(
 ) -> None:
     atoms = atoms.cpu().numpy()
     sizes = mask.sum(dim=1).cpu().numpy()
-    bonds = bonds.cpu().numpy()
+    bonds = bonds.to(torch.uint8).cpu().numpy()
     for row, size in enumerate(sizes):
         collectors[owners[row]].add(
             atoms[row, :size], bonds[row, :size, :size], formulas[row], source
@@ -322,7 +340,7 @@ def sample_graphs(
     owned = torch.from_numpy(owners).to(device)
     bonds = denoise_bonds(
         model,
-        tokens.select(owned),
+        model.denoiser.prepare(tokens.select(owned)),
         atoms,
         mask,
         tensors,
@@ -390,7 +408,7 @@ def refine_drafts(
     hydrogens = torch.from_numpy(hydrogens).to(device)
     bonds = denoise_bonds(
         model,
-        tokens.select(torch.from_numpy(owners).to(device)),
+        model.denoiser.prepare(tokens.select(torch.from_numpy(owners).to(device))),
         atoms,
         mask,
         torch.from_numpy(formulas.astype(np.float32)).to(device),
@@ -451,6 +469,19 @@ def sample_frigid(
     refine_drafts(model, tokens, collectors, owners, formulas, drafts, config)
 
 
+def sample_chunks(sizes: np.ndarray, batch: int) -> list[slice]:
+    budget = batch * FULL_BATCH_ATOMS**2
+    chunks = []
+    start = 0
+    while start < len(sizes):
+        count = min(batch, len(sizes) - start)
+        while count > 1 and count * int(sizes[start + count - 1]) ** 2 > budget:
+            count = max(1, budget // int(sizes[start + count - 1]) ** 2)
+        chunks.append(slice(start, start + count))
+        start += count
+    return chunks
+
+
 def generate(
     model: MoleculeModel,
     tokens: SpectrumTokens,
@@ -489,9 +520,10 @@ def generate(
     if drawn:
         all_formulas = np.concatenate(drawn)
         all_owners = np.concatenate(owners)
-        order = np.argsort(all_formulas[:, 1:].sum(axis=1), kind="stable")
-        for start in range(0, len(order), settings.sample_batch):
-            chosen = order[start : start + settings.sample_batch]
+        sizes = all_formulas[:, 1:].sum(axis=1)
+        order = np.argsort(sizes, kind="stable")
+        for chosen in sample_chunks(sizes[order], settings.sample_batch):
+            chosen = order[chosen]
             part = all_formulas[chosen]
             owned = all_owners[chosen]
             sample_graphs(model, tokens, reader.recorders, owned, part)

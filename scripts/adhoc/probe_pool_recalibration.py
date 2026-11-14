@@ -10,11 +10,12 @@ from torch import nn
 from tqdm import tqdm
 
 from enveda_casmi.config import load_config, parse_experiment_arguments
+from enveda_casmi.data.dataset import batch_to
 
 CONDITIONS = ("pred", "pool-recal", "strength-oracle")
 TEMPERATURES = (1.0, 4.0, 16.0)
 FEATURES = ("logit", "formula", *(f"pool T={t:g}" for t in TEMPERATURES))
-POOL = "pretraining-4a732d200b2c"
+POOL = "pretraining-v1.1-4a732d200b2c"
 FORMULA_MODEL = Path("analysis/novel-signal/formula_model.pt")
 CAP = 20000
 CLAMP = 9.0
@@ -357,10 +358,7 @@ def main() -> None:
     error = 0.0
     with torch.inference_mode(), autocast:
         for batch in tqdm(data.val_dataloader(), desc="encode"):
-            batch = {
-                key: value.to(device) if isinstance(value, torch.Tensor) else value
-                for key, value in batch.items()
-            }
+            batch = batch_to(batch, device)
             tokens = model.encoder(batch)
             chosen = tokens.logits.float().sigmoid().topk(TOP_BITS, dim=1)
             rebuilt = bit_values(

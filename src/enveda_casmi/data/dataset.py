@@ -16,6 +16,7 @@ MZS = "mzs.npy"
 INTENSITIES = "intensities.npy"
 SPECTRA = "spectra.parquet"
 STRUCTURES = "structures.parquet"
+KEYS = "keys.parquet"
 LABELS = "labels.parquet"
 FINGERPRINTS = "fingerprints.npy"
 ON_BITS = "fingerprint_on_bits.npy"
@@ -32,6 +33,7 @@ EXTRA_COUNTS = "graph_extra_counts.npy"
 HYDROGENS = "hydrogens.npy"
 BIT_GAPS = "fingerprint_gaps.npy"
 BIT_GAP_COUNTS = "fingerprint_gap_counts.npy"
+PEAK_HASHES = "peak_hashes.npy"
 COMPACT = "compact"
 BOND_KINDS = 3
 PARENT_REACH = 9
@@ -44,6 +46,7 @@ MAX_SPECTRA = 16
 SET_SIZE_SUCCESS = 0.25
 BATCHES_PER_POOL = 50
 MAX_BATCH_PAIRS = 150_000
+MIN_BATCH = 2
 MAX_FORMULA_CANDIDATES = 512
 HASH_CHUNK = 100_000
 HASH_SEED = 20261102
@@ -82,17 +85,35 @@ def count_offsets(counts: np.ndarray) -> np.ndarray:
     return np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
 
 
-class CompactGraphs:
+class BitGaps:
     def __init__(self, directory: Path, bits: int):
+        self.gaps = np.load(directory / BIT_GAPS, mmap_mode="r")
+        self.gap_offsets = count_offsets(np.load(directory / BIT_GAP_COUNTS))
+        self.bits = bits
+
+    def fingerprints(self, structures: np.ndarray) -> np.ndarray:
+        starts = self.gap_offsets[structures]
+        sizes = self.gap_offsets[structures + 1] - starts
+        gaps = self.gaps[run_positions(starts, sizes)].astype(np.int64)
+        totals = np.cumsum(np.where(gaps == 0, GAP_STEP, gaps))
+        before = np.concatenate(([0], totals))[np.cumsum(sizes) - sizes]
+        rows = np.repeat(np.arange(len(structures)), sizes)
+        positions = totals - np.repeat(before, sizes) - 1
+        dense = np.zeros((len(structures), self.bits), dtype=np.float32)
+        kept = gaps > 0
+        dense[rows[kept], positions[kept]] = 1
+        return dense
+
+
+class CompactGraphs(BitGaps):
+    def __init__(self, directory: Path, bits: int):
+        super().__init__(directory, bits)
         self.codes = np.load(directory / GRAPH_CODES, mmap_mode="r")
         self.extras = np.load(directory / GRAPH_EXTRAS, mmap_mode="r")
-        self.gaps = np.load(directory / BIT_GAPS, mmap_mode="r")
         self.counts = np.load(directory / ATOM_COUNTS)
         self.hydrogens = np.load(directory / HYDROGENS)
         self.atom_offsets = count_offsets(self.counts)
         self.extra_offsets = count_offsets(np.load(directory / EXTRA_COUNTS))
-        self.gap_offsets = count_offsets(np.load(directory / BIT_GAP_COUNTS))
-        self.bits = bits
 
     def __len__(self) -> int:
         return len(self.counts)
@@ -147,19 +168,6 @@ class CompactGraphs:
             "fingerprints": torch.from_numpy(self.fingerprints(structures)),
         }
 
-    def fingerprints(self, structures: np.ndarray) -> np.ndarray:
-        starts = self.gap_offsets[structures]
-        sizes = self.gap_offsets[structures + 1] - starts
-        gaps = self.gaps[run_positions(starts, sizes)].astype(np.int64)
-        totals = np.cumsum(np.where(gaps == 0, GAP_STEP, gaps))
-        before = np.concatenate(([0], totals))[np.cumsum(sizes) - sizes]
-        rows = np.repeat(np.arange(len(structures)), sizes)
-        positions = totals - np.repeat(before, sizes) - 1
-        dense = np.zeros((len(structures), self.bits), dtype=np.float32)
-        kept = gaps > 0
-        dense[rows[kept], positions[kept]] = 1
-        return dense
-
 
 class OnBitGraphs:
     def __init__(self, directory: Path, bits: int):
@@ -207,6 +215,17 @@ def load_bond_marginals(directory: Path) -> torch.Tensor:
     return torch.tensor(manifest["bond_marginals"])
 
 
+def batch_to(batch: dict, device: torch.device) -> dict:
+    return {
+        key: value.to(device) if isinstance(value, torch.Tensor) else value
+        for key, value in batch.items()
+    }
+
+
+def peak_tokens(mzs: torch.Tensor, precursors: np.ndarray) -> int:
+    return int((mzs > 0).sum()) + int((precursors > 0).sum())
+
+
 def spectrum_tensors(
     arrays: SpectrumArrays, indices: np.ndarray, positions: np.ndarray
 ) -> dict:
@@ -214,14 +233,16 @@ def spectrum_tensors(
     width = max(int(counts.max()), 1)
     mzs = torch.from_numpy(np.array(arrays.mzs[positions, :width]))
     shifts = torch.from_numpy(arrays.peak_shifts[indices]).unsqueeze(1)
+    mzs = mzs + shifts * (mzs > 0)
     return {
+        "peak_tokens": peak_tokens(mzs, arrays.precursors[indices]),
         "precursors": torch.from_numpy(arrays.precursors[indices]),
         "energies": torch.from_numpy(arrays.energies[indices]),
         "energy_spans": torch.from_numpy(arrays.energy_spans[indices]),
         "signal_levels": torch.from_numpy(arrays.signal_levels[indices]),
         "timstof": torch.from_numpy(arrays.timstof[indices]),
         "adducts": torch.from_numpy(arrays.adducts[indices].astype(np.int64)),
-        "mzs": mzs + shifts * (mzs > 0),
+        "mzs": mzs,
         "intensities": torch.from_numpy(
             np.array(arrays.intensities[positions, :width])
         ),
@@ -234,6 +255,17 @@ def token_layout(counts: np.ndarray, owners: np.ndarray, molecules: int) -> dict
 
 
 def peak_hashes(directory: Path) -> np.ndarray:
+    path = directory / PEAK_HASHES
+    if path.exists():
+        return np.load(path)
+    hashes = hash_peaks(directory)
+    staged = path.with_suffix(".partial.npy")
+    np.save(staged, hashes)
+    staged.rename(path)
+    return hashes
+
+
+def hash_peaks(directory: Path) -> np.ndarray:
     mzs = np.load(directory / MZS, mmap_mode="r")
     intensities = np.load(directory / INTENSITIES, mmap_mode="r")
     random = np.random.default_rng(HASH_SEED)
@@ -301,8 +333,8 @@ class MoleculeDataset(Dataset):
         return len(self.starts) - 1
 
     def atom_counts(self) -> np.ndarray:
-        counts = np.diff(self.graphs.atom_offsets)
-        return counts[self.group_structures[self.starts[:-1]]]
+        structures = self.group_structures[self.starts[:-1]]
+        return np.asarray(self.graphs.formulas[structures, 1:]).sum(axis=1)
 
     def sample_weights(self) -> np.ndarray:
         return np.array(
@@ -470,8 +502,8 @@ class SizeBatchSampler(Sampler):
         flat = draws[np.argsort(keys, kind="stable")]
         del keys, draws
         widths = self.sizes[flat].astype(np.int64)
-        steps = np.arange(len(flat)) - np.minimum(
-            self.batch_size, MAX_BATCH_PAIRS // widths**2
+        steps = np.arange(len(flat)) - np.clip(
+            MAX_BATCH_PAIRS // widths**2, MIN_BATCH, self.batch_size
         )
         del widths
         bounds = [0]
@@ -480,6 +512,12 @@ class SizeBatchSampler(Sampler):
             pool = steps[start:end]
             while bounds[-1] < end:
                 bounds.append(start + int(np.searchsorted(pool, bounds[-1])))
+        for index in range(len(bounds) - 2, 0, -1):
+            if bounds[index + 1] - bounds[index] < MIN_BATCH:
+                if bounds[index] - bounds[index - 1] > MIN_BATCH:
+                    bounds[index] -= 1
+                else:
+                    del bounds[index]
         return flat, np.array(bounds)
 
     def __iter__(self):

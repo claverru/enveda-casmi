@@ -4,6 +4,20 @@ from enveda_casmi.chemistry import metric_key
 
 MAX_GUESSES = 25
 SEPARATOR = ";"
+CLASSES = ("class 1", "class 2", "class 3")
+CLASS_PRIOR = (0.22, 0.325, 0.455)
+
+
+def board_like_mrr(rows: pl.DataFrame, column: str) -> float:
+    kept = rows.filter(
+        pl.col("novel") & ((pl.col("class") != "class 2") | ~pl.col("documented"))
+    )
+    return float(
+        sum(
+            prior * kept.filter(pl.col("class") == name)[column].mean()
+            for name, prior in zip(CLASSES, CLASS_PRIOR, strict=True)
+        )
+    )
 
 
 def reciprocal_rank(guess_keys: list[int | str | None], answer: int | str) -> float:

@@ -7,7 +7,14 @@ import pytorch_lightning as L
 import torch
 import torch.nn.functional as F
 
-from enveda_casmi.chemistry import OTHER_ADDUCT
+from enveda_casmi.chemistry import (
+    ADDUCTS,
+    MULTIPLES,
+    OTHER_ADDUCT,
+    SHIFTS,
+    TEST_ADDUCT_IDS,
+    split_hash,
+)
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import (
     LABELS,
@@ -34,12 +41,14 @@ from enveda_casmi.training.losses import chosen_nll, graph_losses
 from enveda_casmi.training.runs import (
     LOG_STEPS,
     ClippedModule,
+    compile_denoiser,
     configure_compiler,
     cosine_schedule,
     step_schedule,
 )
 
 NATURAL_PRODUCT_LIBRARY = "enveda-np-examples"
+LOOSE_PRECURSOR = 0.02
 FORMULA_LIST = 5
 RELATIVE_SIMILARITY = 0.7
 SOURCES = ("graph", "frigid", "repair")
@@ -52,19 +61,90 @@ FADE_RATE = 3.0
 GATE_CLOSED = 0.2
 
 
-def fold_rows(config: ExperimentConfig, fold: int) -> tuple[pl.DataFrame, pl.DataFrame]:
+def corrected_adducts(rows: pl.DataFrame, tolerance: float) -> pl.DataFrame:
+    shifts = np.array([SHIFTS[name] for name in ADDUCTS])
+    multiples = np.array([MULTIPLES[name] for name in ADDUCTS], dtype=np.float64)
+    polarities = np.array([1 if name.endswith("+") else -1 for name in ADDUCTS])
+    adducts = rows["adduct_id"].to_numpy().astype(np.int64)
+    precursors = rows["precursor_mz"].to_numpy().astype(np.float64)
+    masses = rows["mass"].to_numpy()
+    known = adducts < OTHER_ADDUCT
+    labelled = np.where(known, adducts, 0)
+    implied = (precursors[:, None] - shifts[None]) / multiples[None]
+    errors = np.abs(implied - masses[:, None]) / masses[:, None] * 1e6
+    errors[polarities[None] != polarities[labelled][:, None]] = np.inf
+    current = errors[np.arange(len(rows)), labelled]
+    best = errors.argmin(axis=1)
+    relabel = known & (current > tolerance) & (errors.min(axis=1) <= tolerance)
+    adducts = np.where(relabel, best, adducts)
+    chosen = np.where(known, adducts, 0)
+    neutral = np.where(
+        known, implied[np.arange(len(rows)), chosen], rows["neutral_mass"].to_numpy()
+    )
+    label = multiples[chosen] * masses + shifts[chosen]
+    loose = (
+        known
+        & (np.abs(neutral - masses) / masses * 1e6 > tolerance)
+        & (np.abs(precursors - label) <= LOOSE_PRECURSOR)
+    )
+    return rows.with_columns(
+        adduct_id=pl.Series(adducts).cast(rows["adduct_id"].dtype),
+        neutral_mass=pl.Series(np.where(loose, masses, neutral)),
+        precursor_mz=pl.Series(np.where(loose, label, precursors)).cast(
+            rows["precursor_mz"].dtype
+        ),
+    )
+
+
+def held_ranks(molecules: pl.DataFrame, seed: int) -> pl.DataFrame:
+    ranks = [
+        split_hash(f"{seed}|{key}|{library}")
+        for key, library in molecules.select("metric_key", "ingest_lib").iter_rows()
+    ]
+    return molecules.with_columns(rank=pl.Series(ranks)).sort("rank", "metric_key")
+
+
+def labelled_spectra(config: ExperimentConfig) -> pl.DataFrame:
     structures = pl.read_parquet(
-        config.structures_dir / STRUCTURES, columns=["structure", "split_hash", "mass"]
+        config.structures_dir / STRUCTURES,
+        columns=["structure", "metric_key", "split_hash", "mass"],
     ).with_columns(fold=pl.col("split_hash") % config.validation.fold_count)
-    error = (pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6
-    spectra = (
+    rows = (
         pl.read_parquet(config.spectra_dir / SPECTRA)
         .join(pl.read_parquet(config.structures_dir / LABELS), on="normalized_smiles")
-        .join(structures.select("structure", "fold", "mass"), on="structure")
-        .filter(
-            pl.col("adduct_id") != OTHER_ADDUCT,
-            error <= config.spectra.max_precursor_error_ppm,
+        .join(
+            structures.select("structure", "metric_key", "fold", "mass"), on="structure"
         )
+    )
+    return corrected_adducts(rows, config.spectra.max_precursor_error_ppm)
+
+
+def unique_peaks(rows: pl.DataFrame, config: ExperimentConfig) -> pl.DataFrame:
+    hashes = peak_hashes(config.spectra_dir)[rows["row"].to_numpy()]
+    return (
+        rows.with_columns(pl.Series("peaks", hashes))
+        .unique(["structure", "peaks"], keep="first", maintain_order=True)
+        .drop("peaks")
+    )
+
+
+def bank_rows(config: ExperimentConfig, held: pl.DataFrame) -> pl.DataFrame:
+    rows = (
+        labelled_spectra(config)
+        .join(held.select("structure"), on="structure", how="anti")
+        .filter(pl.col("count") > 0)
+        .sort("row")
+    )
+    return unique_peaks(rows, config)
+
+
+def fold_rows(
+    config: ExperimentConfig, fold: int
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    error = (pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6
+    spectra = labelled_spectra(config).filter(
+        pl.col("adduct_id") != OTHER_ADDUCT,
+        error <= config.spectra.max_precursor_error_ppm,
     )
     settings = config.validation
     if settings.molecules > settings.held_out:
@@ -73,33 +153,30 @@ def fold_rows(config: ExperimentConfig, fold: int) -> tuple[pl.DataFrame, pl.Dat
             f"validation.held_out {settings.held_out}"
         )
     validation = spectra.filter(
-        pl.col("fold") == fold, pl.col("ingest_lib").is_in(settings.libraries)
+        pl.col("fold") == fold,
+        pl.col("ingest_lib").is_in(settings.libraries),
+        pl.col("adduct_id").is_in(TEST_ADDUCT_IDS),
     )
-    molecules = validation.select("structure", "ingest_lib").unique()
+    molecules = held_ranks(
+        validation.select("structure", "metric_key", "ingest_lib").unique(),
+        config.seed,
+    )
     natural = pl.col("ingest_lib") == NATURAL_PRODUCT_LIBRARY
-    closest = molecules.filter(natural).sort("structure", "ingest_lib")
-    others = molecules.filter(~natural).sort("structure", "ingest_lib")
-    held = pl.concat(
-        [
-            closest,
-            others.sample(max(settings.held_out - closest.height, 0), seed=config.seed),
-        ]
-    )
+    closest = molecules.filter(natural)
+    others = molecules.filter(~natural).head(max(settings.held_out - closest.height, 0))
+    held = pl.concat([closest, others]).select("structure", "ingest_lib")
     train = (
         spectra.join(held.select("structure"), on="structure", how="anti")
         .filter(pl.col("count") >= config.spectra.min_peaks)
         .sort("row")
     )
-    hashes = peak_hashes(config.spectra_dir)[train["row"].to_numpy()]
-    train = (
-        train.with_columns(pl.Series("peaks", hashes))
-        .unique(["structure", "peaks"], keep="first", maintain_order=True)
-        .drop("peaks")
-    )
     listed = error <= config.generation.mass_tolerance_ppm
-    return train, validation.join(
-        held.head(settings.molecules), on=["structure", "ingest_lib"]
-    ).filter(listed).sort("row")
+    validation = (
+        validation.join(held.head(settings.molecules), on=["structure", "ingest_lib"])
+        .filter(listed)
+        .sort("row")
+    )
+    return unique_peaks(train, config), validation, held
 
 
 def row_mean(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -140,11 +217,14 @@ class MoleculeDataModule(L.LightningDataModule):
         self.fold = fold
 
     def setup(self, stage: str) -> None:
-        train, validation = fold_rows(self.config, self.fold)
+        train, validation, held = fold_rows(self.config, self.fold)
         directory = self.config.structures_dir
         trained = np.sort(train["structure"].unique().to_numpy())
         self.train_set = MoleculeDataset(train, self.config, training=True)
         self.validation_set = MoleculeDataset(validation, self.config, training=False)
+        self.bank_set = MoleculeDataset(
+            bank_rows(self.config, held), self.config, training=False
+        )
         self.bond_marginals = load_bond_marginals(directory)
         self.metric_keys = pl.read_parquet(
             directory / STRUCTURES, columns=["metric_key"]
@@ -152,7 +232,9 @@ class MoleculeDataModule(L.LightningDataModule):
         fingerprints = self.validation_set.graphs.fingerprints
         structures = np.unique(self.validation_set.group_structures)
         nearest = nearest_similarity(
-            np.array(fingerprints[structures]), np.array(fingerprints[trained])
+            np.array(fingerprints[structures]),
+            np.array(fingerprints[trained]),
+            torch.device("cuda"),
         )
         self.nearest = dict(zip(structures.tolist(), nearest.tolist(), strict=True))
 
@@ -174,12 +256,11 @@ class MoleculeModule(ClippedModule):
     def setup(self, stage: str) -> None:
         configure_compiler()
         if not self.config.trainer.encoder_only:
-            denoiser = self.model.denoiser
-            denoiser.forward = torch.compile(denoiser.forward, dynamic=True)
+            compile_denoiser(self.model)
         self.compiled_losses = torch.compile(self.losses, dynamic=True)
 
     def on_validation_start(self) -> None:
-        refresh_memory(self.model.encoder, self.trainer.datamodule.train_set)
+        refresh_memory(self.model.encoder, self.trainer.datamodule.bank_set)
 
     def on_fit_start(self) -> None:
         paths = self.config.paths
@@ -330,12 +411,11 @@ class MoleculeModule(ClippedModule):
 
     def molecule_fields(self, dataset: MoleculeDataset, group: int) -> dict:
         structure = int(dataset.group_structures[group])
-        offsets = dataset.graphs.atom_offsets
         return {
             "library": dataset.group_libraries[group],
             "structure": structure,
             "nearest": self.trainer.datamodule.nearest[structure],
-            "atoms": int(offsets[structure + 1] - offsets[structure]),
+            "atoms": int(np.asarray(dataset.graphs.formulas[structure, 1:]).sum()),
         }
 
     def encoder_rows(

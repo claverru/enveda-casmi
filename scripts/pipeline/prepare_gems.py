@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import h5py
@@ -7,7 +6,13 @@ from pydantic import Field
 from tqdm import tqdm
 
 from enveda_casmi.cli import describe
-from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
+from enveda_casmi.config import (
+    RULE_VERSIONS,
+    ConfigOptions,
+    load_config,
+    parse_experiment_arguments,
+)
+from enveda_casmi.provenance import write_manifest
 
 BLOCK = 81_938
 
@@ -66,14 +71,18 @@ def main() -> None:
         intensities.flush()
     np.save(args.output / "counts.npy", counts)
     np.save(args.output / "precursors.npy", precursors)
-    manifest = {
-        "source": str(args.source.resolve()),
-        "spectra": total,
-        "max_peaks": config.max_peaks,
-        "precursor_margin": config.precursor_margin,
-        "spectra_with_min_peaks": int((counts >= config.min_peaks).sum()),
-    }
-    (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    write_manifest(
+        args.output,
+        "gems",
+        {
+            "spectra": total,
+            "max_peaks": config.max_peaks,
+            "precursor_margin": config.precursor_margin,
+            "spectra_with_min_peaks": int((counts >= config.min_peaks).sum()),
+        },
+        [str(args.source.resolve())],
+        RULE_VERSIONS["spectra"],
+    )
 
 
 if __name__ == "__main__":

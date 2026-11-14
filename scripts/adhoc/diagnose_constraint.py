@@ -6,6 +6,7 @@ import torch
 
 from enveda_casmi.chemistry import ELEMENTS, MAX_VALENCES, VALENCES
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.data.dataset import batch_to
 from enveda_casmi.inference import generation
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.training.lightning import MoleculeDataModule, MoleculeModule
@@ -109,10 +110,7 @@ generation.denoise_bonds = denoise_full
 totals = {}
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
     for batch_index, batch in enumerate(data.val_dataloader()):
-        batch = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in batch.items()
-        }
+        batch = batch_to(batch, device)
         tokens = model.encoder(batch)
         groups = batch["groups"].tolist()
         for name, collector in (

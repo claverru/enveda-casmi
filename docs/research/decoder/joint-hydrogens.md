@@ -64,7 +64,7 @@ Labels: **[measured]** run here; **[source]** read from a paper (link); **[estim
 `hdesign_valence_stats.py`: per-atom bond-order sums from the prepared graphs, hydrogens by the
 `implicit_hydrogens` rule, total = bond orders + hydrogens.
 
-| | Labelled cache (`structures-8b38dd6ea23b`, 268,643) | Pretraining cache (`pretraining-4a732d200b2c`, 4,381,818) |
+| | Labelled cache (`structures-v1-8b38dd6ea23b`, 268,643) | Pretraining cache (`pretraining-v1.1-4a732d200b2c`, 4,381,818) |
 |---|---|---|
 | Molecules with S | 69,131 (25.7%) | 1,238,299 (28.3%) |
 | Molecules with a hypervalent S or P | 34,414 S, 3,753 P (12.8%, 1.4%) | 469,755 S, 43,199 P |

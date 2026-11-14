@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 import polars as pl
 
-from enveda_casmi.chemistry import ADDUCT_SHIFTS, ADDUCTS, OTHER_ADDUCT
+from enveda_casmi.chemistry import ADDUCTS, MULTIPLES, OTHER_ADDUCT, SHIFTS
 from enveda_casmi.config import SpectraConfig
 
 PEAK_COLUMNS = (
@@ -46,9 +46,14 @@ def spectrum_features(frame: pl.DataFrame) -> pl.DataFrame:
         adduct_id=pl.col("adduct")
         .replace_strict(ADDUCT_IDS, default=OTHER_ADDUCT, return_dtype=pl.Int8)
         .fill_null(OTHER_ADDUCT),
-        neutral_mass=pl.col("precursor_mz")
-        - pl.col("adduct").replace_strict(
-            ADDUCT_SHIFTS, default=None, return_dtype=pl.Float64
+        neutral_mass=(
+            pl.col("precursor_mz")
+            - pl.col("adduct").replace_strict(
+                SHIFTS, default=None, return_dtype=pl.Float64
+            )
+        )
+        / pl.col("adduct").replace_strict(
+            MULTIPLES, default=None, return_dtype=pl.Float64
         ),
         energy=energies.list.mean().fill_null(MISSING_VALUE).cast(pl.Float32),
         energy_span=(energies.list.max() - energies.list.min())
@@ -99,7 +104,8 @@ def clean_peaks(
         )
         .explode("mz", "intensity")
         .filter(
-            pl.col("mz") <= pl.col("precursor_mz") + config.precursor_margin,
+            (pl.col("mz") > 0)
+            & (pl.col("mz") <= pl.col("precursor_mz") + config.precursor_margin),
         )
         .sort("row", "intensity", descending=[False, True])
         .with_columns(position=pl.col("row").cum_count().over("row") - 1)

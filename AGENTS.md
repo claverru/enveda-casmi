@@ -7,6 +7,8 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - Consult [docs/metadata/competition.md](docs/metadata/competition.md) for the rules, data, evaluation and submission requirements; the competition page is the authority.
 - Keep this repository private: the rules forbid sharing competition code privately outside a team and redistributing the data. Public sharing goes through the competition's Kaggle forums or notebooks.
 - Keep datasets, model weights, and credentials out of version control.
+- Update [docs/data/registry.md](docs/data/registry.md) in the same change that adds, rebuilds, uploads, supersedes or deletes a data directory, bundle or Kaggle dataset, and run `just data-check`.
+- Raise a cache kind's entry in `RULE_VERSIONS` (`src/enveda_casmi/config.py`) in the same change that alters what its builder writes for the same settings.
 - Use only open-source code under an OSI-approved licence that does not limit commercial use, and only external data and models that are freely and publicly available.
 
 ## Documentation and scripts
@@ -35,6 +37,7 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - Keep experiments reproducible: record configurations, random seeds, and validation results.
 - The user launches training, detached from agent sessions.
 - Check GPU usage before launching anything in GPU.
+- Don't run any long process (training, probe, simulation, etc) that hasn't been fully optimized. 
 
 ## Work tracking
 

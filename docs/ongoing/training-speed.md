@@ -40,6 +40,10 @@ and batches).
 - **Not bottlenecks:** the data loader (240 batches a second, 8 ms per collate of 108 molecules), padding (batches
   come from size-sorted pools of 6,400), the progress bar and clipping together (1.8 ms a step).
 - **Rejected:** bfloat16 for the reachability products (identical output, no measurable gain).
+- **Rejected (2026-11-11):** a bfloat16 pair-attention softmax. Training is already bf16-mixed; the only fp32 tensor
+  left on the pair path is the softmax over the (B, N, N, heads, head_dim) attention, which autocast upcasts. Moving
+  it out of autocast (`graph.py` `attend`) was slower in `profile_pretraining_step.py` compiled on 80 batches: 59.4 ms
+  against 57.1 ms a step. Inductor already fuses the mask, softmax and product, so the fp32 tensor is never stored.
 - **Why the loop was launch-bound** (`pretrain-5m-rewire` before CUDA graphs, 19.4 steps a second): 57% of steps are
   narrow batches (width under 30, capped at 128 molecules, half the pairs or fewer), which the GPU finished before the
   CPU had issued the next step, while wide batches were GPU-bound. The driver's launch queue (about 1,000 entries)
@@ -121,22 +125,90 @@ the data loader gives 55 batches a second against 23.5 steps, collation 2 ms, an
   1k / 5k / 15k against .3050 / .1677 / .1129, accuracy .8848 / .9362 / .9585 against .8849 / .9366 / .9587 (the
   schedule now decays smoothly rather than by cosine, a separate change).
 - **Shared code:** both changes are in the encoder used by screens, fine-tunes and the kNN-memory refresh.
-- **Left:** batches are padded to 100 peaks; bucketing spectra by peak count would cut attention and FFN work but
-  changes which spectra share a batch and so the in-batch donors of ELECTRA, which makes it a training experiment.
-  The GEMMs (about 12 ms) and the masked attention (about 5.5 ms) are what remains.
+- **Padding:** removed without changing batches by the packed peak encoder of the
+  [optimisation pass](#optimisation-pass-2026-11-10).
 - `pretrain_encoder.py` does not pass `trainer.limit_train_batches` to the trainer, so a short check run needs to be
   stopped by hand.
 
+## Optimisation pass (2026-11-10)
+
+The [optimisation review](../research/review/2026-11-10-optimisation/INDEX.md) implemented in its
+[order](../research/review/2026-11-10-optimisation/implementation-order.md), on the 3090. Every kept change is
+bitwise or numerically equivalent (differences at bf16 rounding); none changes sampling or training behaviour.
+
+| Process | Before | After | Changes |
+|---|---|---|---|
+| GeMS step, compiled (batch 512) | 30.1 ms | 15.6 ms; real loop 57 steps a second with compilation and loader, a pass about 25 min | packed encoder |
+| Encoder-only screen step | 56-59 ms | 46.5 ms | fused search, packed encoder, view-split mixing and detector |
+| kNN search, one 256-query chunk | 15.3 ms | 7.3 ms | fused search |
+| kNN-memory refresh, one epoch | about 37 s | 24.5 s | packed encoder |
+| Validation-setup nearest Tanimoto, 1,846 molecules | 114 s | 0.3 s | GPU matmul of unpacked bits |
+| Prediction, 400 visible-test molecules × 64 samples | 424 s | 162 s | compiled denoiser, one sampling stream, fp16, and the above |
+
+**Kept (code):**
+
+- **Packed peak encoder** (`modeling/attention.py`: `PackedLayout`, `packed_layer`): every encoder layer runs on the
+  valid tokens only, with `varlen_attn` (FlashAttention) for half precision on sm80 and no dropout, otherwise padded
+  SDPA from the packed layout (the T4). The collates (`spectrum_tensors`, `GemsSpectra.collate`) carry
+  `peak_tokens`, the host-side token total. Batches are unchanged, so ELECTRA's in-batch donors are too. Same-seed
+  GeMS losses at 1k / 5k steps: .3126 / .1682 against .3130 / .1680, accuracy .8825 / .9364 against .8824 / .9365.
+  Outputs match the padded encoder exactly in fp32 and to bf16 rounding (relative 5e-3) under autocast.
+- **Fused kNN search** (`modeling/search.py`): a threshold from a 1/16 strided sample of the bank (the 256th best
+  there, minus 1/256, is a lower bound on the true 256th), then a Triton matmul that keeps only scores above it
+  (at most about 7k of 2.54M rows a query, capacity 16,384), then one small `topk`. Same 256 values as
+  `(queries @ bank.T).topk(256)`; slots differ only among ties. Survivors are sorted by row before the final
+  `topk`, since the kernel writes them in atomic order and tied scores would otherwise pick different rows from run to
+  run (the `pool-prior` probe's exact rebuild check caught it). Falls back to the plain search on overflow (an
+  empty bank in epoch 0), for a non-bf16 bank and before sm80.
+- **Sampler key and value cache** (`GraphDenoiser.prepare`, `CrossCondition`): each layer's cross-attention keys and
+  values and the condition summary are computed once per sample batch instead of at each of the 50 steps.
+- **View-split attention in the mixing layer and the detector** (`encoder_layer`, `decoder_layer`): 3.4% of an
+  encoder-only step.
+- **Nearest Tanimoto** (`evaluation/similarity.py`), **packed-key formula votes** (`vote_shares`, bitwise, 46×
+  faster), **one host transfer in `formula_votes`**, **cached peak hashes** (`peak_hashes.npy` in the spectra cache)
+  and **uint8 bonds to the RDKit pool**.
+- **Prediction** (`scripts/pipeline/predict.py`): compiled denoiser (`compile_denoiser`, shared with training), all
+  molecules encoded first and sampled in one size-sorted stream, fp16 autocast with an fp16 bank. Overlap with the
+  bf16, per-16-molecule original equals the overlap of two runs of the same code (top-1 the same for .777-.792 of
+  molecules, Jaccard .17-.18). T4 timing needs the Kaggle dry run ([backlog](../backlog/untried-ideas.md#tooling)).
+- **Pair-capped sample batches** (`sample_chunks`): 512 samples up to 60 heavy atoms, fewer above, so sampling
+  memory is bounded on a 16 GB T4.
+- **Launch environment:** `runner.sh`, `queue.sh`, the `justfile` and the Kaggle notebook all set
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; the `justfile` also sets `TMPDIR` and
+  `TORCHINDUCTOR_CACHE_DIR` to `~/.cache`. Decoder pretraining with CUDA graphs runs unchanged with it (58.7 against
+  58.4 ms a step, losses level).
+
+**Rejected (measured):**
+
+- **Losses-only compiled step (#2):** no gain (59.4 against 59.2 ms). The graph break at the memory update makes the
+  bit tokens a graph output, so the detector's backward runs anyway; skipping the tokens in encoder-only training
+  would stop the gate parameters' weight decay and change the warm starts later fine-tunes begin from.
+- **Blocked two-stage top-k (#15):** 13-25 ms against 10.3 ms for plain `topk` on the GPU, at every block size.
+- **CUDA graphs in GeMS (#9):** the packed step is GPU-bound (15.3 of 15.9 ms GPU time), so at most about 4%, for a
+  fixed token budget with dummy sequences.
+- **`max-autotune` in GeMS (#20):** 16.6 against 15.6 ms, and 158 s of autotuning.
+- **#4 (bucketed refresh)** is superseded by the packed encoder; **#21** (under 0.5%) and the eager solver loops
+  were not done.
+
+**Found on the way:**
+
+- **Re-validation is not comparable to in-training validation.** `validate_checkpoint.py` on `ft-gate-h` gives p̂
+  .0580 with the original code and .0588 with the new (paired +.0007 ± .0008, bits and formulas identical on all
+  503 rows), against .0667 in the run's own epoch-4 validation (−.0087 ± .0029). The torch random stream at
+  validation differs from the training process's. Compare re-validations only with re-validations.
+- **bf16 sensitivity of the decoder** (synthetic tokens, not checked on real ones): bf16 against fp32 in eager flips
+  34% of hydrogen argmaxes and moves bond logits by 1.4 on average (scale 2.3); compiled against eager in fp32 differs
+  by .34. On the visible test, fp16 prediction agrees with bf16 at the noise level.
+- **Decoder pretraining** now takes 58.4 ms a step at `graph_dim` 512 (37.6 ms was the narrower decoder).
+
 ## Fine-tuning: what is left
 
-- **The kNN-memory refresh** (92 s an epoch) is GPU-bound: per batch of 2,048 spectra, collation 1 ms and the encoder
-  100 ms; compiling the encoder there gives only 88 ms. Training already writes each batch's embeddings into memory,
-  so refreshing less often would save most of it, but changes the prior's freshness and needs a metric check.
-- **The kNN search** costs about 18 ms of the step (top-k over 2.5M entries); a fused search that keeps the top-k per
-  chunk would avoid materialising the score matrix with the same results.
+- **The kNN-memory refresh** (24.5 s an epoch after the packed encoder) could run less often, since training writes
+  each batch's embeddings into memory, but that changes the prior's freshness and needs a metric check.
 - **CUDA graphs** were not tried: the step is about 90% GPU-busy (unlike pretraining), and the memory write mutates a
   buffer inside the step.
-- **Validation sampling** is GPU-bound (about 95% while busy); further gains would come from fewer samples or steps.
+- **Validation sampling** is GPU-bound (about 95% while busy); further gains would come from fewer samples or steps,
+  which changes behaviour.
 
 ## Disk
 

@@ -7,26 +7,28 @@ from pydantic import Field
 from pydantic_settings import CliApp
 
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.config import load_config
-from enveda_casmi.data.dataset import MAX_SPECTRA, spectrum_tensors, token_layout
-from enveda_casmi.data.spectra import PEAK_COLUMNS, spectrum_arrays, spectrum_features
 from enveda_casmi.evaluation.metrics import SEPARATOR, validate_submission
-from enveda_casmi.inference.generation import (
-    FALLBACK_SMILES,
-    generate,
-    rank_by_count,
+from enveda_casmi.inference.forward_rerank import (
+    ForwardReranker,
+    measured_queries,
 )
+from enveda_casmi.inference.generation import FALLBACK_SMILES
+from enveda_casmi.inference.pipeline import molecule_candidates
+from enveda_casmi.inference.ranking import CandidateScorer, candidate_table
 from enveda_casmi.kaggle import discover_data_root
-from enveda_casmi.modeling.model import MoleculeModel
 
-MOLECULE_BATCH = 16
-UNKNOWN_STRUCTURE = -2
+SCORER = "scorer.json"
+RANKER = "ranker.pt"
 
 
 class PredictCLI(CLISettings):
     model_config = describe(
-        "Write submission.csv from an exported bundle: generate structures for each "
-        "test molecule and rank them"
+        "Write submission.csv from an exported bundle: for each test molecule, a "
+        "spectral list (the bank's structures by best memory-query cosine, queries' "
+        "timsTOF input off), a fingerprint list (the bundle's labelled structures and "
+        "the pool by predicted-fingerprint cosine) and generated structures, all within "
+        "the mass tolerance; every candidate gets match, fragmentation and database-prior "
+        "features, and the bundle's candidate scorer ranks them"
     )
 
     bundle: Path = Field(description="Exported bundle directory")
@@ -35,63 +37,79 @@ class PredictCLI(CLISettings):
         default=None,
         description="Directory of test.parquet; defaults to the Kaggle input mount",
     )
+    pool: Path = Field(
+        description="Structure pool directory (fingerprint gaps, graph codes, hydrogens)"
+    )
+    retrieval: Path = Field(
+        description="Retrieval cache directory (pool priors and graphless rows)"
+    )
+    glacier: Path | None = Field(
+        default=None,
+        description="GLACIER folder (glacier.pt, rerank.json): rerank the top "
+        "candidates of each molecule without a strong spectral match (best "
+        "spectral cosine below the gate) by the scorer score plus match statistics "
+        "of their GLACIER-predicted spectra against the measured ones of the "
+        "listed adducts",
+    )
     device: str = Field(default="cuda", description="Torch device, cuda or cpu")
 
     def cli_cmd(self) -> None:
-        config = load_config(self.bundle / "config.yaml")
         data_root = self.data_root or discover_data_root()
         device = torch.device(self.device if torch.cuda.is_available() else "cpu")
-        spectra = spectrum_features(
-            pl.read_parquet(
-                data_root / "test.parquet", columns=["molecule_id", *PEAK_COLUMNS]
-            )
+        found = molecule_candidates(
+            self.bundle, data_root, self.pool, self.retrieval, device
         )
-        arrays = spectrum_arrays(spectra, config.spectra)
-        model = MoleculeModel(config)
-        model.load_state_dict(
-            torch.load(self.bundle / "model.pt", map_location="cpu", weights_only=True)
-        )
-        model.to(device).eval()
-        random = np.random.default_rng(config.seed)
-        groups = (
-            spectra.with_row_index("position")
-            .group_by("molecule_id", maintain_order=True)
-            .agg(pl.col("position").head(MAX_SPECTRA), pl.col("neutral_mass").median())
-        )
-        rows = []
-        for part in groups.iter_slices(MOLECULE_BATCH):
-            positions = part["position"].to_list()
-            indices = np.concatenate(positions)
-            batch = {
-                key: value.to(device)
-                for key, value in spectrum_tensors(arrays, indices, indices).items()
-            }
-            owners = np.repeat(
-                np.arange(len(positions)), [len(item) for item in positions]
-            )
-            batch["spectrum_molecule"] = torch.from_numpy(owners).to(device)
-            batch |= token_layout(arrays.counts[indices], owners, len(positions))
-            batch["spectrum_structures"] = torch.full(
-                (len(indices),), UNKNOWN_STRUCTURE, device=device
-            )
-            with (
-                torch.inference_mode(),
-                torch.autocast(device.type, dtype=torch.bfloat16),
-            ):
-                tokens = model.encoder(batch)
-                results = generate(
-                    model,
-                    tokens,
-                    part["neutral_mass"].to_list(),
-                    config.generation.samples,
-                    config,
-                    random,
-                    tokens.votes,
+        guesses = found.config.generation.guesses
+        scorer = CandidateScorer.load(self.bundle / SCORER)
+        head = None
+        if (self.bundle / RANKER).exists():
+            from enveda_casmi.inference.head import HeadRanker
+
+            head = HeadRanker(self.bundle / RANKER, found, device)
+        tables = [
+            candidate_table(molecule, molecule_lists)
+            for molecule, molecule_lists in zip(found.inputs, found.lists, strict=True)
+        ]
+        if head is None:
+            scores = [scorer.scores(features) for _, features in tables]
+            orders = [np.argsort(-values, kind="stable") for values in scores]
+            if self.glacier is not None and any(keys for keys, _ in tables):
+                reranker = ForwardReranker.load(self.glacier, device)
+                smiles = [
+                    [molecule.structures[key].smiles for key in keys]
+                    for molecule, (keys, _) in zip(found.inputs, tables, strict=True)
+                ]
+                chosen = [reranker.reranks(features) for _, features in tables]
+                orders = reranker.reordered(
+                    scores,
+                    smiles,
+                    chosen,
+                    measured_queries(
+                        data_root, found.molecule_ids, found.config, reranker.adducts
+                    ),
+                    progress=True,
                 )
-            for name, result in zip(part["molecule_id"], results, strict=True):
-                guesses = rank_by_count(result.candidates, config.generation.guesses)
-                smiles = [item.smiles for item in guesses] or [FALLBACK_SMILES]
-                rows.append((name, SEPARATOR.join(smiles)))
+            ranked = [
+                [keys[index] for index in order[:guesses]]
+                for (keys, _), order in zip(tables, orders, strict=True)
+            ]
+        else:
+            ranked = [
+                head.ranked(index, keys, features, guesses)
+                for index, (keys, features) in enumerate(tables)
+            ]
+        rows = [
+            (
+                name,
+                SEPARATOR.join(
+                    [molecule.structures[key].smiles for key in keys]
+                    or [FALLBACK_SMILES]
+                ),
+            )
+            for name, molecule, keys in zip(
+                found.molecule_ids, found.inputs, ranked, strict=True
+            )
+        ]
         submission = pl.DataFrame(rows, schema=["molecule_id", "smiles"], orient="row")
         validate_submission(
             submission, pl.read_csv(data_root / "sample_submission.csv")

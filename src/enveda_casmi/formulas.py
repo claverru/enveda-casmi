@@ -20,6 +20,8 @@ HETERO_LIMITS = (16, 40, 9, 3, 4, 6, 3, 3)
 MAX_MASS = 1300.0
 MAX_CARBONS = 110
 FORMULA_SCALE = 10.0
+KEY_WIDTHS = np.array([256, 128, 32, 64, 16, 4, 8, 8, 4, 4])
+KEY_STRIDES = np.cumprod([1, *KEY_WIDTHS[:-1]])
 
 
 @cache
@@ -64,3 +66,9 @@ def formula_scores(
 ) -> np.ndarray:
     residual = formulas / FORMULA_SCALE - mean
     return -0.5 * (residual**2 * np.exp(-log_variance) + log_variance).sum(axis=1)
+
+
+def formula_keys(formulas: np.ndarray) -> np.ndarray:
+    counts = formulas.astype(np.int64)
+    inside = ((counts >= 0) & (counts < KEY_WIDTHS)).all(axis=1)
+    return np.where(inside, counts @ KEY_STRIDES, -1)

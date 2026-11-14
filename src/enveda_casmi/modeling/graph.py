@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -13,6 +14,11 @@ from enveda_casmi.chemistry import (
     VALENCES,
 )
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.modeling.attention import (
+    attend,
+    projected_heads,
+    projection_weights,
+)
 from enveda_casmi.modeling.tokens import SpectrumTokens
 
 TIME_FREQUENCIES = 32
@@ -144,6 +150,15 @@ def summarise(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return torch.cat([mean, peak], dim=-1)
 
 
+@dataclass(frozen=True)
+class CrossCondition:
+    keys: tuple[torch.Tensor, ...]
+    values: tuple[torch.Tensor, ...]
+    padding: torch.Tensor
+    summary: torch.Tensor
+    dtype: torch.dtype
+
+
 class GraphLayer(nn.Module):
     def __init__(
         self, dim: int, token_dim: int, edge_dim: int, heads: int, dropout: float
@@ -250,22 +265,32 @@ class GraphLayer(nn.Module):
         )
         return new_nodes, new_edges, self.global_out(new_globals)
 
+    def project(self, tokens: SpectrumTokens) -> tuple[torch.Tensor, torch.Tensor]:
+        _, key_weight, value_weight = projection_weights(self.cross)
+        _, key_bias, value_bias = self.cross.in_proj_bias.chunk(3)
+        return (
+            projected_heads(tokens.values, key_weight, key_bias, self.heads),
+            projected_heads(tokens.values, value_weight, value_bias, self.heads),
+        )
+
     def forward(
         self,
         nodes: torch.Tensor,
         edges: torch.Tensor,
         globals_: torch.Tensor,
-        tokens: SpectrumTokens,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        padding: torch.Tensor,
         mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        queried = self.cross_norm(nodes)
-        crossed, _ = self.cross(
-            queried,
-            tokens.values,
-            tokens.values,
-            key_padding_mask=tokens.padding,
-            need_weights=False,
+        cross = self.cross
+        queries = projected_heads(
+            self.cross_norm(nodes),
+            projection_weights(cross)[0],
+            cross.in_proj_bias.chunk(3)[0],
+            self.heads,
         )
+        crossed = attend(cross, queries, keys, values, padding)
         nodes = nodes + self.dropout(crossed)
         new_nodes, new_edges, new_globals = self.attend(nodes, edges, globals_, mask)
         nodes = self.node_norm(nodes + self.dropout(new_nodes))
@@ -328,6 +353,16 @@ class GraphDenoiser(nn.Module):
             "maxima", torch.from_numpy(MAX_VALENCES).long(), persistent=False
         )
 
+    def prepare(self, tokens: SpectrumTokens) -> CrossCondition:
+        projected = [layer.project(tokens) for layer in self.layers]
+        return CrossCondition(
+            tuple(keys for keys, _ in projected),
+            tuple(values for _, values in projected),
+            tokens.padding,
+            self.condition(tokens.summary()),
+            tokens.values.dtype,
+        )
+
     def forward(
         self,
         atoms: torch.Tensor,
@@ -335,7 +370,7 @@ class GraphDenoiser(nn.Module):
         hydrogens: torch.Tensor,
         time: torch.Tensor,
         formulas: torch.Tensor,
-        tokens: SpectrumTokens,
+        condition: CrossCondition,
         mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         used = self.orders[bonds].sum(dim=-1)
@@ -351,7 +386,7 @@ class GraphDenoiser(nn.Module):
             node_cycles, total_cycles, pair_walks = cycle_features(bonds, mask)
             node_fragments, total_fragments = fragment_features(bonds, mask)
             node_neighbours = neighbour_features(bonds, atoms, mask)
-        dtype = tokens.values.dtype
+        dtype = condition.dtype
         nodes = (
             self.atom(atoms)
             + self.valence_gap(gap.to(dtype))
@@ -382,7 +417,7 @@ class GraphDenoiser(nn.Module):
         globals_ = self.globals(
             torch.cat(
                 [
-                    encode_time(time).to(tokens.values.dtype),
+                    encode_time(time).to(condition.dtype),
                     torch.stack(
                         [
                             total / ATOM_SCALE,
@@ -391,17 +426,21 @@ class GraphDenoiser(nn.Module):
                             budget,
                         ],
                         dim=1,
-                    ).to(tokens.values.dtype),
-                    total_fragments.to(tokens.values.dtype),
-                    total_cycles.to(tokens.values.dtype),
+                    ).to(condition.dtype),
+                    total_fragments.to(condition.dtype),
+                    total_cycles.to(condition.dtype),
                 ],
                 dim=-1,
             )
         )
-        globals_ = globals_ + self.condition(tokens.summary())
+        globals_ = globals_ + condition.summary
         globals_ = globals_ + self.deficit(deficit.unsqueeze(-1).to(globals_.dtype))
-        for layer in self.layers:
-            nodes, edges, globals_ = layer(nodes, edges, globals_, tokens, mask)
+        for layer, keys, values in zip(
+            self.layers, condition.keys, condition.values, strict=True
+        ):
+            nodes, edges, globals_ = layer(
+                nodes, edges, globals_, keys, values, condition.padding, mask
+            )
         logits = self.output(edges) + F.one_hot(bonds, len(BOND_ORDERS)).to(edges.dtype)
         logits = (logits + logits.transpose(1, 2)) / 2
         return logits * pairs, self.hydrogens(nodes)

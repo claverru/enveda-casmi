@@ -72,3 +72,12 @@ Moved from `docs/backlog/untried-ideas.md` on 2026-11-03; the full earlier text 
   misassigned); no such molecule in the 415,000 sampled. Making that exact needs per-atom data in the caches.
   Decoding still builds molecules with RDKit's default valences (`molecule_from_graph`), so a sampled hydride
   loses its extra hydrogens.
+- Known structures and library search (closed 2026-11-11): built as the spectral and fingerprint lists of the
+  inference (`src/enveda_casmi/inference/retrieval.py`): the kNN bank's structures by spectrum-embedding cosine, and
+  the labelled set plus the 85.8M PubChem + COCONUT pool by predicted-fingerprint cosine, both within ±10 ppm.
+  timsTOF evaluation set .381 → .607 ([timsTOF evaluation set](../../research/evaluation/timstof-eval-set.md)).
+- Analogue channel (closed 2026-11-11): mass-shifted entropy analogues as ranking features, from the public
+  notebooks. Strong on the validation fingerprint list (hit@1 .639 → .698), but inside the candidate scorer it did
+  not transfer to the timsTOF set (natural-product subset .806 with it against .864 without) and cost 7.6 min of
+  25.5 on the T4; removed ([analogue channel](../../research/encoder/analogue-channel.md)).
+

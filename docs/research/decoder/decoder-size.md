@@ -3,7 +3,7 @@
 **Status, 2026-11-08.** Recommendation B was adopted: `pretrain-full-d512` (d512, edge 64, 5 layers) on the full cache
 ([Full-cache pretraining](../../ongoing/full-pretraining.md)).
 
-Question: which `GraphDenoiser` size to pretrain on `data/prepared/pretraining-da70167cce11` (85,762,833 structures,
+Question: which `GraphDenoiser` size to pretrain on `data/prepared/pretraining-v1.1-da70167cce11` (85,762,833 structures,
 compact, at most 80 heavy atoms), and how long one pass takes at each size. Sections 1-4 are estimates from code,
 configs, metrics CSVs, run logs and a profiler log; the [measurement](#measured-2026-11-07) replaces their timings.
 

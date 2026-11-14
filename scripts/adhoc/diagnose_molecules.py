@@ -7,7 +7,7 @@ import torch
 
 from enveda_casmi.chemistry import ADDUCTS
 from enveda_casmi.config import ExperimentConfig
-from enveda_casmi.data.dataset import STRUCTURES
+from enveda_casmi.data.dataset import STRUCTURES, batch_to
 from enveda_casmi.evaluation.metrics import reciprocal_rank
 from enveda_casmi.inference.generation import generate, rank_by_score
 from enveda_casmi.modeling.memory import refresh_memory
@@ -35,10 +35,7 @@ with torch.autocast("cuda", dtype=torch.bfloat16):
 rows = []
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
     for batch_index, batch in enumerate(data.val_dataloader()):
-        batch = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in batch.items()
-        }
+        batch = batch_to(batch, device)
         tokens = model.encoder(batch)
         results = generate(
             model,

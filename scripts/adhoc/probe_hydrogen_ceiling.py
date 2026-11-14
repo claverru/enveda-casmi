@@ -8,6 +8,7 @@ from pydantic_settings import CliPositionalArg
 from tqdm import tqdm
 
 from enveda_casmi.config import load_config, parse_experiment_arguments
+from enveda_casmi.data.dataset import batch_to
 
 CONDITIONS = ("base", "true-h")
 LOCKED = -1e4
@@ -59,12 +60,13 @@ def denoise(model, tokens, atoms, mask, formulas, truth, clamp):
     hydrogens = diffusion.prior_hydrogens(atoms, mask)
     if clamp:
         hydrogens = truth
+    condition = model.denoiser.prepare(tokens)
     curve = []
     ends = []
     for step in range(diffusion.steps, 0, -1):
         time = torch.full((len(atoms),), step / diffusion.steps, device=atoms.device)
         logits, hydrogen_logits = model.denoiser(
-            atoms, bonds, hydrogens, time, formulas, tokens, mask
+            atoms, bonds, hydrogens, time, formulas, condition, mask
         )
         heads = hydrogen_logits.float()
         curve.append(exact(heads.argmax(dim=-1)))
@@ -227,10 +229,7 @@ def main() -> None:
     gate_error = 0.0
     with torch.inference_mode(), autocast:
         for batch in tqdm(data.val_dataloader(), desc="encode"):
-            batch = {
-                key: value.to(device) if isinstance(value, torch.Tensor) else value
-                for key, value in batch.items()
-            }
+            batch = batch_to(batch, device)
             tokens = model.encoder(batch)
             strengths = tokens.logits.float().sigmoid().gather(1, tokens.chosen)
             fixed = torch.sigmoid(

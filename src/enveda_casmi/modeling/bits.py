@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from enveda_casmi.modeling.attention import decoder_layer
+
 TOP_BITS = 64
 GATE_SLOPE = 10.0
 GATE_CENTRE = 0.3
@@ -65,9 +67,9 @@ class BitPredictor(nn.Module):
         values = self.embedding(chosen.indices)
         strengths = chosen.values.unsqueeze(-1)
         values = values + self.strength(strengths.to(dtype))
-        context = self.detector(
-            values, spectrum.values, memory_key_padding_mask=spectrum.padding
-        )
+        context = values
+        for layer in self.detector.layers:
+            context = decoder_layer(layer, context, spectrum.values, spectrum.padding)
         detection = self.detection(context).squeeze(-1).float() + self.gate_slope * (
             chosen.values - self.gate_centre
         )

@@ -1,6 +1,6 @@
 # External spectra
 
-**Status, 2026-11-08.** Sources surveyed and checked against our training data on 2026-11-06. The GNPS ion-mobility
+**Status, 2026-11-11.** TIMS-Bench's library parquet read on 2026-11-11. Sources surveyed and checked against our training data on 2026-11-06. The GNPS ion-mobility
 spectra already in `train.parquet` were re-flagged as timsTOF ([timsTOF flag fix](../ongoing/autoresearch/bit-pretraining.md));
 the Multiplex Synthesis Library and GeMS are untried ideas in the [backlog](../backlog/untried-ideas.md#representation).
 Nothing here has been added to training.
@@ -83,9 +83,7 @@ parse. GNPS files: `https://external.gnps2.org/gnpslibrary/<LIBRARY>.mgf` (Multi
   public timsTOF datasets and 3 ground-truth sets; `plant_spikein_lib.pq` (290 spectra, 39 structures),
   `nist_srm_spikein_lib.pq` (80 metabolites, no spectra), `reframe_spikein_lib.pq`, `reframe_ms2s_with_ccs.parquet`
   (7,219 spectra, 5,356 structures), `reframe_smiles_list.csv` (12,451 compounds) and
-  `all_sorted_library_spectra.parquet` (2.2 GB, not read). The notebook output shows the last file uses the
-  competition's own harmonised schema (`ingest_lib` such as `gnps_2025-05-06_2025-06-26`, `normalized_adduct`), most
-  likely a sibling of `train.parquet`.
+  `all_sorted_library_spectra.parquet` ([below](#tims-bench-library-parquet)).
 - Every spike-in and ReFRAME structure is already ours (plant 39/39, NIST SRM 75/75, ReFRAME 5,356/5,356). The
   ReFRAME compound list has 3,625 keys not in train and the MSV000098263 confident annotations 1,729, neither with
   clean library spectra.
@@ -94,6 +92,92 @@ parse. GNPS files: `https://external.gnps2.org/gnpslibrary/<LIBRARY>.mgf` (Multi
   withaferin A, ursolic acid and others) are class-1 plant natural products, and 4 of the 39 are in
   `enveda-np-examples`. Using them is allowed, but treat them as potential near-duplicates of test spectra: validation
   on similar molecules would be optimistic.
+
+#### TIMS-Bench library parquet
+
+Read 2026-11-11. The zip member is deflated (1.76 GB compressed, local header at byte 7,357,345,859), so only its byte
+range was downloaded and inflated (CRC checked) to `data/external/tims-bench/all_sorted_library_spectra.parquet`
+(git-ignored). Beside it: `light.parquet` (all columns but peaks), `tims_subset.parquet` (the three timsTOF libraries
+with peaks, 9,884 rows) and `work/` (scripts; `tims_annotated.parquet` has one row per timsTOF spectrum with its group
+and duplicate flags).
+
+- 3,906,253 spectra, 109,576 InChIKeys; 2,893,050 positive, 1,005,059 negative, 8,144 null. Columns: `inchikey_2d`
+  (a full 27-character InChIKey despite the name, never null), `ingest_lib`, `instrument_type`, `ionization_mode`,
+  `normalized_adduct`, `normalized_mzs`, `normalized_intensities`, `precursor_mz`, `precursor_charge`,
+  `precursor_error_ppm`, `num_peaks`, `ion_formula`, `experimental`, `NUMBER_FILTERED_PEAKS`, `esn` (all null),
+  `__index_level_0__`. No SMILES, spectrum ID, collision energy, CCS or retention time.
+- It is the competition's reference library snapshot (same `ingest_lib` dates) without `enveda-180`, `spectraverse`
+  and `msdial`, plus NIST23 and the three TIMS-Bench spike-in sets. Its `gnps` has no `ToF` (ion-mobility) rows. Adducts
+  use another notation (`[M-HO]+` for `[M+H-H2O]+`, `[M+H4N]+`); top: `[M+H]+` 1.61M, `[M-H]-` 616k, `[M+Na]+` 349k.
+- It holds no spectra from the 10 public timsTOF datasets; those exist only as the zip's feature tables.
+
+| `ingest_lib` | Spectra | InChIKeys | Positive | Instruments |
+|---|---|---|---|---|
+| `nist23_2025-05-07_2025-06-25` | 1,875,764 | 47,368 | 1,436,792 | HCD, IT-FT, Q-TOF |
+| `gnps_2025-05-06_2025-06-26` | 847,190 | 51,993 | 623,031 | Orbitrap 676,983, qTof 61,196, others |
+| `pluskal_ms2_2025-06-27` | 563,289 | 46,922 | 337,211 | Orbitrap |
+| `riken_…`, `mona_…`, `massbank_…` | 368,806 / 140,306 / 97,319 | 16,207 / 13,660 / 7,912 | 327,284 / 97,332 / 65,523 | mixed |
+| `reframe_spikein_lib` | 7,219 | 5,356 | null metadata | timsTOF (REFRAME-CCS) |
+| `drug_plus_…`, `masaryk_…`, `casmi22_…` | 2,546 / 655 / 494 | 2,540 / 417 / 491 | 2,546 / 655 / 301 | mixed |
+| `plasma_spikein_internal_lib` | 2,375 | 126 | 2,375 | Bruker timsTOF |
+| `plant_natural_products_spikein_extracted` | 290 | 39 | null metadata | timsTOF |
+
+**timsTOF spectra.** Only the three spike-in libraries (9,884 spectra). `plasma_spikein_internal_lib` exists only in
+this file: Enveda timsTOF, positive, 126 InChIKeys (80 first blocks), endogenous plasma metabolites (amino acids,
+organic acids, acylcarnitines, bile acids, catecholamines), median neutral mass 183 Da. Adducts: `[M+H]+` 529, `[M+Na]+`
+233, `[2M+H]+` 230, `[M+H-H2O]+` 225, `[M+NH4]+` 160, `[M+H-2H2O]+` 154, `[2M+Na]+` 138, `[M+K]+` 68, others. Median 17
+peaks (1 to 154), intensities scaled to max 1. Its `[M+H]+` precursors sit 0.65 mDa above theory, like
+`enveda-np-examples` (0.69): the electron-mass correction is not applied. Plant and REFRAME rows have no polarity,
+adduct or instrument; plant adducts were inferred from the precursor and the train SMILES mass (15 ppm).
+
+**Against our training data.** Keyed by InChIKey first block against train `inchikey14`; timsTOF in train is the
+prepared `timstof` flag (spectra-v2-9f0d26c510ae). Counts in brackets are test adducts with at least 5 peaks (plant:
+inferred test adducts).
+
+| Group | Plasma spectra | Plasma structures | Plant spectra | Plant structures | REFRAME spectra / structures |
+|---|---|---|---|---|---|
+| In train with timsTOF spectra | 867 (450) | 13 | 127 (44) | 11 | 7,219 / 5,356 |
+| In train only through non-timsTOF spectra | **1,492 (787)** | **65 (60)** | **163 (72)** | **28 (21)** | 0 |
+| Not in train, NIST23 references only | 16 (10) | 2 | 0 | 0 | 0 |
+| In neither train nor the file's libraries | 0 | 0 | 0 | 0 | 0 |
+
+- Inside the test mass range (157 to 1,159 Da) the class-1 plasma set keeps 679 spectra of 40 structures. Those
+  structures have a median of about 200 non-timsTOF train spectra each. 6 plasma and 4 plant structures are also in
+  `enveda-np-examples`.
+- Class 2/3-like timsTOF queries: none usable (2 plasma structures, below the test mass range, referenced only by NIST23).
+- Non-NIST library structures not in train: 758; NIST23 structures not in train: 34,506 (banned).
+- Duplicates, with `clean_peaks` (100 peaks, precursor + 2 Da) and the `hash_peaks` hash against `peak_hashes.npy`:
+  exact matches plasma 1, plant 0, REFRAME 8; m/z-only hash plasma 2, plant 0, REFRAME 72 (mostly few-peak collisions
+  with `riken`). A loose key (precursor and top-5 m/z rounded to 0.01 Da) matches plasma 81, plant 7 and REFRAME
+  6,853: REFRAME is the GNPS REFRAME-CCS library already in train `gnps` (`ToF`), reprocessed. The plasma and plant
+  spectra are not in train.
+
+**Use as a test-like evaluation set.** Built on 2026-11-11 as the [timsTOF evaluation set](evaluation/timstof-eval-set.md).
+
+- Class 1 at test conditions: the 787 plasma spectra (60 structures) and 72 plant spectra (21 structures) whose
+  structures are in train only through non-timsTOF spectra. Query them against the train reference library and score
+  the metric key's rank (top-1, MRR) and the full pipeline score. Apply the positive-mode electron-mass correction to
+  the plasma spectra, as for `enveda-180`; plant precursors sit 0.44 mDa above theory, so their status is unclear.
+  Report the timsTOF-in-train groups (450 + 44 spectra) separately: they are easier than the test.
+- Held-out molecules: remove the 93 class-1 structures' spectra from training and keep them only as references, to
+  measure class-1 retrieval for molecules the model never trained on; also remove them from the references for
+  class 2/3-like timsTOF queries against PubChem or COCONUT candidates. This costs 93 of 275,810 train structures.
+- REFRAME adds 2,882 timsTOF spectra (2,090 drug structures) with non-timsTOF train spectra, but only if the 7,562 train
+  timsTOF spectra on those structures (mostly `gnps` `ToF`) are withheld from training and references.
+- 60 structures is small: top-1 at 50% has a standard error of about 6 points per structure. Use it to choose
+  directions, not to separate close runs.
+
+**Risks.**
+
+- NIST23 is 48% of the file despite the CC BY 4.0 record; NIST is banned by organiser ruling. Filter
+  `ingest_lib` before any other use and never use those rows.
+- Domain gap: the plasma molecules are small metabolites (median 183 Da against the test's 348), not natural products;
+  only the plant spike-ins resemble the test.
+- Near-duplicates of hidden test: plasma and plant spectra are Enveda timsTOF from the same period, and the plant
+  natural products could be hidden-test class-1 molecules. Keep these spectra out of training while they serve as
+  the evaluation set, or the score is optimistic; a final model may still train on them.
+- Licence: plasma, plant and REFRAME spectra are public under CC BY 4.0 (attribution), so they count as freely
+  available external data.
 
 ## Other labelled sources
 
@@ -104,8 +188,9 @@ parse. GNPS files: `https://external.gnps2.org/gnpslibrary/<LIBRARY>.mgf` (Multi
 | MSnLib MS3+ trees ([zenodo 11163380](https://zenodo.org/records/11163380), v8, 17.6 GB) | over 2M spectra, 30k+ molecules | Fragment-ion spectra labelled with the parent molecule | Not usable as MS2 labels |
 
 Checked and not useful: MassSpecGym (about 99% in ours); NPLIB1/CANOPUS (GNPS subset and SIRIUS-group data,
-probably banned); MIST, MSNovelist, ICEBERG and GLACIER training sets (NIST20, banned, including simulations from
-NIST-trained models); MSnLib MS2 (already `pluskal_ms2`); GNPS-CONJUGATED-METABOLOME (no SMILES, see below);
+probably banned); MIST and MSNovelist training sets and the NIST-trained ICEBERG and GLACIER weights (NIST20, banned, including
+simulations from NIST-trained models; the MassSpecGym-trained ICEBERG and GLACIER weights are MIT and allowed, checked
+at the source in [forward models](encoder/forward-models.md#1-licences-and-weights)); MSnLib MS2 (already `pluskal_ms2`); GNPS-CONJUGATED-METABOLOME (no SMILES, see below);
 GNPS-DRUG-ANALOG, GNPS-IIMN-PROPOGATED and ALL_GNPS with propagated annotations (inferred labels); FragHub (a
 harmonisation tool, CeCILL-2.1, no new spectra); HMDB experimental MS/MS (from MoNA and MassBank, rest predicted);
 CASMI (already a GNPS library); BMDMS-NP (almost certainly in ours via gnps or riken, unverified); NIST26, mzCloud
@@ -130,5 +215,7 @@ MassBank, MoNA and RIKEN duplicates and the Multiplex library.
   (about 67k spectra), and keep it out of validation.
 - Skip ION-MOBILITY, REFRAME-CCS, TIMS-Bench and the small natural-product libraries as structure sources: together
   they add 11 new passing structures.
+- TIMS-Bench's plasma and plant spike-ins are the only test-like class-1 evaluation set found: 859 timsTOF spectra of
+  93 structures that train has only as non-timsTOF spectra ([TIMS-Bench library parquet](#tims-bench-library-parquet)).
 - No public labelled negative-mode timsTOF set beyond enveda-180 and enveda-np-examples was found. An unlabelled
   timsTOF or negative corpus has to be built from MassIVE through the ReDU dump.

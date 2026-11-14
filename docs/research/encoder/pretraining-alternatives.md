@@ -80,7 +80,7 @@ is added.
 
 ### 1.3 A 256-d structure space can be Tanimoto-faithful; the decoder's bit embedding is not
 
-The probe used 1,000 query structures against 20,000 others from `structures-8b38dd6ea23b/fingerprints.npy`, taking
+The probe used 1,000 query structures against 20,000 others from `structures-v1-8b38dd6ea23b/fingerprints.npy`, taking
 the top 256 by Tanimoto per query [local].
 
 | Space | Within-top-32 Spearman with Tanimoto ↑ | Nearest-neighbour hit ↑ |
@@ -272,7 +272,7 @@ start.
 - Data: training-fold spectra of `configs/baseline.yaml`, fold 0 held out as in stage 2, through the existing
   `MoleculeDataset`. The batch is 512 spectra from 512 distinct structures. A second arm adds option 5's Multiplex
   spectra.
-- Negatives: 8 same-formula structures per spectrum from `data/prepared/pretraining-4a732d200b2c` (4,381,818
+- Negatives: 8 same-formula structures per spectrum from `data/prepared/pretraining-v1.1-4a732d200b2c` (4,381,818
   structures, leak-free, `formulas.npy` int16 × 10, fingerprints as on-bit offsets). They come from a one-off
   formula → rows index (a sort by a formula hash, CPU, minutes).
 - Fingerprint encoder: `g = normalize(Linear(512, 256)(GELU(Linear(4096, 512)(fp))))`.
@@ -390,10 +390,10 @@ The probes are small numpy and torch scripts, not kept in the repository. Each r
   precursor order, seed 0).
 - **GeMS runs:** `h5py` reads of `name`, `RT` and `precursor_mz` only (rand500k whole; GeMS-A rows 0, 10M and 21M,
   300k each).
-- **Structure spaces:** 21,000 random rows (seed 0) of `structures-8b38dd6ea23b/fingerprints.npy`, and
+- **Structure spaces:** 21,000 random rows (seed 0) of `structures-v1-8b38dd6ea23b/fingerprints.npy`, and
   `encoder.predictor.embedding.weight` from `outputs/training/pretrain-full-d512/decoder-pass-1.pt`.
 - **Missing-value codes:** the `energy`, `signal_level` and `adduct_id` columns of
-  `data/prepared/spectra-9f0d26c510ae/spectra.parquet`.
+  `data/prepared/spectra-v2-9f0d26c510ae/spectra.parquet`.
 
 The probe scripts (`iso.py`, `cues.py`, `fpspace.py`) are kept in `outputs/analysis/pretraining-alternatives/`.
 
@@ -590,8 +590,8 @@ Both probes run under `OMP_NUM_THREADS=4 nice -n 19` in under 10 minutes, numpy 
   scored on the second.
 - **Neighbour ranking:** `found.npy`, `scores.npy` and `spectra_rows.parquet` from
   `outputs/analysis/novel-signal/base_nb/`. Slices from `../base/frame.parquet`. Training spectra per structure from
-  `spectra.parquet` joined to `structures-8b38dd6ea23b/labels.parquet`; peaks from the memory-mapped
-  `spectra-9f0d26c510ae/{mzs,intensities}.npy`; Tanimoto from `fingerprints.npy`. Up to 4 spectra per fetched
+  `spectra.parquet` joined to `structures-v1-8b38dd6ea23b/labels.parquet`; peaks from the memory-mapped
+  `spectra-v2-9f0d26c510ae/{mzs,intensities}.npy`; Tanimoto from `fingerprints.npy`. Up to 4 spectra per fetched
   structure, seed 0; spectra with fewer than 8 valid neighbours or constant Tanimoto skipped.
 
 ## Objective H: DINO-style self-distillation

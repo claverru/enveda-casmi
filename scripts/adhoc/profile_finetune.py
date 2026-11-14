@@ -58,53 +58,58 @@ class Timer(Callback):
         self.validation.append(time.perf_counter() - self.started)
 
 
-config = load_config(Path(sys.argv[1]))
-label = sys.argv[2]
-resolved = config.model_dump(mode="json")
-resolved["paths"]["decoder_weights"] = sys.argv[3]
-L.seed_everything(config.seed, workers=True)
-module = MoleculeModule(resolved)
-data = MoleculeDataModule(config, 0)
-timer = Timer()
-trainer = run_trainer(
-    OUTPUT / label,
-    config.trainer.precision,
-    1,
-    [timer],
-    max_steps=STEPS,
-    limit_val_batches=0,
-    num_sanity_val_steps=0,
-    enable_checkpointing=False,
-)
-trainer.fit(module, data)
-first, last = TIMED
-elapsed = timer.marks[last] - timer.marks[first]
-print(
-    f"{label} training: {(last - first) / elapsed:.2f} steps/s, "
-    f"{elapsed / (last - first) * 1000:.1f} ms per step, "
-    f"peak memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB"
-)
-if os.environ.get("SKIP_EVAL") == "1":
-    sys.exit(0)
-module.cuda()
-with torch.inference_mode():
-    torch.cuda.synchronize()
+def main() -> None:
+    config = load_config(Path(sys.argv[1]))
+    label = sys.argv[2]
+    resolved = config.model_dump(mode="json")
+    resolved["paths"]["decoder_weights"] = sys.argv[3]
+    L.seed_everything(config.seed, workers=True)
+    module = MoleculeModule(resolved)
+    data = MoleculeDataModule(config, 0)
+    timer = Timer()
+    trainer = run_trainer(
+        OUTPUT / label,
+        config.trainer.precision,
+        1,
+        [timer],
+        max_steps=STEPS,
+        limit_val_batches=0,
+        num_sanity_val_steps=0,
+        enable_checkpointing=False,
+    )
+    trainer.fit(module, data)
+    first, last = TIMED
+    elapsed = timer.marks[last] - timer.marks[first]
+    print(
+        f"{label} training: {(last - first) / elapsed:.2f} steps/s, "
+        f"{elapsed / (last - first) * 1000:.1f} ms per step, "
+        f"peak memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB"
+    )
+    if os.environ.get("SKIP_EVAL") == "1":
+        sys.exit(0)
+    module.cuda()
+    with torch.inference_mode():
+        torch.cuda.synchronize()
+        begin = time.perf_counter()
+        refresh_memory(module.model.encoder, data.train_set)
+        torch.cuda.synchronize()
+    print(f"{label} memory refresh: {time.perf_counter() - begin:.1f} s")
+    validator = run_trainer(
+        OUTPUT / f"{label}-validate",
+        config.trainer.precision,
+        1,
+        [timer],
+        enable_checkpointing=False,
+    )
     begin = time.perf_counter()
-    refresh_memory(module.model.encoder, data.train_set)
-    torch.cuda.synchronize()
-print(f"{label} memory refresh: {time.perf_counter() - begin:.1f} s")
-validator = run_trainer(
-    OUTPUT / f"{label}-validate",
-    config.trainer.precision,
-    1,
-    [timer],
-    enable_checkpointing=False,
-)
-begin = time.perf_counter()
-validator.validate(module, data)
-total = time.perf_counter() - begin
-print(
-    f"{label} validation: {total:.1f} s in total, batches "
-    + ", ".join(f"{value:.1f}" for value in timer.validation)
-    + " s"
-)
+    validator.validate(module, data)
+    total = time.perf_counter() - begin
+    print(
+        f"{label} validation: {total:.1f} s in total, batches "
+        + ", ".join(f"{value:.1f}" for value in timer.validation)
+        + " s"
+    )
+
+
+if __name__ == "__main__":
+    main()

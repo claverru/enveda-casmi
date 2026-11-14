@@ -182,7 +182,7 @@ Both are additions or replacements of the process, so they rank after the remova
 
 ### Protocol
 
-- Each run: incumbent code with one change, a 16-minute short pretraining (one pass over `pretraining-4d3304373b54`,
+- Each run: incumbent code with one change, a 16-minute short pretraining (one pass over `pretraining-v1.1-4d3304373b54`,
   seed 0), then `benchmark_decoder.py`. About 21 minutes a run, roughly 2.8 runs an hour.
 - Reference: the mean of `pretrain-short-base` and `-s1` (true fingerprint): found 8.85% (band 8.0–9.7), Tanimoto
   .376, valid 88.7%, kept 94.0%, 7+-ring 68.6%, bridged 61.0%.

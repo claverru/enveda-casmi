@@ -5,14 +5,15 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from enveda_casmi.chemistry import OTHER_ADDUCT
+from enveda_casmi.data.dataset import INTENSITIES, MZS, peak_tokens
 
 MISSING = -1.0
 
 
 class GemsSpectra(Dataset):
     def __init__(self, directory: Path, min_peaks: int):
-        self.mzs = np.load(directory / "mzs.npy", mmap_mode="r")
-        self.intensities = np.load(directory / "intensities.npy", mmap_mode="r")
+        self.mzs = np.load(directory / MZS, mmap_mode="r")
+        self.intensities = np.load(directory / INTENSITIES, mmap_mode="r")
         self.counts = np.load(directory / "counts.npy")
         self.precursors = np.load(directory / "precursors.npy")
         self.rows = np.flatnonzero(self.counts >= min_peaks)
@@ -26,13 +27,17 @@ class GemsSpectra(Dataset):
     def collate(self, items: list[int]) -> dict:
         rows = np.sort(np.array(items))
         width = int(self.counts[rows].max())
+        mzs = torch.from_numpy(np.array(self.mzs[rows, :width]))
+        intensities = torch.from_numpy(np.array(self.intensities[rows, :width]))
+        precursors = self.precursors[rows]
         size = len(rows)
         zeros = torch.zeros(size)
         missing = torch.full((size,), MISSING)
         return {
-            "precursors": torch.from_numpy(self.precursors[rows]),
-            "mzs": torch.from_numpy(np.array(self.mzs[rows, :width])),
-            "intensities": torch.from_numpy(np.array(self.intensities[rows, :width])),
+            "peak_tokens": peak_tokens(mzs, precursors),
+            "precursors": torch.from_numpy(precursors),
+            "mzs": mzs,
+            "intensities": intensities,
             "energies": missing,
             "energy_spans": zeros,
             "signal_levels": missing,

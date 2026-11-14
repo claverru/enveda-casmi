@@ -61,9 +61,18 @@ def rewired(bonds: torch.Tensor) -> torch.Tensor:
     return bonds
 
 
+GRAPH_KEYS = ("atoms", "atom_mask", "bonds", "hydrogens", "formulas")
+
+
 def graph_losses(
     model: MoleculeModel, config: ExperimentConfig, batch: dict, tokens: SpectrumTokens
 ) -> dict:
+    kept = batch["atom_mask"].any(dim=1).nonzero().squeeze(1)
+    if len(kept) == 0:
+        zero = tokens.values.sum() * 0.0
+        return dict.fromkeys(("graph", "hydrogens", "valence", "hydrogen_total"), zero)
+    batch = {key: batch[key][kept] for key in GRAPH_KEYS}
+    tokens = tokens.select(kept)
     mask = batch["atom_mask"]
     steps = torch.randint(
         1, model.diffusion.steps + 1, (len(mask),), device=mask.device
@@ -81,7 +90,7 @@ def graph_losses(
         noisy_hydrogens,
         steps / model.diffusion.steps,
         batch["formulas"],
-        tokens,
+        model.denoiser.prepare(tokens),
         mask,
     )
     pairs = model.diffusion.pair_mask(mask).triu(1)
@@ -91,23 +100,32 @@ def graph_losses(
     three_rings, four_rings = small_rings(noisy)
     ring_pairs = (three_rings | four_rings).to(graph.dtype)
     weights = (1 + (config.trainer.ring_weight - 1) * ring_pairs) * pairs
-    graph = (graph * weights).sum() / weights.sum()
+    graph = (graph.masked_fill(~pairs, 0.0) * weights).sum() / weights.sum().clamp(
+        min=1
+    )
     orders = model.denoiser.orders
     symmetric = pairs | pairs.transpose(1, 2)
     classes = torch.arange(HYDROGEN_CLASSES, device=mask.device, dtype=orders.dtype)
     expected_hydrogens = hydrogen_logits.float().softmax(-1) @ classes
     expected = ((logits.float().softmax(-1) @ orders) * symmetric).sum(dim=2)
     target = orders[batch["bonds"]].sum(dim=2) + batch["hydrogens"]
-    valence = ((expected + expected_hydrogens - target) ** 2 * mask).sum() / mask.sum()
-    hydrogen_total = F.huber_loss(
-        (expected_hydrogens * mask).sum(dim=1), batch["formulas"][:, 0].float()
-    )
+    atoms = mask.sum().clamp(min=1)
+    valence = ((expected + expected_hydrogens - target) ** 2 * mask).sum() / atoms
+    graphs = mask.any(dim=1).float()
+    hydrogen_total = (
+        F.huber_loss(
+            (expected_hydrogens * mask).sum(dim=1),
+            batch["formulas"][:, 0].float(),
+            reduction="none",
+        )
+        * graphs
+    ).sum() / graphs.sum().clamp(min=1)
     hydrogens = F.cross_entropy(
         hydrogen_logits.float().flatten(0, 1),
         batch["hydrogens"].flatten(),
         reduction="none",
     ).view_as(mask)
-    hydrogens = (hydrogens * mask).sum() / mask.sum()
+    hydrogens = (hydrogens * mask).sum() / atoms
     return {
         "graph": graph,
         "hydrogens": config.trainer.hydrogen_weight * hydrogens,

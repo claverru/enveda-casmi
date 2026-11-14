@@ -343,7 +343,7 @@ They were run with nice 19 and 4 threads, on CPU.
 Inputs:
 - `outputs/training/{ft-nopair,ft-nopair-warm,ft-clean}/fold-0/validation/epoch-4.parquet`
 - `outputs/training/encoder-screen-*/fold-0/validation/epoch-4.parquet`
-- `data/prepared/spectra-9f0d26c510ae`
-- `data/prepared/structures-8b38dd6ea23b/labels.parquet`
+- `data/prepared/spectra-v2-9f0d26c510ae`
+- `data/prepared/structures-v1-8b38dd6ea23b/labels.parquet`
 
 The paired formula top-1 differences here (+.024 overall, +.018 novel) come from the join on library and structure.

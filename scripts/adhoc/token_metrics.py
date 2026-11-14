@@ -5,6 +5,7 @@ import torch
 from tqdm import tqdm
 
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.data.dataset import batch_to
 from enveda_casmi.modeling.bits import TOP_BITS
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.training.lightning import MoleculeDataModule, MoleculeModule
@@ -31,10 +32,7 @@ rare = (encoder.memory.marginal() < RARE_BIT).float()
 rows, seen = [], set()
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
     for batch in tqdm(data.val_dataloader(), desc="encode"):
-        batch = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in batch.items()
-        }
+        batch = batch_to(batch, device)
         probabilities = encoder(batch).logits.float().sigmoid()
         fingerprints = batch["fingerprints"].float()
         chosen = probabilities.topk(TOP_BITS, dim=1).indices

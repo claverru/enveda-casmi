@@ -797,3 +797,149 @@ Earlier encoder pretrainings (`pre-*`, `electra-gems-a`) used the cosine schedul
 `outputs/experiments/encoder-screen/` still expect `warmup_fraction` and no longer validate against
 `configs/baseline.yaml`; they are finished experiments.
 
+## Pass count and annealing (2026-11-10)
+
+`pre-clean-2p`: two GeMS-A passes of `replaced` (clean draw) with the smooth per-pass decay (4e-4 after 4,096 warmup
+steps, ×.5 per pass: 2e-4 at the end of pass 1, 1e-4 at the end of pass 2), about 43 min a pass on the faster code.
+Training detection accuracy at the end of a pass: `pre-clean` (one pass, cosine to 0) .9705, pass 1 .9695, pass 2
+.9719.
+
+Screens against `encoder-screen-pre-clean` (final epoch, novel, paired): **pass 1 transfers clearly less** (true mass
+−.0115 ± .0016, precision −.0042 ± .0015, rare recall −.0118 ± .0037, formula −.028 ± .008), keeping about half of the
+pretraining gain over random init (true mass +.012 against `pre-clean`'s +.024). Ending a pass at 2e-4 instead of
+annealing to zero costs transfer. Pass 2 (ending at 1e-4) is **level with `pre-clean`** at the final epoch (true mass −.0013 ±
+.0016, precision +.0002 ± .0014, rare recall −.0022 ± .0035, formula +.0129 ± .0076) and clearly above pass 1 (true
+mass +.0102 ± .0016, formula +.041 ± .008): a second pass at a not fully annealed rate only matches one annealed pass.
+
+**Cooldown exploration.** Choosing the pass count by full reruns does not scale (also for decoder pretraining), so
+the plan is warmup-stable-decay with branch cooldowns: one long run, a full checkpoint per pass, and a short linear
+anneal to zero branched from each candidate pass, then screened. Code (2026-11-10): `save_pass` now also keeps
+`checkpoints/pass-N.ckpt` (encoder and decoder pretraining); `pretrain_encoder.py --cooldown-from <ckpt>
+--cooldown-steps N --cooldown-rate r` starts from a Lightning checkpoint's weights with a fresh AdamW (256-step
+warmup to r, then linear to 0 over N steps). First test queued: `pre-clean-2p-cool` (from the end of pass 2, 1e-4 → 0
+over 8,192 steps, about 10% of a pass) and its screen; read against the pass-2 screen and `pre-clean`. Pass 1 cannot
+be cooled cleanly: only its encoder weights were kept, not the detector or optimizer.
+
+**`pre-clean-2p-cool` (pass 2 + 8,192-step cooldown 1e-4 → 0), screen final epoch, novel, paired:** against
+`pre-clean` precision −.0018 ± .0014, true mass −.0018 ± .0016, rare recall −.0066 ± .0036, formula +.0074 ± .0066;
+against pass 2 uncooled all within 1.5 standard errors (precision −.0020 ± .0013). Training detection accuracy rose
+to .9728, but transfer did not: annealing from an already low 1e-4 adds nothing, and two passes still only match one
+cosine pass.
+
+**Warmup-stable-decay test (queued 12:20, after the `pre-clean-2p-cool` screen).** The 2-pass run decayed during both
+passes (2e-4 → 1e-4 in pass 2), so its cooldown started from a low rate. `pre-wsd`: warmup over 4,096 steps, then a
+constant 4e-4 for two passes (`pass_decay` 1.0), keeping `pass-1.ckpt` and `pass-2.ckpt`; then `pre-wsd-cool1` and
+`pre-wsd-cool2` anneal each from 4e-4 to 0 over 8,192 steps (about 10% of a pass), each screened. Read: cool1 against
+`pre-clean` (one pass, cosine) tells whether a branch cooldown matches a full cosine schedule; cool2 against cool1
+tells what a second pass is worth once both are annealed. About 2 h 10 min in all.
+
+**Encoder depth (queued 12:40, after the WSD test).** `model.peak_layers` is now a setting (3 in
+`configs/baseline.yaml`; the constant `PEAK_LAYERS` is gone). Depth rather than width, because the decoder and the
+kNN memory read 256-wide condition tokens: depth keeps every interface and warm start, width would need a new decoder
+pretraining. 6 layers: backbone 4.88M parameters against 2.51M. `pre-deep6`: one GeMS-A pass with warmup then a
+constant 4e-4 (`pass_decay` 1.0), then `pre-deep6-cool` (8,192-step cooldown 4e-4 → 0 from `pass-1.ckpt`), then
+`encoder-screen-pre-deep6-cool`, all with `--model.peak-layers 6`. Its control is `pre-wsd-cool1` (the same recipe at
+3 layers).
+
+**WSD result, pass 1 (`pre-wsd-cool1`, constant 4e-4 for one pass, then 8,192 steps 4e-4 → 0):** training detection
+accuracy .9717 (cosine `pre-clean` .9705; `pre-wsd` uncooled .9691 at pass 1, .9709 at pass 2). Screen, final epoch,
+novel, paired against `pre-clean`: precision +.0006 ± .0015, true mass +.0003 ± .0016, rare recall +.0013 ± .0036,
+false strength −.0013 ± .0014, formula +.0120 ± .0074 — **level: a short branch cooldown matches a full cosine pass**,
+so warmup-stable-decay with branch cooldowns is a valid way to compare pass counts.
+
+
+**WSD result, pass 2 (`pre-wsd-cool2`, constant 4e-4 for two passes, then the same cooldown):** training detection
+accuracy .9732. Screen, final epoch, novel, paired against `pre-wsd-cool1`: precision −.0015 ± .0015, true mass
++.0010 ± .0017, rare recall −.0053 ± .0036, false strength −.0003 ± .0015, formula −.0009 ± .0068; against
+`pre-clean`: true mass +.0013 ± .0017, rare recall −.0040 ± .0039. It led after epoch 0 (novel true mass .327 against
+.311) and the lead was gone by epoch 4. **Level: a second GeMS-A pass adds nothing that survives the fine-tune at
+3 layers**, even annealed from 4e-4. One pass stays the recipe; the higher detection accuracy does not transfer.
+
+**Depth result (`pre-deep6-cool`, 6 layers, same recipe as `pre-wsd-cool1`):** GeMS-A detection accuracy .9753 after
+the cooldown (3 layers .9717), loss .0694 (.0790); about 17.9 steps/s against 33, so a pass takes 76 min. Screen, final
+epoch, novel, paired against `pre-wsd-cool1`: precision +.0004 ± .0017, true mass +.0042 ± .0017, rare recall
++.0024 ± .0039, false strength +.0039 ± .0015 (worse), formula −.0074 ± .0069; against `pre-clean`: true mass
++.0045 ± .0018, false strength +.0026 ± .0016. **Sharpening, not better ranking:** true mass rises with false strength
+while precision and recall stay level, the pattern that does not transfer to p̂
+([metric transfer](../research/evaluation/metric-transfer.md)). Depth does not justify the 512-wide encoder and
+decoder re-pretraining on this evidence; a stage-3 fine-tune would be the direct p̂ test.
+
+**Depth fine-tune (queued 16:40, after `pool-prior`).** `ft-deep6-h`: stage 3 at 6 layers from
+`outputs/experiments/encoder-screen/deep6-warm-start.pt` (the `encoder-screen-pre-deep6-cool` final checkpoint with
+its kNN memory, decoder keys from `decoder-pass-1.pt`, gate keys left out so the gate starts as the fixed gate, as
+`clean-warm-start.pt` did). Source code, `detection_weight` .1. Control `ft-gate-h` (same code path at 3 layers),
+paired at 503 on p̂ and novel p̂.
+
+**Queue paused 16:45-19:20 for the [optimisation pass](training-speed.md#optimisation-pass-2026-11-10).** `pool-prior`
+(stopped mid-run, partial output removed) and `ft-deep6-h` restart on the optimised code, which is numerically
+equivalent to the code `ft-gate-h` ran on; the probe now cuts sample batches with the shared pair cap.
+
+**Encoder width (queued 18:55, after `ft-deep6-h`).** 3 layers at
+`model.dim` 512 (8 heads of 64), same recipe as `pre-wsd-cool1`: `pre-wide512` (one GeMS-A pass, warmup then a
+constant 4e-4), `pre-wide512-cool` (8,192-step cooldown 4e-4 → 0 from `pass-1.ckpt`), `encoder-screen-pre-wide512-cool`
+(5-epoch encoder-only screen), all with `--model.dim 512`. Control: `encoder-screen-pre-wsd-cool1`, paired on novel
+precision, true mass, rare recall and false strength. Only stage 2 is possible at 512: the decoder reads 256-wide
+condition tokens, so a stage-3 fine-tune would need a decoder pretraining at `token_dim` 512. Held until the
+post-optimisation review is back.
+
+**Pool-prior probe result (`outputs/training/pool-prior/summary.md`, `ft-fixed-h`, 503 × 16, no training).** The kNN
+prior is rebuilt from the top 32 of the 85.8M decoder-pretraining structures by exact Tanimoto to a query made of the
+top round(Σp) predicted bits (query Tanimoto to truth .512), weights matched to the training prior's effective count.
+Paired against base: **pool alone** precision −.019 ± .003, recall −.032 ± .004, p̂ +.0039 ± .0045 (novel +.0072 ±
+.0059), found −.030: level on p̂, worse ranking. **Both priors averaged** p̂ +.0087 ± .0031 (relatives .0886 → .1002,
+novel +.0049 ± .0040), precision and recall level, true mass +.045. **Oracle pool** (neighbours by the true
+fingerprint) p̂ .0603 → .2606, novel .0232 → .2985, found .213 → .589. Pool neighbours are closer to the truth on
+average (weighted Tanimoto .474 against .405, novel .315 against .249) but the best one is not (.582 against .654).
+Read: a pool memory is worth building, and its value is set by retrieval quality: predicted-bit Tanimoto recovers a
+small part of a very large ceiling, so the pool needs a learned query (embedding search, as the training memory does)
+rather than a fingerprint lookup.
+
+**Width result so far.** GeMS-A detection accuracy after the cooldown: 3 × 256 .9717, 6 × 256 .9753, 3 × 512 .9738
+(loss .0790 / .0694 / .0737); a 512 pass takes 57 min on the packed encoder. The screen at the usual fine-tune peak of
+4e-4 diverged at the end of warmup: losses tracked the 256 screen until about step 2,000 (fingerprint .0333 against
+.0346 at 1,500), then rose as the rate passed 3.5e-4 (fingerprint .029 → .051, formula .002 → .010), and epoch 0
+gave novel precision .192 against .340 and rare recall .036 against .263. Stopped in epoch 1. Rerun as
+`encoder-screen-pre-wide512-cool-lr2` at a peak of 2e-4 (half the rate for twice the width, a stability choice, not
+budget compensation); the comparison with `pre-wsd-cool1` therefore carries a learning-rate confound.
+
+**Width collapse diagnosed (20:20-21:30).** Not a code bug and not the learning rate:
+
+- Every 512 screen collapses suddenly at a stochastic step between about 1,500 and 2,130 (4 of 5 runs, with the fused
+  or the plain kNN search, at a 4e-4 or 2e-4 peak, and on the code from before the optimisation pass), then settles at
+  the same degraded level (fingerprint .045-.054, formula .010-.013). The new code at 256 matches the old 256 screen
+  to the fourth decimal through step 2,400. Diagnostic runs were cut at step 2,400 (`spike-real-*` under
+  `outputs/training/`).
+- Attention statistics on 4 validation batches (max logit, normalised entropy, share of rows with a max probability
+  above .99; script in the session scratchpad, `attention_stats.py`): the first peak-encoder layer of the
+  **pretrained** 512 encoder already has logits up to 5.8M and 28% one-hot rows (q and k weight norms 213 and 195);
+  the 256 encoder has 2,016 and 7.6% (52 and 40); the 6-layer one 504k and 24%. GeMS ELECTRA pretraining teaches
+  layer 0 a near-delta attention, plausibly an exact same-mass matcher on the finest m/z frequencies, and width makes it
+  extreme. In the collapsed fine-tunes layer 0 stays like that while layers 1-2 go uniform (entropy .96-.99 against
+  .88-.90 healthy).
+- The 6-layer screen trained 5 epochs healthy from the same kind of layer 0 (393k, 29% one-hot after the screen), so a
+  sharp layer 0 makes the collapse possible, not certain. `ft-deep6-h` was released with a loss-collapse watch.
+- Candidate remedies (all change the model, so each is an experiment): QK normalisation or logit soft-capping in the
+  peak-encoder attention during GeMS pretraining, then re-pretrain 512 (57 min) and screen; or weight decay or a lower
+  rate on the layer-0 q and k projections.
+
+**Width with QK normalisation (queued 21:10, after `ft-deep6-h`).** Code copy `outputs/experiments/encoder-screen/qknorm`:
+a per-head LayerNorm on the queries and keys of every peak-encoder layer (`LightPeakEncoder.query_norms`,
+`key_norms`; q and k cast back to the value dtype so the varlen path still applies), which bounds the layer-0 logits
+that pretraining otherwise drives into the millions. Jobs: `pre-wide512-qk` (one GeMS-A pass, constant 4e-4),
+`pre-wide512-qk-cool` (8,192-step cooldown), `encoder-screen-pre-wide512-qk-cool` (screen at the usual 4e-4 peak).
+Read: the screen must pass step 2,300 without the collapse, then pair against `encoder-screen-pre-wsd-cool1` (3 × 256,
+no QK norm). If 512 with QK norm wins, a 256 run with QK norm separates the two changes.
+
+**Depth fine-tune result (`ft-deep6-h`, final epoch, 503 molecules × 16, on the optimised code).** p̂ .0644 (novel
+.0301), found .199. Paired against `ft-gate-h` (3 layers, same recipe, older code): p̂ −.0024 ± .0040, novel p̂
+−.0032 ± .0050, found +.0000 ± .0129; bits better, precision +.0057 ± .0024, true mass +.0174 ± .0028, false strength
++.0079 ± .0047. Against `ft-fixed-h`: p̂ +.0010 ± .0040, true mass +.0172 ± .0027. Epoch 0 started far behind
+(p̂ .0056 against .0542) and caught up by epoch 2. **Level on p̂ at 503**: depth sharpens and slightly improves the
+bits, which does not reach p̂ within this noise (the metric-transfer slope would predict about +.005). The comparison
+spans the code change; the decoder-path checks `eqv-gate` and `eqv-gate-rv` run after the width screen.
+
+**Width at 512, overnight 2026-11-10/11 ([overnight log](autoresearch/width-512-night.md#morning-summary-written-0825)).** With
+QK-normalised peak attention, two GeMS passes and a 2e-4 fine-tune peak, the 512 encoder beats 256 at matched 5M
+decoders: p̂ +.0051 ± .0015 at 2,008 × 32 (relatives +.0075 ± .0023, novel +.0024 ± .0018). Without QK norm every 512
+fine-tune collapses; with one GeMS pass the 512 encoder is behind; at 4e-4 the stage-3 fine-tune collapses. The 5M
+decoder costs p̂ −.0214 ± .0042 against the full-cache one at 256.

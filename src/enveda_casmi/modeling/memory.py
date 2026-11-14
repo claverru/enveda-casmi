@@ -11,10 +11,11 @@ from enveda_casmi.data.dataset import (
     FINGERPRINTS,
     FORMULAS,
     MoleculeDataset,
+    batch_to,
     spectrum_tensors,
 )
+from enveda_casmi.modeling.search import top_scores
 
-MEMORY_DIM = 256
 NEIGHBOURS = 32
 SHARPNESS = 40.0
 SEARCH_CHUNK = 256
@@ -25,6 +26,15 @@ MARGINAL_STRIDE = 5
 REFRESH_BATCH = 2048
 TARGET_TEMPERATURE = 0.05
 MASKED_LOGIT = -1e4
+STRUCTURE_BUFFERS = ("memory.fingerprints", "memory.formulas", "memory.owners")
+
+
+def without_structures(state: dict) -> dict:
+    return {
+        key: value
+        for key, value in state.items()
+        if not key.endswith(STRUCTURE_BUFFERS)
+    }
 
 
 class EmbeddingMemory(nn.Module):
@@ -35,10 +45,7 @@ class EmbeddingMemory(nn.Module):
         rows = config.model.memory_rows
         structures = config.model.memory_structures
         self.average = None
-        self.query = nn.Identity()
-        if dim != MEMORY_DIM:
-            self.query = nn.Linear(dim, MEMORY_DIM).requires_grad_(False)
-        self.register_buffer("embeddings", torch.zeros(rows, MEMORY_DIM).bfloat16())
+        self.register_buffer("embeddings", torch.zeros(rows, dim).bfloat16())
         self.register_buffer("owners", torch.full((rows,), -1, dtype=torch.int32))
         self.register_buffer(
             "fingerprints",
@@ -76,8 +83,8 @@ class EmbeddingMemory(nn.Module):
         fetched = []
         fetched_owners = []
         for start in range(0, len(queries), SEARCH_CHUNK):
-            part = queries[start : start + SEARCH_CHUNK].bfloat16()
-            values, slots = (part @ self.embeddings.T).topk(FETCHED, dim=1)
+            part = queries[start : start + SEARCH_CHUNK].to(self.embeddings.dtype)
+            values, slots = top_scores(part, self.embeddings, FETCHED)
             values = values.float()
             owners = self.owners[slots].long()
             own = structures[start : start + SEARCH_CHUNK].unsqueeze(1)
@@ -173,19 +180,17 @@ class EmbeddingMemory(nn.Module):
         owners: torch.Tensor,
         molecules: int,
     ) -> list[tuple[np.ndarray, np.ndarray]]:
-        strengths = (scores * SHARPNESS).exp()
+        kept = found >= 0
+        strengths = ((scores * SHARPNESS).exp() * kept).cpu().numpy()
+        formulas = self.formulas[found.clamp(min=0)].cpu().numpy()
+        kept = kept.cpu().numpy()
+        owners = owners.cpu().numpy()
         votes = []
         for molecule in range(molecules):
-            chosen = found[owners == molecule]
-            kept = chosen >= 0
-            weights = strengths[owners == molecule][kept]
-            total = weights.sum().clamp(min=1e-9)
-            votes.append(
-                (
-                    self.formulas[chosen[kept]].cpu().numpy(),
-                    (weights / total).cpu().numpy(),
-                )
-            )
+            chosen = (owners == molecule)[:, None] & kept
+            weights = strengths[chosen]
+            total = max(weights.sum(), np.float32(1e-9))
+            votes.append((formulas[chosen], weights / total))
         return votes
 
     @torch.compiler.disable
@@ -193,11 +198,11 @@ class EmbeddingMemory(nn.Module):
     def update(
         self, rows: torch.Tensor, queries: torch.Tensor, structures: torch.Tensor
     ) -> None:
-        self.embeddings[rows] = queries.bfloat16()
+        self.embeddings[rows] = queries.to(self.embeddings.dtype)
         self.owners[rows] = structures.to(self.owners.dtype)
 
     def encode(self, embeddings: torch.Tensor) -> torch.Tensor:
-        return F.normalize(self.query(embeddings).float(), dim=-1)
+        return F.normalize(embeddings.float(), dim=-1)
 
 
 def popcount(values: torch.Tensor) -> torch.Tensor:
@@ -215,7 +220,7 @@ def refresh_memory(encoder: nn.Module, dataset: MoleculeDataset) -> None:
         spectra = dataset.positions[start : start + REFRESH_BATCH]
         rows = dataset.row_positions[spectra]
         batch = spectrum_tensors(dataset.arrays, spectra, rows)
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = batch_to(batch, device)
         with torch.autocast(device.type, dtype=torch.bfloat16):
             _, _, _, precursor = encoder.backbone_tokens(batch)
             queries = encoder.memory.encode(precursor)

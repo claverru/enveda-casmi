@@ -8,6 +8,7 @@ from pydantic import Field
 
 from enveda_casmi.cli import describe
 from enveda_casmi.config import (
+    RULE_VERSIONS,
     ConfigOptions,
     ExperimentConfig,
     load_config,
@@ -215,6 +216,12 @@ def write_kernel(
 def main() -> None:
     args, overrides = parse_experiment_arguments(StageOptions)
     config = load_config(args.config, overrides=overrides)
+    if RULE_VERSIONS["described"] != RULE_VERSIONS["structures"]:
+        raise ValueError(
+            "the described store is at structure rule "
+            f"{RULE_VERSIONS['described']}, the code at {RULE_VERSIONS['structures']}; "
+            "re-describe the store before adding shards"
+        )
     args.output.mkdir(parents=True)
     write_dataset(args.output / "dataset", config, args)
     write_kernels(

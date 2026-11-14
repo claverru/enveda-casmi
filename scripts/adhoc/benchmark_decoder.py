@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from enveda_casmi.chemistry import molecule_from_graph
 from enveda_casmi.config import ExperimentConfig
-from enveda_casmi.data.dataset import STRUCTURES
+from enveda_casmi.data.dataset import STRUCTURES, batch_to
 from enveda_casmi.inference.generation import Collector, sample_graphs
 from enveda_casmi.inference.plausibility import implausible
 from enveda_casmi.modeling.bits import TOP_BITS
@@ -143,10 +143,7 @@ if predicted_mode:
 structures, formulas, truths, predictions = [], [], [], []
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
     for batch in data.val_dataloader():
-        batch = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in batch.items()
-        }
+        batch = batch_to(batch, device)
         predicted = torch.zeros_like(batch["fingerprints"], dtype=torch.float32)
         if predicted_mode:
             predicted = reference.encoder(batch).logits.float().sigmoid()

@@ -6,10 +6,32 @@ page, read on 2026-11-01, unless stated otherwise.
 
 ## Retrieval
 
-- **Known structures.** Add training structures, COCONUT and PubChem as candidates: Class 1 is reachable by
-  spectral similarity and Class 2 is defined as present in PubChem or COCONUT.
-- **Library search.** Class 1 structures may be found by spectral similarity, and the data page points to
-  [matchms](https://github.com/matchms/matchms).
+- **Documentation prior from PubChem counts.** Score database candidates by ln(1 + PubChem substance records) +
+  ln(1 + PubMed articles). In the public notebooks this prior, with PubChem candidates and forward models, took the
+  board from .30-.34 to .44-.465 ([public notebooks](../research/public-notebooks.md)); our lowest-CID proxy
+  already lifts validation re-ranking (hit@1 .531 → .614, [candidate re-ranking](../research/encoder/candidate-reranking.md#database-priors)).
+  The counts come from public NLM downloads (CID-SID, CID-PMID), rebuilt by us.
+- **Protected rank 1.** Keep the library leader at rank 1 when its spectral match is very strong and let other
+  signals reorder ranks 2-25; letting a weaker signal change rank 1 cost .359 against .472 in a public notebook. Our
+  candidate scorer can learn this; check its class-1 hit@1.
+- **Protected rank 1, measured.** Putting the spectral leader first when its cosine is ≥ .85-.90 gives board-like
+  +.012 to +.014 on submission 4's tables (class 1 .752 → .81-.82, classes 2 and 3 unchanged), and makes a boosted or
+  MLP ranker safe below it ([gap to the top](../research/review/2026-11-12-gap-to-top.md#rank-1-lock)).
+- **Analogue features back in the linear scorer.** Removed with the MLP scorer; with the linear scorer and board
+  weighting they give class 2 +.044 [+.015, +.075] on board rows of the `s3-analogue2` tables
+  ([gap to the top](../research/review/2026-11-12-gap-to-top.md#analogue-features)). Re-check the timsTOF set after
+  the rank-1 lock.
+- **Second fingerprint predictor.** A binned-spectrum MLP without the kNN prior as extra pre-ranker and scorer
+  features: the scorer's class-2 order follows the single encoder's bits 96% of the time, and those bits are weakest
+  on novel molecules ([gap to the top](../research/review/2026-11-12-gap-to-top.md#ranked-levers)).
+- **Bank of all spectra at inference.** The deployed kNN bank is a fold-0 training refresh (1.89M of 2.54M rows):
+  2,048 held-out structures and spectra failing the test-adduct, 20 ppm or 5-peak filters are missing, about 3.8% of
+  structures. A submission bundle should refresh the bank over every usable train spectrum
+  (`scripts/pipeline/refresh_memory.py`).
+- **Same-formula re-ordering by a forward model.** The public notebooks reorder same-formula candidates with
+  forward models (GLACIER, ICEBERG; about +.02 on their ladder). Our fragmentation score is a training-free stand-in.
+- **External spectral libraries overlay.** Strong matches from MassBank or other public libraries outside
+  `train.parquet` promoted late, about +.003 to .009 in the public notebooks; check licences first.
 - **Protected candidate merge.** Keep generated candidates below a protected database list. Participants report
   generated parents lowering .464 to .456, and no displacement of leaders with score-frozen insertion.
 - **Rule-based analogues: search, edit, rank.** Natural products come in families, so a new one is often a known one
@@ -25,12 +47,19 @@ page, read on 2026-11-01, unless stated otherwise.
   seem mostly beyond one or two edits. Earlier report: reaching 46% of truths, 16.5% at a Tanimoto cap of .55, Class 3
   MRR .03-.08. Complementary to the decoder: edits cover molecules with a close known relative, generation the rest;
   pool both before ranking. Analogue start (decoder training section) is the generative counterpart.
-- **Structure-keyed kNN memory.** Deferred on 2026-11-07 as retrieval; reframed on 2026-11-09 as de novo conditioning (pool structures as neighbours only, never as candidates). A GPU coverage probe over the pool is queued (`scripts/adhoc/probe_pool_coverage.py`, run `pool-coverage`). Key the memory by a learned linear map of each training structure's fingerprint
-  instead of stored spectrum embeddings: no staleness (one matmul refresh), one row per structure, and a pool that can
-  grow to the 85.8M leak-free decoder-pretraining structures (PubChem plus 416,338 COCONUT structures; `data/prepared/pretraining-da70167cce11`; about 44 GB packed, so Kaggle needs a subset or a compressed index), the only route to neighbours for novel molecules. On training
-  structures alone expected level at best; the pool is the test. Design in
-  [Retrieval training](../research/encoder/retrieval-training.md) (idea 4). Tonight's evidence that retrieval is the lever: the differentiable and the Tanimoto-distilled retrieval
-  were the two biggest encoder gains of the rankless night (`docs/ongoing/autoresearch/rankless-night.md`).
+- **Pool kNN memory with a learned query (structure-keyed).** Pool structures are neighbours that shape the prior,
+  never candidates. Evidence:
+  - The pool-coverage probe: 84% of novel held-out molecules have a ≥ .7 neighbour among the 85.8M leak-free
+    PubChem plus COCONUT structures (`data/prepared/pretraining-v1.1-da70167cce11`).
+  - The pool-prior probe on `ft-fixed-h`: an oracle pool prior gives p̂ .06 → .26, but a predicted-bit Tanimoto
+    lookup gives only +.004 alone and +.009 averaged with the training prior.
+  - Local analysis: the predicted bits retrieve almost entirely through the kNN prior, while the learned spectrum
+    query finds better best neighbours (+.065, about 8× the shortlist depth).
+  - Next step: give pool structures keys in the existing memory space with a fingerprint tower and search them with
+    today's frozen query (E1: no encoder training, about 0.75 GPU hours; gates on weighted and best Tanimoto, then
+    p̂). Inference is one exact streaming pass over 4.2 GB of gap-encoded fingerprints on Kaggle, with no index.
+  - Design and gates: [Pool memory retrieval](../research/encoder/pool-memory-retrieval.md). The earlier
+    cold-start design is in [Retrieval training](../research/encoder/retrieval-training.md) (idea 4).
 - **Silence false bit tokens.** On the knngrad checkpoint, padding the false tokens among the 64 or setting their
   strength to 0 lifts found from 13.4% to 22.5-22.9% (bit-token probe, rankless night). False tokens keep strength
   .27-.33 in every encoder tried; live strengths, a count-matched set, focal loss and a learned gate did not lower it.
@@ -220,6 +249,10 @@ hidden test, inference changes give 1-2% found at best: the gains there come fro
 
 ## Validation
 
+- **Diagnostic submissions.** Spectral list only, current without the de novo list, and COCONUT and labelled
+  candidates above the other PubChem rows: three board reads of the class-1 share, the decoder's board value and
+  whether the hidden class 2 is mostly COCONUT ([gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)).
+  The two public scores already say class 2 is .37-.50 of the test, not .325.
 - **Scaffold split.** Hold out whole Murcko scaffolds as a Class 3 proxy, because a random split leaves close
   analogues in training.
 - **Class 1 proxy.** Hold out spectra of structures that stay in training through another library.
@@ -252,7 +285,8 @@ hidden test, inference changes give 1-2% found at best: the gains there come fro
 - **Kaggle bundle for FRIGID.** Export does not bundle FRIGID's checkpoint, tokenizer or length table, so a
   submission with `frigid_samples` above 0 would fail. `just export` and a full submission are both untested.
 - **Prediction script hygiene.** From the [generation audit](../research/evaluation/generation-audit.md), 2026-11-04:
-  `scripts/pipeline/predict.py` seeds only NumPy, so torch sampling makes submissions irreproducible; and it runs
-  bf16 autocast, which T4 and P100 GPUs do not accelerate, so time bf16 against fp16 in one Kaggle dry run.
+  `scripts/pipeline/predict.py` seeds only NumPy, so torch sampling makes submissions irreproducible. Prediction now
+  runs fp16 with a compiled denoiser ([optimisation pass](../ongoing/training-speed.md#optimisation-pass-2026-11-10));
+  its T4 speed, and whether Triton compiles there, need one Kaggle GPU dry run.
 - **Submission automation.** The knee-abnormality repository's `submission_job` and `submit-to-kaggle` skill
   upload a bundle, run the notebook and record the score.

@@ -10,4 +10,5 @@ and adopted. Run results themselves are in the [autoresearch log](../ongoing/aut
 | Looking into the graph decoder: input and loss simplification, ring excess and ring grammar, joint hydrogens, 3D leakage, decoder size for the full cache | [Decoder](decoder/INDEX.md) |
 | Choosing how to judge a decoder, an encoder screen or the generation pipeline: benchmark reliability, truth rate and ELBO, metric transfer across training stages, sampler, solver and ranking audit | [Evaluation](evaluation/INDEX.md) |
 | Looking for dated audits of the code and the experiment direction: bugs, invalidated comparisons, speed, proposed queues | [Reviews](review/INDEX.md) |
-| Considering external spectra for training or pretraining: GNPS Multiplex overlap, ion-mobility libraries, TIMS-Bench, GeMS, ReDU | [External spectra](external-spectra.md) |
+| Comparing with public Kaggle notebooks: what the .465-.488 retrieval lineage does (library entropy search, PubChem documentation prior, LightGBM rankers, leader-safe fusion), board facts, licences, and our ranked gaps with local checks | [Public notebooks](public-notebooks.md) |
+| Considering external spectra for training or pretraining: GNPS Multiplex overlap, ion-mobility libraries, TIMS-Bench (plasma and plant spike-ins as a timsTOF class-1 evaluation set), GeMS, ReDU | [External spectra](external-spectra.md) |

@@ -8,7 +8,7 @@ Analysis of 2026-11-07, without GPU or model loading. Sources:
 - Per-molecule validation rows, `outputs/training/<run>/fold-0/validation/epoch-{0..4}.parquet` of
   clean-fade2k3-dedup-peaks-e5 (incumbent) and clean-fade2k3-peaks-rare-e5 (rare); 503 fold-0 molecules, same
   molecules in the same order. Final epoch unless stated.
-- Bit frequencies m from `data/prepared/structures-8b38dd6ea23b/fingerprints.npy`, every fifth structure (as
+- Bit frequencies m from `data/prepared/structures-v1-8b38dd6ea23b/fingerprints.npy`, every fifth structure (as
   `EmbeddingMemory.marginal`); they reproduce the rows' `rare_bits` exactly. True bits per molecule split into
   bands from the same file.
 - Code in each run's `code` folder; the only diff is `pos_weight = clamp(sqrt((1 − m)/m), 1, 10)` in the

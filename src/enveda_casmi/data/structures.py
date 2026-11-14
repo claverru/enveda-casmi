@@ -18,7 +18,12 @@ from enveda_casmi.chemistry import (
     describe_canonical,
     split_hash,
 )
-from enveda_casmi.config import ExperimentConfig, FingerprintConfig, GraphConfig
+from enveda_casmi.config import (
+    RULE_VERSIONS,
+    ExperimentConfig,
+    FingerprintConfig,
+    GraphConfig,
+)
 from enveda_casmi.data.dataset import (
     ATOM_COUNTS,
     ATOM_OFFSETS,
@@ -37,13 +42,14 @@ from enveda_casmi.data.dataset import (
     GRAPH_EXTRAS,
     HYDROGENS,
     INDEX_BITS,
+    KEYS,
     LABELS,
     MANIFEST,
     PARENT_CODES,
     PARENT_REACH,
     STRUCTURES,
 )
-from enveda_casmi.provenance import git_revision
+from enveda_casmi.provenance import write_manifest
 
 BUCKET_ROWS = 1_000_000
 KEY_BUCKETS = 16
@@ -57,7 +63,7 @@ KEY_LETTERS = 14
 KEY_WEIGHTS = 26 ** np.arange(KEY_LETTERS - 3, -1, -1, dtype=np.uint64)
 KEY_SPAN = -(-(26 ** (KEY_LETTERS - 2)) // KEY_BUCKETS)
 STEREO_MARKS = re.compile(r"@+(?:(?:TH|AL|SP|TB|OH)\d+)?|[/\\]")
-ISOCYANIDE = Chem.MolFromSmarts("[C-]#[NH+]")
+OXIDE_CENTRES = ("S", "P")
 KEKULIZABLE = {
     Chem.BondType.SINGLE,
     Chem.BondType.DOUBLE,
@@ -108,10 +114,33 @@ def bond_marginals(atom_counts: np.ndarray, counts: np.ndarray) -> list[float]:
     return (counts / counts.sum()).tolist()
 
 
-def write_manifest(directory: Path, values: dict) -> None:
-    (directory / MANIFEST).write_text(
-        json.dumps({**values, "git_revision": git_revision()}, indent=2) + "\n"
-    )
+def neutral_oxides(molecule: Chem.Mol) -> Chem.Mol:
+    edited = Chem.RWMol(molecule)
+    changed = False
+    for bond in edited.GetBonds():
+        if bond.GetBondType() != Chem.BondType.SINGLE:
+            continue
+        ends = (bond.GetBeginAtom(), bond.GetEndAtom())
+        for centre, oxygen in (ends, ends[::-1]):
+            if (
+                centre.GetSymbol() in OXIDE_CENTRES
+                and centre.GetFormalCharge() > 0
+                and oxygen.GetSymbol() == "O"
+                and oxygen.GetFormalCharge() == -1
+                and oxygen.GetDegree() == 1
+            ):
+                centre.SetFormalCharge(centre.GetFormalCharge() - 1)
+                oxygen.SetFormalCharge(0)
+                bond.SetBondType(Chem.BondType.DOUBLE)
+                changed = True
+                break
+    if not changed:
+        return molecule
+    try:
+        Chem.SanitizeMol(edited)
+    except (ValueError, RuntimeError):
+        return molecule
+    return edited.GetMol()
 
 
 def describe(
@@ -121,7 +150,7 @@ def describe(
         molecule = Chem.MolFromSmiles(smiles)
     except (ValueError, RuntimeError, TypeError):
         return None
-    if molecule is None or molecule.GetNumAtoms() > graph.max_atoms:
+    if molecule is None or len(Chem.GetMolFrags(molecule)) != 1:
         return None
     for atom in molecule.GetAtoms():
         if (
@@ -132,12 +161,9 @@ def describe(
             return None
     if any(bond.GetBondType() not in KEKULIZABLE for bond in molecule.GetBonds()):
         return None
-    if len(Chem.GetMolFrags(molecule)) != 1:
+    if Chem.GetFormalCharge(molecule):
         return None
-    charged = any(atom.GetFormalCharge() for atom in molecule.GetAtoms())
-    if charged and not molecule.HasSubstructMatch(ISOCYANIDE):
-        return None
-    canonical = canonical_tautomer(molecule)
+    canonical = canonical_tautomer(neutral_oxides(molecule))
     if canonical is None:
         return None
     return describe_canonical(canonical, fingerprint, graph)
@@ -345,10 +371,14 @@ def write_tables(
     )
 
 
-def key_buckets(parts: list[pl.LazyFrame], buckets: Path, excluded: set[str]) -> None:
+def key_buckets(
+    parts: list[pl.LazyFrame], buckets: Path, excluded: set[str], labelled: bool
+) -> None:
     for number, part in enumerate(parts):
         rows = part_keys(number, part)
         rows = rows.filter(~excluded_mask(rows, excluded))
+        if not labelled:
+            rows = rows.filter(pl.col("atom_count") > 0)
         for (bucket,), frame in (
             rows.with_columns(bucket=pl.col("k1") // KEY_SPAN)
             .partition_by("bucket", as_dict=True, include_key=False)
@@ -389,10 +419,8 @@ def mass_buckets(buckets: Path) -> None:
         file.unlink()
 
 
-def kept_structures(buckets: Path, labelled: bool) -> pl.DataFrame:
-    columns = ["part", "row", "atom_count", "bond_count"]
-    if labelled:
-        columns += ["k1", "k2"]
+def kept_structures(buckets: Path) -> pl.DataFrame:
+    columns = ["part", "row", "atom_count", "bond_count", "k1", "k2"]
     pieces = []
     for bucket in range(MASS_BUCKETS):
         files = sorted(buckets.glob(f"mass-{bucket:03d}-*.parquet"))
@@ -416,10 +444,12 @@ def write_described(
     buckets = directory / ".buckets"
     shutil.rmtree(buckets, ignore_errors=True)
     buckets.mkdir()
-    key_buckets(parts, buckets, excluded)
+    key_buckets(parts, buckets, excluded, labelled)
     key_leaders(buckets, labelled)
     mass_buckets(buckets)
-    kept = kept_structures(buckets, labelled)
+    kept = kept_structures(buckets)
+    if not labelled:
+        kept.select("k1", "k2").write_parquet(directory / KEYS)
     if labelled:
         labels = (
             pl.read_parquet(
@@ -429,9 +459,9 @@ def write_described(
             .sort("index")
             .select("part", "row", "structure")
         )
-        kept = kept.drop("k1", "k2")
         write_tables(parts, directory, labels, kept)
         del labels
+    kept = kept.drop("k1", "k2")
     for number, part in enumerate(parts):
         selected = kept.filter(pl.col("part") == number)
         if selected.is_empty():
@@ -462,6 +492,7 @@ def write_described(
     shutil.rmtree(buckets)
     write_manifest(
         directory,
+        "structures" if labelled else "pretraining",
         {
             "fingerprint": config.fingerprint.model_dump(),
             "graph": config.graph.model_dump(),
@@ -469,6 +500,12 @@ def write_described(
             "bond_marginals": bond_marginals(kept["atom_count"].to_numpy(), counts),
         }
         | ({} if labelled else {"format": COMPACT}),
+        [str(config.raw_dir / "train.parquet")]
+        if labelled
+        else [config.described_dir.name, config.structures_dir.name],
+        None
+        if labelled
+        else f"{RULE_VERSIONS['described']}.{RULE_VERSIONS['pretraining']}",
     )
 
 

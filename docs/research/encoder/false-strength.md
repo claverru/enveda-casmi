@@ -12,8 +12,8 @@ Sources:
 - `encoder-screen-base`'s saved 4,096 logits, kNN prior, spectrum term, truths and per-spectrum neighbours for the
   same 2,008 molecules: `outputs/analysis/novel-signal/{base,base_nb}/`
   (provenance in [Novel signal](novel-signal.md)).
-- The same-formula pool of the P0 script (`data/prepared/pretraining-4a732d200b2c`), and the training formulas and
-  fingerprints (`data/prepared/structures-8b38dd6ea23b`).
+- The same-formula pool of the P0 script (`data/prepared/pretraining-v1.1-4a732d200b2c`), and the training formulas and
+  fingerprints (`data/prepared/structures-v1-8b38dd6ea23b`).
 
 Scratch scripts are `fs1`-`fs9` in the session scratchpad. Tags: [local] measured here; [est.] estimate; [memory]
 literature recalled, not re-fetched.

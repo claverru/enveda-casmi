@@ -13,7 +13,7 @@ Measured 2026-11-04 on CPU (nice 19, 4 processes, about 4 minutes). Scratchpad s
 ## Data
 
 - **Real reference (vocabulary and quantiles):** 258k labelled structures plus 200k random pretraining-cache
-  structures (`pretraining-4d3304373b54`). The 503 benchmark truths are excluded.
+  structures (`pretraining-v1.1-4d3304373b54`). The 503 benchmark truths are excluded.
 - **Real holdouts (coverage):** 10k labelled and 10k pretraining structures, kept out of the vocabulary, plus the
   503 truths.
 - **Decoder samples:** `rings_probe128.parquet`, unguarded `baseline` probe (pretrained5m-e5 decoder, true

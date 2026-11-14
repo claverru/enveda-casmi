@@ -3,6 +3,7 @@ from torch import nn
 
 from enveda_casmi.chemistry import OTHER_ADDUCT
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.modeling.attention import encoder_layer
 from enveda_casmi.modeling.bits import BitPredictor
 from enveda_casmi.modeling.memory import EmbeddingMemory
 from enveda_casmi.modeling.peaks import MZ_FREQUENCIES, LightPeakEncoder, encode_mz
@@ -90,7 +91,7 @@ class SpectrumEncoder(SpectrumBackbone):
                 1, kept.unsqueeze(-1).expand(-1, -1, memory.shape[-1])
             )
             memory_padding = memory_padding.gather(1, kept)
-        mixed = self.mixing(memory, src_key_padding_mask=memory_padding)
+        mixed = encoder_layer(self.mixing, memory, memory_padding)
         return SpectrumTokens(self.norm(mixed), memory_padding)
 
     def neighbour_prior(

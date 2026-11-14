@@ -12,7 +12,8 @@ from enveda_casmi.config import (
 )
 from enveda_casmi.data.dataset import INTENSITIES, MANIFEST, MZS, SPECTRA
 from enveda_casmi.data.spectra import PEAK_COLUMNS, clean_peaks, spectrum_features
-from enveda_casmi.data.structures import write_manifest, write_structures
+from enveda_casmi.data.structures import write_structures
+from enveda_casmi.provenance import write_manifest
 
 BATCH_ROWS = 100_000
 METADATA_COLUMNS = ("normalized_smiles", "ingest_lib", "precursor_error_ppm")
@@ -84,7 +85,10 @@ def build_spectra(lazy: pl.LazyFrame, config: ExperimentConfig) -> None:
     intensities.flush()
     pl.concat(tables).write_parquet(directory / SPECTRA)
     write_manifest(
-        directory, {"spectra": config.spectra.model_dump(), "source_spectra": total}
+        directory,
+        "spectra",
+        {"spectra": config.spectra.model_dump(), "source_spectra": total},
+        [str(config.raw_dir / "train.parquet")],
     )
 
 

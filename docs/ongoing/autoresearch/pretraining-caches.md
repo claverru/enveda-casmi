@@ -10,7 +10,7 @@ PubChem SMILES, code and wheels to the private dataset `claverru/casmi-pretraini
 interleaved shard, `claverru/casmi-pretraining-shard-000` to `-019`; each ran `describe_shard.py` on 286,940
 SMILES in about 50 minutes on 4 CPUs (28 minutes on two faster hosts). Kaggle allows 5 batch CPU sessions at once,
 so 20 shards took 3 h 45 min. `merge_pretraining_shards.py` removed the labelled keys locally in 64 s, peak RSS
-11.3 GB including memory-mapped output, and wrote 4,381,818 structures to `data/prepared/pretraining-4a732d200b2c`,
+11.3 GB including memory-mapped output, and wrote 4,381,818 structures to `data/prepared/pretraining-v1.1-4a732d200b2c`,
 byte-identical in format to `write_structures`, which now shares its writer.
 
 15M pretraining cache, built 2026-11-04 the same way for `--pretraining.pubchem-molecules 15000000` (same seed
@@ -61,7 +61,7 @@ parts rebuilt from a cache that excluded them are marked non-public so they neve
 - PubChem samples are nested at every size: the last N of `choice(total, total, replace=False, shuffle=False)`. NumPy's
   `choice` tail-shuffles above total // 50 and uses another method below, so the old per-size draw nested from 5M up
   but not at 1M. The new rule gives the same 5M, 15M, 50M and 55M samples (masks compared) and a new 1M one inside
-  them; `pretraining-4d3304373b54` was rebuilt from the store (1,216,223 structures, all in the 55M cache). The old
+  them; `pretraining-v1.1-4d3304373b54` was rebuilt from the store (1,216,223 structures, all in the 55M cache). The old
   1M cache, with its `coordinates.npy` and `ring_sizes.npy`, is deleted.
 - The 15M and 50M caches were deleted; the largest cache supersedes them and the store rebuilds any of them.
 - Pretraining caches hold only what `StructureDataset` reads: graph arrays, offsets, formulas, fingerprints and the
@@ -71,7 +71,7 @@ parts rebuilt from a cache that excluded them are marked non-public so they neve
   caches matched the dense arrays on 82,920 sampled structures each. The labelled cache stays dense: the encoder memory
   loads it whole. `labels.parquet` (one row per input SMILES) and `structures.parquet` are written only
   for the labelled-structure cache; the described store keeps the per-SMILES rows that make builds additive.
-- Rebuilding the 5M cache from the store reproduced `pretraining-4a732d200b2c` byte for byte (104 s, 5.8 GB peak).
+- Rebuilding the 5M cache from the store reproduced `pretraining-v1.1-4a732d200b2c` byte for byte (104 s, 5.8 GB peak).
 - Membership uses 64-bit hashes of the SMILES; a collision would make `write_from_store` raise, not write a wrong row.
 - `write_described` keeps only compact per-row keys: the metric key packed into two integers (order-preserving for
   14 uppercase letters). Since 2026-11-07 deduplication and the mass order run on disk: rows go into 16 key-range
@@ -100,7 +100,7 @@ parts rebuilt from a cache that excluded them are marked non-public so they neve
   SMILES): all 36 shards done 2026-11-07 05:10 UTC (13 h 51 min, 5.5 GB). Sampling yields 5M-SMILES batches that
   staging filters and writes one at a time, so staging peaked at 4.2 GB. Merge, with rejected SMILES added in 5M-row
   chunks and the bucketed deduplication: 40 min at 6.4 GB peak, beside a training run. Cache
-  `pretraining-da70167cce11`: 85,762,833 structures, 20 GB (fingerprint on-bits 7.8 GB). The store holds 125,499,346
+  `pretraining-v1.1-da70167cce11`: 85,762,833 structures, 20 GB (fingerprint on-bits 7.8 GB). The store holds 125,499,346
   rows in 136 parts.
 - The store no longer keeps `smiles` (the canonical tautomer's SMILES): store-built caches never read it and it can be
   rebuilt from the graph arrays. `normalized_smiles`, the input string, stays as the lookup key. Dropping it from the
@@ -113,10 +113,10 @@ parts rebuilt from a cache that excluded them are marked non-public so they neve
   atoms (the writer raises if they differ from the formula). Per-molecule counts are uint8 and offsets are rebuilt
   at load. Per-atom hydrogens are not stored: `graph_hydrogens` derives them at collate from the graph and the
   stored total (see exact hydrogen inputs in [Closed backlog ideas](closed-backlog-ideas.md)), so the totals are needed.
-- Full cache in the compact format, `pretraining-da70167cce11`: 6.9 GB against 20 GB (codes 2.2, extras 0.62, gaps
+- Full cache in the compact format, `pretraining-v1.1-da70167cce11`: 6.9 GB against 20 GB (codes 2.2, extras 0.62, gaps
   4.16, counts and hydrogens 0.34), built from the store in 37 min at 5.2 GB peak; the first attempt was OOM-killed
   at 8 GB encoding whole 1M-structure buckets, now encoded in 100k-row slices. Verified against the on-bit copy
-  (`pretraining-da70167cce11-onbits`, deleted afterwards): atoms, bond sets, formulas and on-bits equal for all
+  (`pretraining-v1.1-da70167cce11-onbits`, deleted afterwards): atoms, bond sets, formulas and on-bits equal for all
   85,762,833 structures, and 10,240 random collates equal tensor by tensor, dtypes included.
 - `SizeBatchSampler` draws by inverse CDF (`searchsorted` over cumulative weights) instead of `torch.multinomial`,
   which caps at 2^24 categories and would fail on the full cache. Batches are cut with NumPy (sort by pool and size,

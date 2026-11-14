@@ -8,7 +8,7 @@ Analysis of 2026-11-07, without GPU or model loading. Sources:
 - Final-epoch per-molecule rows `outputs/training/<run>/fold-0/validation/epoch-4.parquet` of dedup-peaks
   (incumbent), peaks-rare, rare-cal and dedup-lift.
 - The p̂ rescore rows of gate-dedup and four close runs, `outputs/benchmark/rescore/*/validation/epoch-0.parquet`.
-- Spectra per molecule and mean raw peak count from `data/prepared/spectra-9f0d26c510ae/spectra.parquet`, joined
+- Spectra per molecule and mean raw peak count from `data/prepared/spectra-v2-9f0d26c510ae/spectra.parquet`, joined
   through `labels.parquet` on structure and library.
 - Code in `outputs/training/clean-fade2k3-dedup-peaks-e5/code`.
 

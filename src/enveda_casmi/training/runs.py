@@ -7,6 +7,7 @@ import torch
 import yaml
 from pytorch_lightning.callbacks import Callback, LearningRateMonitor, TQDMProgressBar
 from pytorch_lightning.loggers import CSVLogger
+from torch import nn
 
 from enveda_casmi.provenance import git_revision
 
@@ -15,6 +16,7 @@ PROGRESS_STEPS = 10
 GRADIENT_CLIP = 1.0
 RECOMPILE_LIMIT = 32
 WARMUP_START = 0.01
+COOLDOWN_WARMUP = 256
 
 
 def cosine_schedule(
@@ -47,6 +49,17 @@ def warmed_pass_decay(
     )
 
 
+def linear_cooldown(
+    optimizer: torch.optim.Optimizer, steps: int
+) -> torch.optim.lr_scheduler.LRScheduler:
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: (
+            min(1.0, (step + 1) / COOLDOWN_WARMUP) * max(0.0, 1 - step / steps)
+        ),
+    )
+
+
 def step_schedule(
     optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler.LRScheduler
 ) -> dict:
@@ -64,6 +77,12 @@ def configure_compiler() -> None:
     torch._inductor.config.triton.coalesce_tiling_analysis = False
 
 
+def compile_denoiser(model: nn.Module) -> None:
+    configure_compiler()
+    denoiser = model.denoiser
+    denoiser.forward = torch.compile(denoiser.forward, dynamic=True)
+
+
 class ClippedModule(L.LightningModule):
     def configure_gradient_clipping(
         self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
@@ -75,6 +94,9 @@ class ClippedModule(L.LightningModule):
 def save_pass(trainer: L.Trainer, state: dict, name: str) -> None:
     directory = Path(trainer.default_root_dir)
     trainer.save_checkpoint(directory / "checkpoints" / "last.ckpt")
+    trainer.save_checkpoint(
+        directory / "checkpoints" / f"pass-{trainer.current_epoch + 1}.ckpt"
+    )
     torch.save(state, directory / f"{name}-pass-{trainer.current_epoch + 1}.pt")
 
 

@@ -9,6 +9,7 @@ from pydantic_settings import CliPositionalArg
 from tqdm import tqdm
 
 from enveda_casmi.config import load_config, parse_experiment_arguments
+from enveda_casmi.data.dataset import batch_to
 from scripts.adhoc.probe_pool_recalibration import (
     TOLERANCE,
     WORKERS,
@@ -229,10 +230,7 @@ def main() -> None:
     error = 0.0
     with torch.inference_mode(), autocast:
         for batch in tqdm(data.val_dataloader(), desc="encode"):
-            batch = {
-                key: value.to(device) if isinstance(value, torch.Tensor) else value
-                for key, value in batch.items()
-            }
+            batch = batch_to(batch, device)
             tokens = model.encoder(batch)
             chosen = tokens.logits.float().sigmoid().topk(TOP_BITS, dim=1)
             dtype = tokens.spectrum.values.dtype

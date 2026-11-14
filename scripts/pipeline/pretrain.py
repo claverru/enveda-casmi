@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import polars as pl
 import pytorch_lightning as L
 import torch
@@ -26,7 +28,7 @@ class PretrainOptions(ConfigOptions):
     model_config = describe(
         "Pretrain the graph decoder from fingerprints alone on "
         "COCONUT and a PubChem sample absent from the labelled data, shared by "
-        "every fold"
+        "every fold; --cooldown-from anneals a run's checkpoint to zero"
     )
     run_id: str = Field(description="Run name under the output root")
     processes: int = Field(default=16, description="Worker processes for the cache")
@@ -34,6 +36,18 @@ class PretrainOptions(ConfigOptions):
         default=False,
         description="Continue the named run from its last checkpoint with the run's "
         "saved config; a larger --pretraining.epochs extends a finished run",
+    )
+    cooldown_from: Path | None = Field(
+        default=None,
+        description="Lightning checkpoint of a decoder pretraining run; when set, "
+        "start from its weights with a fresh optimizer, a fresh sampler seed and "
+        "anneal linearly to zero",
+    )
+    cooldown_steps: int = Field(
+        default=80_000, gt=0, description="Steps of the cooldown anneal"
+    )
+    cooldown_rate: float = Field(
+        default=2e-4, gt=0, description="Learning rate the cooldown starts from"
     )
 
 
@@ -67,8 +81,14 @@ def main() -> None:
         run_dir.mkdir(parents=True, exist_ok=False)
         write_run(run_dir, args.config, overrides, config.model_dump(mode="json"))
     resolved = config.model_dump(mode="json")
-    L.seed_everything(config.seed, workers=True)
+    L.seed_everything(config.seed + (args.cooldown_from is not None), workers=True)
     module = DecoderPretraining(resolved)
+    limits = {}
+    if args.cooldown_from is not None:
+        state = torch.load(args.cooldown_from, map_location="cpu", weights_only=False)
+        module.load_state_dict(state["state_dict"])
+        module.cooldown = (args.cooldown_steps, args.cooldown_rate)
+        limits["max_steps"] = args.cooldown_steps
     checkpoints = run_dir / "checkpoints"
     trainer = run_trainer(
         run_dir,
@@ -82,6 +102,7 @@ def main() -> None:
                 enable_version_counter=False,
             )
         ],
+        **limits,
     )
     trainer.fit(module, ckpt_path=checkpoints / "last.ckpt" if args.resume else None)
     torch.save(module.decoder_state(), run_dir / WEIGHTS)

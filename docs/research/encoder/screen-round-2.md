@@ -9,7 +9,7 @@ Read-only research, 2026-11-08. Sources:
   library.
 - Epochs 0 and 1 of `nopair`, which was running at the time of writing.
 - Available spectra per molecule and median peak count from the metadata columns of
-  `data/prepared/spectra-9f0d26c510ae/spectra.parquet`. No peak arrays were read.
+  `data/prepared/spectra-v2-9f0d26c510ae/spectra.parquet`. No peak arrays were read.
 - Code in `src/enveda_casmi/{modeling/{encoder,peaks,bits,memory},training/lightning,data/dataset}.py` and the rope
   variant.
 - The earlier ranking in [Next encoder ideas](next-encoder-ideas.md). This note builds on it.

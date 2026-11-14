@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import torch
 from pydantic import Field
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -14,12 +16,29 @@ WEIGHTS = "encoder.pt"
 
 class EncoderPretrainOptions(ConfigOptions):
     model_config = describe(
-        "Pretrain the spectrum encoder's peak transformer and context "
-        "on unlabelled GeMS spectra by replaced-peak detection (ELECTRA with donor "
-        "peaks); saves encoder.pt for paths.encoder_weights in the fine-tune"
+        "Pretrain the spectrum encoder's peak transformer and context by "
+        "replaced-peak detection (ELECTRA with donor peaks) on unlabelled GeMS "
+        "spectra; saves encoder.pt for paths.encoder_weights in the fine-tune"
     )
 
     run_id: str = Field(description="Run name under the output root")
+    cooldown_from: Path | None = Field(
+        default=None,
+        description="Lightning checkpoint of an encoder pretraining run; when set, "
+        "start from its weights with a fresh optimizer and anneal linearly to zero",
+    )
+    cooldown_steps: int = Field(
+        default=8192, gt=0, description="Steps of the cooldown anneal"
+    )
+    cooldown_rate: float = Field(
+        default=1e-4, gt=0, description="Learning rate the cooldown starts from"
+    )
+    continue_from: Path | None = Field(
+        default=None,
+        description="Lightning checkpoint of an encoder pretraining run (such as "
+        "checkpoints/pass-1.ckpt) to continue with its optimizer and schedule; a "
+        "larger --encoder-pretraining.epochs adds passes",
+    )
 
 
 def main() -> None:
@@ -35,6 +54,12 @@ def main() -> None:
         dataset, config.encoder_pretraining.batch_size, config.trainer.num_workers
     )
     module = EncoderPretrainingModule(resolved)
+    limits = {}
+    if args.cooldown_from is not None:
+        state = torch.load(args.cooldown_from, map_location="cpu", weights_only=False)
+        module.load_state_dict(state["state_dict"])
+        module.cooldown = (args.cooldown_steps, args.cooldown_rate)
+        limits["max_steps"] = args.cooldown_steps
     trainer = run_trainer(
         run_dir,
         config.trainer.precision,
@@ -47,8 +72,9 @@ def main() -> None:
                 enable_version_counter=False,
             )
         ],
+        **limits,
     )
-    trainer.fit(module, loader)
+    trainer.fit(module, loader, ckpt_path=args.continue_from)
     torch.save(module.encoder_state(), run_dir / WEIGHTS)
 
 

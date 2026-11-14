@@ -10,8 +10,8 @@ Analysis of 2026-11-07, without GPU or model loading. Sources:
   final checkpoints, 16 samples).
 - Bit-token probe rows on knngrad, `outputs/benchmark/rows/probe-knngrad-{pred,pred-clean,strength-oracle,recall-oracle,true}.parquet`
   (485 molecules, true formula, 16 samples). These are joined to `nearest` through `structure`, which is the same id
-  space in `structures-81bf221094c1` and `structures-8b38dd6ea23b` (identical `labels.parquet`).
-- `data/prepared/structures-81bf221094c1/novel_structures.parquet` (15,473 structures absent from PubChem and COCONUT).
+  space in `structures-v1-81bf221094c1` and `structures-v1-8b38dd6ea23b` (identical `labels.parquet`).
+- `data/prepared/structures-v1-81bf221094c1/novel_structures.parquet` (15,473 structures absent from PubChem and COCONUT).
 - Champion code in `outputs/training/clean-fade2k3-gate-dedup-e5/code`.
 
 Scratch scripts: `novel.py` and `novel2.py` in the session scratchpad.
@@ -239,8 +239,8 @@ Bar for every idea:
     supply rare bits.
   - A novel molecule can only gain neighbours from a larger pool.
   - The pool is now the decoder-pretraining cache: 85,762,833 structures: PubChem plus 416,338 COCONUT structures (COCONUT
-    first in input order; `data/prepared/pretraining-da70167cce11`, gap-encoded on-bits of the same fingerprint, about 44 GB packed). The
-    earlier 4,381,818-structure cache (`pretraining-4a732d200b2c`) is a subset. Both exclude every labelled key. Validation against them therefore behaves exactly like Class 3:
+    first in input order; `data/prepared/pretraining-v1.1-da70167cce11`, gap-encoded on-bits of the same fingerprint, about 44 GB packed). The
+    earlier 4,381,818-structure cache (`pretraining-v1.1-4a732d200b2c`) is a subset. Both exclude every labelled key. Validation against them therefore behaves exactly like Class 3:
     the truth is never in the pool, though its analogues may be.
 - **Step 1, the decisive probe** (Kaggle CPU notebook, about 30 lines, no model):
   - For the 503 fold-0 validation structures, compute the max Tanimoto to the pool. Pack the sparse on-bits into
@@ -255,6 +255,20 @@ Bar for every idea:
     move from p̂ ≈ .02 toward .045.
   - **Stop** if under 20% do: then no retrieval route exists for novel molecules, and idea 1 is the only
     encoder-side lever.
+- **Step 1b, the pool-prior probe** (`scripts/adhoc/probe_pool_prior.py`, queued as `pool-prior` on `ft-fixed-h`; no
+  training, about 25 GPU minutes):
+  - Question: does swapping the training-neighbour kNN prior for one built from pool neighbours, with the frozen model,
+    already raise the bit tokens and p̂, especially for novel molecules? Step 1 measured reach with the true fingerprint;
+    this measures what a query from predicted bits retrieves and whether the model's spectrum term uses it.
+  - Logits are the model's spectrum term plus logit(clamp(prior, .01, .99)); only the prior changes. Conditions: `base`
+    (training prior; reproduces the model's logits, exact on CPU), `pool`, `both` (mean of the two priors) and
+    `oracle-pool` (pool prior from the true fingerprint, the ceiling of the query).
+  - Query: the top round(Σp) bits of the predicted probabilities, since Σp / on-bits is about 1 for these models, so the
+    query has the truth's expected cardinality; p > .5 would shrink it for uncertain molecules and bias Tanimoto
+    towards small pool structures. Top 32 by exact Tanimoto over the 85.8M pool.
+  - Weights exp(β·Tanimoto), with β bisected so that the median effective neighbour count (1 / Σw²) equals that of the
+    training prior per molecule (pooled over its spectra, over distinct structures), fitted separately for the predicted
+    and the true query: both priors then average over as many structures as the training prior does.
 - **Step 2, the build** ([Retrieval training](retrieval-training.md) idea 4, about 80 lines; backlog "Structure-keyed kNN
   memory"):
   - Keys are `normalize(Linear(4096 → 256)(fingerprint))`, with one row per structure and no staleness.

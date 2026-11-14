@@ -12,7 +12,7 @@ Local measurement, CPU only, with no training. Sources:
   `found` rows.
 - Morgan environments (radius 2, 4,096 bits) recomputed with RDKit for every true bit. They match the stored
   fingerprints on all 2,008 molecules.
-- Peaks only from the memory-mapped `data/prepared/spectra-9f0d26c510ae/{mzs,intensities}.npy`, indexed by row.
+- Peaks only from the memory-mapped `data/prepared/spectra-v2-9f0d26c510ae/{mzs,intensities}.npy`, indexed by row.
 
 Definitions follow [Novel bit misses](novel-bit-misses.md):
 - Novel: nearest training Tanimoto < .7 (924 molecules); relatives ≥ .7 (1,084).

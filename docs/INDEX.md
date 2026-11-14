@@ -4,6 +4,7 @@
 |---|---|
 | Checking rules, deadlines, data columns, the metric, submission format or notebook limits | [Competition metadata](metadata/INDEX.md) |
 | Choosing validation procedures, finding experiment results or checking which run weights still exist | [Validation](validation/INDEX.md) |
+| Checking what a data directory, cache, bundle or Kaggle dataset is, what built it and whether it is current | [Data](data/INDEX.md) |
 | Checking work in progress | [Ongoing work](ongoing/INDEX.md) |
 | Finding the analyses, design notes and literature reviews behind experiments, with what was adopted | [Research](research/INDEX.md) |
 | Finding ideas that were never run, with the evidence behind them | [Backlog](backlog/INDEX.md) |

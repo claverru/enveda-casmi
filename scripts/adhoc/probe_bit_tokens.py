@@ -10,6 +10,7 @@ from tqdm import tqdm
 
 from enveda_casmi.chemistry import molecule_from_graph
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.data.dataset import batch_to
 from enveda_casmi.inference.generation import Collector, sample_graphs
 from enveda_casmi.inference.plausibility import implausible
 from enveda_casmi.modeling.bits import TOP_BITS
@@ -107,10 +108,7 @@ with torch.autocast("cuda", dtype=torch.bfloat16):
 structures, formulas, truths, predictions, spectra = [], [], [], [], []
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
     for batch in tqdm(data.val_dataloader(), desc="encode"):
-        batch = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in batch.items()
-        }
+        batch = batch_to(batch, device)
         tokens = model.encoder(batch)
         probabilities = tokens.logits.float().sigmoid()
         for row, group in enumerate(batch["groups"].tolist()):

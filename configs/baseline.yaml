@@ -40,8 +40,9 @@ validation:
 
 model:
   memory_rows: 2539608
-  memory_structures: 268643
-  dim: 256
+  memory_structures: 273615
+  dim: 512
+  peak_layers: 3
   graph_dim: 512
   edge_dim: 64
   graph_depth: 5
@@ -55,7 +56,7 @@ diffusion:
 trainer:
   epochs: 5
   batch_size: 128
-  learning_rate: 0.0004
+  learning_rate: 0.0002
   weight_decay: 0.01
   valence_weight: 0.1
   hydrogen_total_weight: 0.001
@@ -92,10 +93,10 @@ pretraining:
   pubchem_molecules: 124859499
 
 encoder_pretraining:
-  epochs: 1
+  epochs: 2
   batch_size: 512
   learning_rate: 0.0004
   warmup_steps: 4096
-  pass_decay: 0.5
+  pass_decay: 1.0
   replace_fraction: 0.185
   donor_window: 8

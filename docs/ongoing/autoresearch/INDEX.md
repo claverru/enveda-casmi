@@ -14,3 +14,4 @@
 | Building or rebuilding pretraining caches on Kaggle CPUs: 5M, 15M, 50M, 55M, 75M and full PubChem batches, ETKDG coordinates, host and worker speed, the additive described store | [Pretraining caches](pretraining-caches.md) |
 | Checking whether a backlog idea was already built or closed: SAFE and pointer decoders, DreaMS removal, final-step sharpening, formula draw split, generation audit | [Closed backlog ideas](closed-backlog-ideas.md) |
 | Recovering from WSL restarting every 2.4 minutes after an out-of-memory kill (`OOMPolicy`, `init.scope`) | [WSL crash loop](wsl-crash-loop.md) |
+| Reading the 2026-11-10/11 width night: the 512 collapse and its diagnosis, QK norm, logit clipping, two GeMS passes, the 2e-4 stage-3 peak, the 5M decoders at token widths 512 and 256 with matched controls, E1 pool tower, the decoder-path and artefact checks, the morning summary | [Width-512 night](width-512-night.md) |

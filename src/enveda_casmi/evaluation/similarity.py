@@ -1,11 +1,26 @@
 import numpy as np
+import torch
+
+REFERENCE_CHUNK = 16384
 
 
-def nearest_similarity(queries: np.ndarray, references: np.ndarray) -> np.ndarray:
-    counts = np.bitwise_count(references).sum(axis=1)
-    nearest = np.zeros(len(queries), dtype=np.float32)
-    for index, query in enumerate(queries):
-        shared = np.bitwise_count(references & query).sum(axis=1)
-        union = counts + np.bitwise_count(query).sum() - shared
-        nearest[index] = (shared / np.maximum(union, 1)).max()
-    return nearest
+def unpacked(fingerprints: np.ndarray, device: torch.device) -> torch.Tensor:
+    packed = torch.from_numpy(np.ascontiguousarray(fingerprints)).to(device)
+    shifts = torch.arange(8, device=device, dtype=torch.uint8)
+    return ((packed.unsqueeze(-1) >> shifts) & 1).flatten(1).float()
+
+
+@torch.inference_mode()
+def nearest_similarity(
+    queries: np.ndarray, references: np.ndarray, device: torch.device
+) -> np.ndarray:
+    asked = unpacked(queries, device)
+    asked_counts = asked.sum(dim=1, keepdim=True).double()
+    nearest = torch.zeros(len(asked), device=device, dtype=torch.float64)
+    for start in range(0, len(references), REFERENCE_CHUNK):
+        chunk = unpacked(references[start : start + REFERENCE_CHUNK], device)
+        shared = (asked @ chunk.T).double()
+        union = asked_counts + chunk.sum(dim=1).double() - shared
+        ratio = shared / union.clamp(min=1)
+        nearest = torch.maximum(nearest, ratio.amax(dim=1))
+    return nearest.float().cpu().numpy()

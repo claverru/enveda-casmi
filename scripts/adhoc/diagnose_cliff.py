@@ -8,6 +8,7 @@ from rdkit import Chem
 
 from enveda_casmi.chemistry import molecule_from_graph
 from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.data.dataset import batch_to
 from enveda_casmi.inference.generation import Collector, collect_graphs, denoise_bonds
 from enveda_casmi.inference.plausibility import implausible
 from enveda_casmi.training.lightning import (
@@ -124,10 +125,7 @@ hits = shown = 0
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
     seen = 0
     for batch in data.val_dataloader():
-        batch = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in batch.items()
-        }
+        batch = batch_to(batch, device)
         tokens = model.encoder(batch)
         seen += len(batch["atoms"])
         truth = batch["fingerprints"].float()

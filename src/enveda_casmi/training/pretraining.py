@@ -8,8 +8,9 @@ from enveda_casmi.modeling.tokens import SpectrumTokens
 from enveda_casmi.training.losses import graph_losses
 from enveda_casmi.training.runs import (
     LOG_STEPS,
-    RECOMPILE_LIMIT,
     ClippedModule,
+    compile_denoiser,
+    linear_cooldown,
     save_pass,
     step_schedule,
     warmed_pass_decay,
@@ -49,12 +50,19 @@ class DecoderPretraining(ClippedModule):
         self.model.diffusion.marginals.copy_(
             load_bond_marginals(self.config.pretraining_dir)
         )
+        self.cooldown: tuple[int, float] | None = None
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        saved = checkpoint["state_dict"]
+        checkpoint["state_dict"] = {
+            key: saved[key]
+            if key.removeprefix("model.").startswith(DECODER_PREFIXES)
+            else value
+            for key, value in self.state_dict().items()
+        }
 
     def on_fit_start(self) -> None:
-        torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
-        torch._dynamo.config.specialize_float = True
-        denoiser = self.model.denoiser
-        denoiser.forward = torch.compile(denoiser.forward, dynamic=True)
+        compile_denoiser(self.model)
         self.pretraining_losses = torch.compile(
             pretraining_losses, dynamic=True, mode="reduce-overhead"
         )
@@ -94,12 +102,15 @@ class DecoderPretraining(ClippedModule):
             for name, parameter in self.model.named_parameters()
             if name.startswith(DECODER_PREFIXES)
         ]
+        steps, rate = self.cooldown or (0, self.config.pretraining.learning_rate)
         optimizer = torch.optim.AdamW(
             parameters,
-            lr=self.config.pretraining.learning_rate,
+            lr=rate,
             weight_decay=self.config.trainer.weight_decay,
             fused=True,
         )
+        if self.cooldown:
+            return step_schedule(optimizer, linear_cooldown(optimizer, steps))
         scheduler = warmed_pass_decay(
             optimizer,
             self.config.pretraining.warmup_steps,
