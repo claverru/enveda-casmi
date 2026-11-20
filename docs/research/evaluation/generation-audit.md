@@ -1,11 +1,10 @@
 # Generation audit: spectrum to submitted top-25
 
 **Status, 2026-11-08.** Audit of `unfold-e5` code. Its open items are in the backlog under [Sampling and
-inference](../../backlog/untried-ideas.md#sampling-and-inference) and
-[Tooling](../../backlog/untried-ideas.md#tooling); the closed ones in [Closed backlog
-ideas](../../ongoing/autoresearch/closed-backlog-ideas.md). Partly superseded: the rank towers and score ranking were
+inference](../../backlog/untried-ideas.md#sampling-and-inference); the closed ones, Kaggle hygiene included, in
+[Closed ideas](../../backlog/closed-ideas.md). Partly superseded: the rank towers and score ranking were
 removed on 2026-11-07 and candidates are ranked by sample count ([rankless
-night](../../ongoing/autoresearch/rankless-night.md#result)), so I1's fusion weights, which include the rank score,
+night](../../validation/runs/rankless-night.md#result)), so I1's fusion weights, which include the rank score,
 need re-deriving.
 
 Audit of 2026-11-04 on `unfold-e5` (`outputs/training/unfold-e5/fold-0/checkpoints/last.ckpt`), code as of

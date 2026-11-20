@@ -65,7 +65,7 @@ def main() -> None:
     resolved["paths"]["decoder_weights"] = sys.argv[3]
     L.seed_everything(config.seed, workers=True)
     module = MoleculeModule(resolved)
-    data = MoleculeDataModule(config, 0)
+    data = MoleculeDataModule(config)
     timer = Timer()
     trainer = run_trainer(
         OUTPUT / label,

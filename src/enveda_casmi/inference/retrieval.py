@@ -1,3 +1,4 @@
+import functools
 import json
 import multiprocessing
 import os
@@ -12,8 +13,10 @@ from rdkit import Chem
 from enveda_casmi.chemistry import canonical_molecule, molecule_from_graph, molecule_key
 from enveda_casmi.data.dataset import (
     ATOM_COUNTS,
+    BIT_GAPS,
     FORMULAS,
     GRAPH_CODES,
+    GRAPH_EXTRAS,
     HYDROGENS,
     PARENT_CODES,
     STRUCTURES,
@@ -48,6 +51,11 @@ PRERANK_FEATURES = (
 )
 
 
+@functools.cache
+def resident(path: Path) -> np.ndarray:
+    return np.load(path)
+
+
 def window(sorted_masses: np.ndarray, masses: np.ndarray, ppm: float):
     tolerance = masses * ppm * 1e-6
     lows = np.searchsorted(sorted_masses, masses - tolerance, side="left")
@@ -62,7 +70,7 @@ def formula_masses(formulas: torch.Tensor) -> torch.Tensor:
 
 @torch.inference_mode()
 def pool_masses(directory: Path, device: torch.device) -> np.ndarray:
-    codes = np.load(directory / GRAPH_CODES, mmap_mode="r")
+    codes = resident(directory / GRAPH_CODES)
     counts = np.load(directory / ATOM_COUNTS)
     hydrogens = np.load(directory / HYDROGENS)
     offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
@@ -144,10 +152,7 @@ def merged_top(best, listed, values, candidate_masses, mass, reach, names):
 
 def raw_priors(directory: Path, ids: np.ndarray) -> np.ndarray:
     return np.column_stack(
-        [
-            np.asarray(np.load(directory / name, mmap_mode="r")[ids]).astype(np.float64)
-            for name in PRIOR_FILES
-        ]
+        [resident(directory / name)[ids].astype(np.float64) for name in PRIOR_FILES]
     )
 
 
@@ -168,9 +173,9 @@ def prior_columns(directory: Path, ids: np.ndarray) -> np.ndarray:
 
 
 def pool_formulas(directory: Path, ids: np.ndarray) -> np.ndarray:
-    codes = np.load(directory / GRAPH_CODES, mmap_mode="r")
+    codes = resident(directory / GRAPH_CODES)
     counts = np.load(directory / ATOM_COUNTS)
-    hydrogens = np.load(directory / HYDROGENS, mmap_mode="r")
+    hydrogens = resident(directory / HYDROGENS)
     starts = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
     heavy = len(EXACT_MASSES) - 1
     sizes = counts[ids].astype(np.int64)
@@ -194,7 +199,11 @@ class RetrievalPool:
         self.extension = retrieval / ROWS
         self.pool_priors = retrieval / POOL_PRIORS
         self.graphs = CompactGraphs(directory, bits)
+        self.graphs.gaps = resident(directory / BIT_GAPS)
+        self.graphs.codes = resident(directory / GRAPH_CODES)
+        self.graphs.extras = resident(directory / GRAPH_EXTRAS)
         self.extra_bits = BitGaps(self.extension, bits)
+        self.extra_bits.gaps = resident(self.extension / BIT_GAPS)
         self.extra_formulas = np.load(self.extension / FORMULAS)
         self.extra_rows = pl.read_parquet(
             self.extension / STRUCTURES, columns=["metric_key", "smiles"]

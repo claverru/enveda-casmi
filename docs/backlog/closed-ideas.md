@@ -1,0 +1,186 @@
+# Closed ideas
+
+Backlog ideas that were built, measured or dropped, with the result or the reason, so they are not re-proposed.
+Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 2026-11-03 is in
+`outputs/doc-snapshots/untried-ideas-2026-11-03.md`.
+
+## Retrieval and ranking
+
+- **Known structures and library search** (closed 2026-11-11): built as the spectral and fingerprint lists of the
+  inference (`src/enveda_casmi/inference/retrieval.py`): the kNN bank's structures by spectrum-embedding cosine, and
+  the labelled set plus the 85.8M PubChem + COCONUT pool by predicted-fingerprint cosine, both within ±10 ppm.
+  timsTOF evaluation set .381 → .607 ([timsTOF evaluation set](../research/evaluation/timstof-eval-set.md)).
+- **Documentation prior from PubChem counts:** built (`substances.npy`, `articles.npy`, the pre-ranker's substance
+  and article terms; [database membership](../research/encoder/database-membership.md)). Natural-product priors on
+  top of it gave nothing ([data rules](../data/data-rules.md)).
+- **Analogue channel** (2026-11-11, then 2026-11-13): mass-shifted entropy analogues as ranking features. Removed at
+  first because inside the one-regime scorer they did not transfer to the timsTOF set (natural products .806 against
+  .864); back since submission 7 in the open regime of the two-regime scorer only, public .329
+  ([analogue channel](../research/encoder/analogue-channel.md#two-regime-scorer-with-analogue-features-2026-11-12)).
+- **Protected rank 1:** as a lock of the spectral leader in the candidate scorer, rejected (+.011-.015 board-like but
+  timsTOF set −.06, the natural products' high-cosine leaders are wrong;
+  [analogue channel](../research/encoder/analogue-channel.md#two-regime-scorer-with-analogue-features-2026-11-12)). As
+  strong library matches (cosine ≥ .90) kept in scorer order by the GLACIER rerank, adopted: version 3, public .368
+  ([forward models](../research/encoder/forward-models.md#version-2-fine-tuned-glacier-four-adducts)).
+- **Same-formula re-ordering by a forward model:** the GLACIER rerank of the top 25, public .323 (released weights),
+  .364 (fine-tuned, four adducts), .368 (strong matches kept)
+  ([forward models](../research/encoder/forward-models.md#rerank-of-the-submission-shortlist)).
+- **Learned spectrum-space comparator** (forward-model bet 2): no go, +.005 board class 2 over the entropy feature;
+  five fixed match statistics in a linear fusion carry the signal
+  ([forward-model bets](../research/encoder/forward-model-bets.md#outcome-2026-11-14)).
+- **Isomer-contrastive GLACIER fine-tune** (bet 1b): no go; same-formula pool decoys were easy from the start and the
+  ranking term traded realism for nothing ([forward-model bets](../research/encoder/forward-model-bets.md#outcome-2026-11-14)).
+- **Bank of all spectra at inference:** not worth it, +2% rows
+  ([retrieval capacity](../research/encoder/retrieval-capacity.md)).
+- **Pool kNN memory with a learned query:** E1 (a fingerprint → key tower over the frozen query) failed its first gate,
+  novel weighted Tanimoto .181 against .249
+  ([pool memory retrieval](../research/encoder/pool-memory-retrieval.md#e1-result-2026-11-11-gate-1-fails)). Pool
+  rows as GLACIER-simulated memory entries (bet 3) lowered novel bit recall .604 → .522
+  ([forward-model bets](../research/encoder/forward-model-bets.md#outcome-2026-11-14)).
+- **COCONUT-first candidate tiers:** diagnostic submission 6, .306 against .320; the hidden class 2 is not mostly
+  COCONUT ([gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)).
+- **Natural-product membership priors (data fix A5):** no gain; the COCONUT flag and the documentation priors already
+  carry the signal ([data rules](../data/data-rules.md)).
+- **Forward model scoring same-formula candidates (data fix C1):** superseded by the GLACIER rerank.
+- **Spectrum-graph cross-encoder in place of the scorer, gate, rerank and union** (2026-11-16 to 18): built and
+  trained; it ended as a fingerprint matcher (frozen GLACIER atoms unused, query-blind neighbours, fusion below the
+  stack) and was replaced in place by the one-model ranker
+  ([postmortem](../research/review/2026-11-17-cross-encoder-postmortem.md)).
+- **Pool-row class-2 rows** (give validation class-2 truths the priors of a same-mass pool row, refit on them):
+  submission 17 lost −.011 on the board; class 2 is decided on plain rows
+  ([direction memo](../research/review/2026-11-16-direction-memo.md)).
+- **LightGBM class-2 scorer, listwise MLP over union features, rank-1 judge, analogue-search variants** (2026-11-16):
+  level or prior-driven, none ahead of the version 5 union logit; the user closed the GBDT line
+  ([class-2 ranking runs](../validation/runs/class2-ranking/INDEX.md)).
+
+## Bit tokens and the decoder
+
+- **Silence false bit tokens:** the learned detection gate (`ft-clean-gate`) was level on the clean re-validation, and
+  P0's pool recalibration of the 64 strengths was level (p̂ +.0007 ± .0021); decoder-side gates open to full strength
+  ([gate night](../validation/runs/gate-night-2026-11-09.md), [false strength](../research/encoder/false-strength.md)).
+  The context detector (P1 of [ELECTRA bit pretraining](../research/decoder/electra-bit-pretraining.md)) was not built
+  because P0 was level.
+- **Retest pooled bit tokens:** dropped. Bit-token count and form (bits40, bits128, sampled, pooled, bitdrop) were all
+  within the noise, and decoder-side token changes do not move p̂
+  ([gate night](../validation/runs/gate-night-2026-11-09.md)).
+- **Peak-token ablation:** `ft-nopeak-h` (decoder cross-attends to bit tokens only) was rejected, bit quality −.010:
+  the decoder's attention to spectrum tokens trains the shared encoder usefully
+  ([gate night](../validation/runs/gate-night-2026-11-09.md)).
+- **SAFE string decoder** (`safe-e5`, `hybrid-e5`): grammar-masked SAFE decoding never gave usable drafts, 11% valid
+  at epoch 1 of `hybrid-e5`. Superseded by FRIGID. Code removed on 2026-11-05; the last copy is
+  `outputs/training/pretrain-5m-rewire/code/enveda_casmi/modeling/safe_decoder.py`.
+- **Pointer decoder** (`modeling/pointer_decoder.py`, action sequences over atoms and bonds): no recorded run; code
+  removed on 2026-11-05, last copy beside the SAFE decoder's.
+- **Final-step sharpening:** sampling temperature .5 or sharpened last steps did not recover medium molecules from
+  t=20 and cut validity to 28% (size investigation on `intensity-e5`).
+- **Closed by the [generation audit](../research/evaluation/generation-audit.md)** (2026-11-04): reranking by decoder
+  likelihood (MRR .38 against .60 for the rank score within the candidate pool), a formula-probability ranking term,
+  scoring the spanning tree by bond probability, and decoding the sampled or argmax graph instead of the solver
+  changed nothing or hurt.
+- **FRIGID only in the final validation:** moot, `generation.frigid_samples` is 0.
+
+## Built and kept (before 2026-11-06)
+
+- Isomer-weighted bit loss and same-formula rank rivals (`isomer-head-e5`), the light peak encoder with live kNN
+  (`light-e5` onward), peak-difference attention bias, the kNN formula vote (top-1 .71 to .78 on 299 molecules), the
+  live-table refresh before each validation, Tier A plausibility rules (`inference/plausibility.py`), the hydrogen
+  head and bond solver (`hydrogen-e5`, replacing post-hoc valence repair and the feasible-draw idea), FRIGID as a
+  frozen draft decoder (`frigid-e5`), and decoder pretraining (`pretrain-coconut`).
+- Training-data cleaning: exact repeats of a structure's top 100 peaks are .55% of training rows and are dropped;
+  identical peaks under different formulas are .15% and kept; no training spectrum matches a validation spectrum
+  exactly.
+- Batch memory limit: `MAX_BATCH_PAIRS` is 150,000, and the light encoder replaced the live DreaMS runs that spilled
+  VRAM.
+- Encoder night 2026-11-03/04 ([run log](../validation/runs/encoder-night.md)): the light encoder frequency grid
+  became exact mass-defect banks (`massdefect-e5`, kept; doubling them in `dense-e5` added nothing); annotated peak
+  tokens (`subformula-e5`) gave nothing at 20% more training time. Also closed by measurement: focal, asymmetric and
+  listwise fingerprint losses, test-time augmentation and other spectrum aggregation
+  ([Light encoder ideas](../research/encoder/light-encoder-ideas.md)).
+- Deeper light encoder: `deep-e5`, worse and 13% slower. PubChem-absent validation: built as `just novelty`, kept out
+  of validation because without retrieval every held-out structure is equally unseen.
+
+## Encoder
+
+- **Encoder pretraining on GeMS:** built as stage 1 (GeMS-A, replaced-peak ELECTRA with the clean donor draw;
+  [run log](../validation/runs/encoder-pretraining.md), [objectives](../research/encoder/pretraining-objectives.md)).
+- **Simulated spectra for the encoder:** the simulated-fragment stage on unmeasured pool structures; gains on the
+  direct path wash out in the screen ([run log](../validation/runs/simulated-fragments.md)). GLACIER spectra in the
+  same slot were predicted to tie and not run
+  ([forward-model bets](../research/encoder/forward-model-bets.md#rejected-for-tonight)).
+- **Labelled-spectra pretraining (data fix B3):** no gain, removed ([data rules](../data/data-rules.md)). With the
+  encoder-depth runs (3-5 GeMS passes indistinguishable, [depth audit](../research/encoder/depth-audit.md)) this is
+  why GeMS-C (41% QTOF) as more stage-1 data (data fix C4) was dropped.
+- **Rare-bit recall on novel molecules:** the prior-free and rare-weighted variants were superseded: rare
+  calibration (`clean-fade2k3-rare-cal-e5`) raised overall p̂ but cut novel p̂ (.0135 against .0190), and more rare
+  bits did not raise novel p̂ ([rare-bit recall](../research/encoder/rare-recall.md),
+  [novel bit misses](../research/encoder/novel-bit-misses.md)).
+- **Isomer-likelihood objective in the screen:** weight .1 broke calibration (false strength .61) and was stopped
+  ([run log](../validation/runs/simulated-fragments.md)); a retry with a fixed temperature and a much smaller weight
+  was never run.
+- **Light sibling term** (`-simulated-sibling-light`): stopped in epoch 0; the full sibling term raised class-1
+  identity but cost bit recall .039 ([multi-spectrum signal](../research/encoder/multi-spectrum-signal.md)).
+- **MSA neighbour editor:** failed the screen by sharpening ([gate night](../validation/runs/gate-night-2026-11-09.md)).
+- **DreaMS:** live fine-tuning collapsed (`live-b128-e5`), and the light encoder matched it. Code removed on
+  2026-11-05 with everything that only served it: the cached and live encoder modes, the frozen kNN files
+  (`embed.py`, `neighbours.py`, `model.neighbours: frozen`), `extract_dreams_weights.py` and
+  `trainer.encoder_learning_rate`. The last copies are `outputs/training/pretrain-5m-rewire/code/` for `src` and
+  `outputs/backup-2026-11-05-before-refactor/scripts/` for the scripts.
+- **Second fingerprint predictor:** built as the fine-tuned MIST, blended .5 with the encoder's bits in retrieval, the
+  scorer and the decoder since submission 19 ([MIST fine-tune](../validation/runs/mist-finetune.md)).
+- **Separate identity head (E2, 2026-11-17):** class-1 embedding gain (332 held-out hit@1 .512 → .533) and a
+  fingerprint tie, but its joint model lost de novo (p̂ .141 → .117, formula top-1 .917 → .785)
+  ([overnight 2026-11-17](../validation/runs/overnight-2026-11-17.md)).
+- **Peak cap at 150 with augmentation (E3, 2026-11-17):** novel recall +.006, inside the control spread; embedding flat
+  ([overnight 2026-11-17](../validation/runs/overnight-2026-11-17.md)).
+
+## Formula
+
+- **MIST-CF as the formula step** (2026-11-14, released MassSpecGym weights): top-1 .79 against our encoder's .855 outside MassSpecGym on MIST-CF's element alphabet, .21 against .92 on our full candidate lists; fusion no better. Closed ([MIST-CF](../research/encoder/mist-cf.md)).
+- **Formula draw split**, measured 2026-11-04 on `unfold-e5` (scratchpad `diag_draws_*.py`): the truth ranks first
+  for 454 of 503 molecules, 2-5 for 32, 6-20 for 10, lower for 6, absent for 1; the top formula's probability is
+  above .9 for 87%. Draws are with replacement from softmax(score), so 14.2 of 16 samples land on the truth on
+  average. All 16 on the top formula adds 1.4% samples on the truth; spreading samples over ranks 2-5 raises coverage
+  from .945 to .966 but costs 4-12 found molecules under an independent-sample model. Current rule kept; the formula
+  headroom is ranking quality.
+
+## Validation and tooling
+
+- **Larger fine-tune validation:** built as the 2,008-molecule × 32-sample re-validation
+  (`scripts/adhoc/validate_checkpoint.py`; [metric transfer](../research/evaluation/metric-transfer.md#6-when-the-503-molecule-read-is-enough)).
+- **Diagnostic submissions:** spectral list only .156 (class 1 is about .17-.18 of the test), COCONUT first .306
+  ([gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)). The no-de-novo read is
+  still open in the backlog.
+- **Class 1 proxy** (hold out spectra of structures kept in training through another library): superseded by the
+  [timsTOF evaluation set](../research/evaluation/timstof-eval-set.md), whose cross-instrument spike-ins are class 1
+  at test conditions.
+- **Submission automation:** submissions run through the Kaggle Inference session with a staging folder, upload
+  script and log per submission ([data registry](../data/registry.md)).
+- **Prediction script hygiene:** `predict.py` now seeds torch (`inference/pipeline.py`), and submissions 1-10 ran it
+  on the Kaggle T4 ([submissions](../research/evaluation/timstof-eval-set.md)).
+- **Refactor of 2026-11-05:** the SAFE, pointer and DreaMS removals above, plus the frozen kNN mode, with every config
+  field, script and branch that only they used; duplicated training, data and inference code was merged
+  (`training/losses.py`, `training/runs.py`), and maintained Python went from 7,621 to 6,212 lines. On CPU, in eager
+  mode with fixed seeds, every behavioural check (model structure and initial weights, batches, losses and gradients,
+  sampling, generation with and without FRIGID, validation logs, optimisers, the training scripts' trainers and
+  outputs) matched the old code exactly, and both pretrained decoders loaded with the same missing keys;
+  `torch.compile`, CUDA graphs and the GPU were not exercised. `outputs/backup-2026-11-05-before-refactor` is not the
+  pre-refactor `src`: its `src` and `configs/baseline.yaml` predate joint hydrogens, while its `scripts/` and `docs/`
+  match. The reference `src` is `outputs/training/pretrain-5m-rewire/code/enveda_casmi`. The CPU NaN those checks hit
+  (the attention fast path under the `-inf` key mask) is avoided by `LightPeakEncoder`, which disables the fast path.
+- **Exact hydrogen inputs**, built 2026-11-07. `implicit_hydrogens` (smallest allowed valence that fits the bonds,
+  clipped at 3) gave methane's carbon 3 hydrogens, hypervalent iodine (`O=I(=O)c1ccccc1`, valence 3 or 5 in RDKit) 3
+  instead of 0, and bracket P/S hydrides whose valence is above the smallest fit (`O=[PH2]O`, `C[SH2]C`) too few.
+  `chemistry.graph_hydrogens` replaces it: iodine gets valences 1, 3 and 5, the smallest-fit counts are raised by
+  valence steps until they reach the stored formula total, and the per-atom classes go from 4 to 7 (0-6, the largest
+  valence), so nothing is clipped. Collate (`data/dataset.py`) passes the stored totals, FRIGID repair
+  (`inference/generation.py`) the draft's own; a graph that cannot reach its total raises. `MAX_VALENCES` follows
+  `ALLOWED_VALENCES` (iodine 1 to 5, used by the capacity input and the solver's slack fallback); hydrogen marginals
+  are unchanged, padded with zeros. Decoders trained before it cannot be loaded: the hydrogen head and input embedding
+  change shape. Checked against RDKit `GetTotalNumHs` (scratchpad `measure.py`): all 268,643 labelled structures are
+  unchanged and exact before and after; 15,000 store rows, canonical tautomers in the cached atom order, exact after,
+  6 molecules (11 atoms) wrong before. Cache samples of 200,000: 62 molecules (65 atoms, .031%) change in the 5M cache
+  and 59 (60 atoms) in the full one, all hypervalent iodine; a 60,000-row store sample had 20 hypervalent iodines, one
+  P hydride and no atom above 3 hydrogens. Not exact when the missing hydrogens could sit on more than one P, S or I
+  atom: the lowest-index one takes them (`OP(O)CC[PH2]=O` is misassigned); no such molecule in the 415,000 sampled.
+  Making that exact needs per-atom data in the caches. Decoding still builds molecules with RDKit's default valences
+  (`molecule_from_graph`), so a sampled hydride loses its extra hydrogens.

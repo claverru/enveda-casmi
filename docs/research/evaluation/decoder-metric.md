@@ -2,7 +2,7 @@
 
 **Status, 2026-11-08.** Partly adopted. The truth rate p̂ is logged as `val/truth_rate` with per-molecule validation
 rows, and from 2026-11-07 novel p̂ is the fine-tuning decision metric ([rankless
-night](../../ongoing/autoresearch/rankless-night.md)). Not built: the fixed-noise ELBO, seeded sampling and the
+night](../../validation/runs/rankless-night.md)). Not built: the fixed-noise ELBO, seeded sampling and the
 2,048-molecule validation (`validation.molecules` is still 512); they are in the
 [backlog](../../backlog/untried-ideas.md#validation).
 
@@ -29,6 +29,8 @@ benchmark logs.
   night's effects are therefore about half a point of found, below what 503 molecules × 16 samples can resolve.
 
 ## 1. Recommended protocol
+
+The molecule sets below (fold-0 structures, `fold_rows`) are superseded by [data splits](../../ongoing/data-splits.md).
 
 | Item | Decoder pretraining (fingerprint → molecule) | Fine-tuning (spectrum → molecule) |
 |---|---|---|

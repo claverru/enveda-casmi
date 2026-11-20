@@ -13,11 +13,12 @@ from enveda_casmi.chemistry import (
     OTHER_ADDUCT,
     SHIFTS,
     TEST_ADDUCT_IDS,
-    split_hash,
 )
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import (
     LABELS,
+    MZS,
+    SIDE_STRUCTURES,
     SPECTRA,
     STRUCTURES,
     MoleculeDataset,
@@ -26,7 +27,6 @@ from enveda_casmi.data.dataset import (
     peak_hashes,
 )
 from enveda_casmi.evaluation.metrics import reciprocal_rank
-from enveda_casmi.evaluation.similarity import nearest_similarity
 from enveda_casmi.formulas import FORMULA_SCALE
 from enveda_casmi.inference.generation import (
     Candidate,
@@ -37,17 +37,38 @@ from enveda_casmi.inference.generation import (
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.modeling.model import MoleculeModel
 from enveda_casmi.modeling.tokens import ConditionedTokens
-from enveda_casmi.training.losses import chosen_nll, graph_losses
+from enveda_casmi.training.losses import chosen_nll, graph_losses, peak_target_loss
 from enveda_casmi.training.runs import (
     LOG_STEPS,
     ClippedModule,
     compile_denoiser,
     configure_compiler,
-    cosine_schedule,
+    constant_schedule,
+    linear_decay,
     step_schedule,
 )
 
-NATURAL_PRODUCT_LIBRARY = "enveda-np-examples"
+ROLES = "roles.parquet"
+LABELLED_SOURCE = "labelled"
+HOLD_OUT_ROLE = "hold-out"
+TRAINING_ROLE = "training"
+ROLE_FLAGS = (
+    "nearest",
+    "novel",
+    "enamine",
+    "timstof",
+    "np_examples",
+    "coconut",
+    "documented",
+    "massspecgym_train",
+    "heldout_332",
+    "np_59",
+)
+ENCODER_DECIDING = pl.col("novel") & ~pl.col("enamine")
+DECIDING = ENCODER_DECIDING & ~pl.col("massspecgym_train")
+SUBSETS = {"encoder": ENCODER_DECIDING, "deciding": DECIDING}
+TIMSTOF_QUERIES = 2048
+RETRIEVAL_LOADER = 1
 LOOSE_PRECURSOR = 0.02
 FORMULA_LIST = 5
 RELATIVE_SIMILARITY = 0.7
@@ -59,6 +80,7 @@ LARGE_ATOMS = 30
 FADE_EPOCHS = 2
 FADE_RATE = 3.0
 GATE_CLOSED = 0.2
+PEAK_TARGET_WEIGHT = 0.5
 
 
 def corrected_adducts(rows: pl.DataFrame, tolerance: float) -> pl.DataFrame:
@@ -96,25 +118,14 @@ def corrected_adducts(rows: pl.DataFrame, tolerance: float) -> pl.DataFrame:
     )
 
 
-def held_ranks(molecules: pl.DataFrame, seed: int) -> pl.DataFrame:
-    ranks = [
-        split_hash(f"{seed}|{key}|{library}")
-        for key, library in molecules.select("metric_key", "ingest_lib").iter_rows()
-    ]
-    return molecules.with_columns(rank=pl.Series(ranks)).sort("rank", "metric_key")
-
-
 def labelled_spectra(config: ExperimentConfig) -> pl.DataFrame:
     structures = pl.read_parquet(
-        config.structures_dir / STRUCTURES,
-        columns=["structure", "metric_key", "split_hash", "mass"],
-    ).with_columns(fold=pl.col("split_hash") % config.validation.fold_count)
+        config.structures_dir / STRUCTURES, columns=["structure", "metric_key", "mass"]
+    )
     rows = (
         pl.read_parquet(config.spectra_dir / SPECTRA)
         .join(pl.read_parquet(config.structures_dir / LABELS), on="normalized_smiles")
-        .join(
-            structures.select("structure", "metric_key", "fold", "mass"), on="structure"
-        )
+        .join(structures, on="structure")
     )
     return corrected_adducts(rows, config.spectra.max_precursor_error_ppm)
 
@@ -138,45 +149,115 @@ def bank_rows(config: ExperimentConfig, held: pl.DataFrame) -> pl.DataFrame:
     return unique_peaks(rows, config)
 
 
-def fold_rows(
-    config: ExperimentConfig, fold: int
+def role_table(config: ExperimentConfig) -> pl.DataFrame:
+    return pl.read_parquet(config.roles_dir / ROLES)
+
+
+def role_rows(
+    config: ExperimentConfig,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     error = (pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6
     spectra = labelled_spectra(config).filter(
         pl.col("adduct_id") != OTHER_ADDUCT,
         error <= config.spectra.max_precursor_error_ppm,
     )
-    settings = config.validation
-    if settings.molecules > settings.held_out:
-        raise ValueError(
-            f"validation.molecules {settings.molecules} exceeds "
-            f"validation.held_out {settings.held_out}"
-        )
-    validation = spectra.filter(
-        pl.col("fold") == fold,
-        pl.col("ingest_lib").is_in(settings.libraries),
-        pl.col("adduct_id").is_in(TEST_ADDUCT_IDS),
-    )
-    molecules = held_ranks(
-        validation.select("structure", "metric_key", "ingest_lib").unique(),
-        config.seed,
-    )
-    natural = pl.col("ingest_lib") == NATURAL_PRODUCT_LIBRARY
-    closest = molecules.filter(natural)
-    others = molecules.filter(~natural).head(max(settings.held_out - closest.height, 0))
-    held = pl.concat([closest, others]).select("structure", "ingest_lib")
+    roles = role_table(config).filter(pl.col("source") == LABELLED_SOURCE)
+    structure = pl.col("structure").cast(spectra["structure"].dtype)
+    held = roles.filter(pl.col("role") == HOLD_OUT_ROLE).select(structure, "metric_key")
     train = (
-        spectra.join(held.select("structure"), on="structure", how="anti")
+        spectra.join(
+            roles.filter(pl.col("role") == TRAINING_ROLE).select(structure),
+            on="structure",
+        )
         .filter(pl.col("count") >= config.spectra.min_peaks)
         .sort("row")
     )
-    listed = error <= config.generation.mass_tolerance_ppm
+    read = (
+        roles.filter("read", SUBSETS[config.validation.subset])
+        .sort("read_order")
+        .head(config.validation.molecules)
+        .select(structure)
+    )
     validation = (
-        validation.join(held.head(settings.molecules), on=["structure", "ingest_lib"])
-        .filter(listed)
+        spectra.join(read, on="structure")
+        .filter(
+            pl.col("adduct_id").is_in(TEST_ADDUCT_IDS),
+            error <= config.generation.mass_tolerance_ppm,
+        )
         .sort("row")
     )
     return unique_peaks(train, config), validation, held
+
+
+def timstof_queries(config: ExperimentConfig) -> pl.DataFrame:
+    error = (pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6
+    roles = role_table(config).filter(
+        pl.col("source") == LABELLED_SOURCE, "read", "timstof"
+    )
+    spectra = labelled_spectra(config).filter(
+        pl.col("adduct_id").is_in(TEST_ADDUCT_IDS),
+        pl.col("timstof") > 0.5,
+        error <= config.generation.mass_tolerance_ppm,
+    )
+    chosen = (
+        roles.sort("read_order")
+        .select(pl.col("structure").cast(spectra["structure"].dtype))
+        .join(
+            spectra.select("structure").unique(), on="structure", maintain_order="left"
+        )
+        .head(TIMSTOF_QUERIES)
+    )
+    return spectra.join(chosen, on="structure").sort("row")
+
+
+def spare_row(validation: pl.DataFrame) -> int:
+    return int(validation["row"].min())
+
+
+def multiplex_rows(config: ExperimentConfig, certain_only: bool) -> pl.DataFrame:
+    offset = np.load(config.spectra_dir / MZS, mmap_mode="r").shape[0]
+    error = (pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6
+    rows = pl.read_parquet(config.multiplex_dir / SPECTRA).filter(
+        pl.col("adduct_id") != OTHER_ADDUCT,
+        error <= config.spectra.max_precursor_error_ppm,
+        pl.col("count") >= config.spectra.min_peaks,
+    )
+    if certain_only:
+        rows = rows.filter("isomer_free")
+    return rows.select(
+        pl.col("row").cast(pl.Int64) + offset,
+        "count",
+        "ingest_lib",
+        "precursor_mz",
+        "neutral_mass",
+        "energy",
+        "energy_span",
+        "signal_level",
+        "timstof",
+        "adduct_id",
+        "structure",
+        "metric_key",
+        "mass",
+        certain="isomer_free",
+    )
+
+
+def training_rows(config: ExperimentConfig, train: pl.DataFrame) -> pl.DataFrame:
+    side = multiplex_rows(config, certain_only=not config.trainer.encoder_only)
+    return pl.concat(
+        [
+            train.with_columns(certain=pl.lit(True)),
+            side.select(
+                *(
+                    pl.col(name).cast(train.schema[name])
+                    for name in side.columns
+                    if name in train.schema
+                ),
+                "certain",
+            ),
+        ],
+        how="diagonal_relaxed",
+    )
 
 
 def row_mean(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -211,38 +292,53 @@ def formula_fields(precision: float, bit_metrics: dict, rank: int) -> dict:
 
 
 class MoleculeDataModule(L.LightningDataModule):
-    def __init__(self, config: ExperimentConfig, fold: int):
+    def __init__(self, config: ExperimentConfig):
         super().__init__()
         self.config = config
-        self.fold = fold
 
     def setup(self, stage: str) -> None:
-        train, validation, held = fold_rows(self.config, self.fold)
+        if hasattr(self, "train_set"):
+            return
+        train, validation, held = role_rows(self.config)
         directory = self.config.structures_dir
-        trained = np.sort(train["structure"].unique().to_numpy())
-        self.train_set = MoleculeDataset(train, self.config, training=True)
+        self.train_set = MoleculeDataset(
+            training_rows(self.config, train), self.config, training=True, side=True
+        )
         self.validation_set = MoleculeDataset(validation, self.config, training=False)
+        self.spare_row = spare_row(validation)
+        self.retrieval_set = (
+            MoleculeDataset(timstof_queries(self.config), self.config, training=False)
+            if self.config.trainer.encoder_only
+            else None
+        )
         self.bank_set = MoleculeDataset(
             bank_rows(self.config, held), self.config, training=False
         )
+        if self.spare_row in set(self.bank_set.row_positions.tolist()):
+            raise ValueError(
+                f"spare row {self.spare_row} is in the bank: side rows write it back, "
+                "so the bank refresh would be overwritten"
+            )
         self.bond_marginals = load_bond_marginals(directory)
         self.metric_keys = pl.read_parquet(
             directory / STRUCTURES, columns=["metric_key"]
         )["metric_key"].to_list()
-        fingerprints = self.validation_set.graphs.fingerprints
-        structures = np.unique(self.validation_set.group_structures)
-        nearest = nearest_similarity(
-            np.array(fingerprints[structures]),
-            np.array(fingerprints[trained]),
-            torch.device("cuda"),
-        )
-        self.nearest = dict(zip(structures.tolist(), nearest.tolist(), strict=True))
+        self.flags = {
+            row.pop("structure"): row
+            for row in role_table(self.config)
+            .filter(pl.col("source") == LABELLED_SOURCE, "read")
+            .select("structure", *ROLE_FLAGS)
+            .iter_rows(named=True)
+        }
 
     def train_dataloader(self):
         return data_loader(self.train_set, self.config, training=True)
 
     def val_dataloader(self):
-        return data_loader(self.validation_set, self.config, training=False)
+        loaders = [data_loader(self.validation_set, self.config, training=False)]
+        if self.retrieval_set is not None:
+            loaders.append(data_loader(self.retrieval_set, self.config, training=False))
+        return loaders
 
 
 class MoleculeModule(ClippedModule):
@@ -252,6 +348,7 @@ class MoleculeModule(ClippedModule):
         self.config = ExperimentConfig.model_validate(config)
         self.model = MoleculeModel(self.config)
         self.validation_rows = []
+        self.cooldown: tuple[int, dict] | None = None
 
     def setup(self, stage: str) -> None:
         configure_compiler()
@@ -274,6 +371,10 @@ class MoleculeModule(ClippedModule):
                     f"unknown weights in {weights}: {loaded.unexpected_keys[:5]}"
                 )
         self.model.encoder.memory.load_structures(self.config.structures_dir)
+        self.model.encoder.memory.load_side(
+            self.config.multiplex_dir / SIDE_STRUCTURES,
+            self.trainer.datamodule.spare_row,
+        )
         self.model.diffusion.marginals.copy_(self.trainer.datamodule.bond_marginals)
 
     def losses(self, batch: dict) -> tuple[dict, torch.Tensor]:
@@ -287,9 +388,15 @@ class MoleculeModule(ClippedModule):
             residual**2 * (-log_variance[owners]).exp() + log_variance[owners]
         ).sum(dim=-1)
         formula = chosen_nll(choice_scores.float(), owners, sizes)
-        fingerprint = F.binary_cross_entropy_with_logits(
-            model.predict_fingerprint(tokens).float(), batch["fingerprints"]
-        )
+        certain = batch["certain"].float()
+        fingerprint = (
+            F.binary_cross_entropy_with_logits(
+                model.predict_fingerprint(tokens).float(),
+                batch["fingerprints"],
+                reduction="none",
+            ).mean(dim=1)
+            * certain
+        ).sum() / certain.sum().clamp(min=1)
         graph = (
             {}
             if self.config.trainer.encoder_only
@@ -301,10 +408,14 @@ class MoleculeModule(ClippedModule):
                 ),
             }
         )
+        if tokens.peak_logits is not None:
+            graph["peak_targets"] = PEAK_TARGET_WEIGHT * peak_target_loss(
+                tokens.peak_logits, batch
+            )
         losses = {
             **graph,
             "formula": self.config.trainer.formula_weight * formula,
-            "fingerprint": fingerprint,
+            "fingerprint": self.config.trainer.fingerprint_weight * fingerprint,
             "retrieval": self.config.trainer.retrieval_weight * tokens.retrieval,
         }
         return losses, tokens
@@ -322,10 +433,23 @@ class MoleculeModule(ClippedModule):
             self.log("train/loss", total, prog_bar=True, on_step=True, on_epoch=False)
         return total
 
-    def validation_step(self, batch: dict, batch_index: int) -> None:
+    def validation_step(
+        self, batch: dict, batch_index: int, dataloader_idx: int = 0
+    ) -> None:
+        if dataloader_idx == RETRIEVAL_LOADER:
+            tokens = self.model.encoder(batch)
+            self.log(
+                "val/timstof_retrieval",
+                tokens.retrieval,
+                batch_size=len(tokens),
+                add_dataloader_idx=False,
+            )
+            return
         losses, tokens = self.losses(batch)
         for name, value in losses.items():
-            self.log(f"val/{name}", value, batch_size=len(tokens))
+            self.log(
+                f"val/{name}", value, batch_size=len(tokens), add_dataloader_idx=False
+            )
         chosen = tokens.logits.topk(PRECISION_BITS, dim=1).indices
         fingerprints = batch["fingerprints"].float()
         hits = fingerprints.gather(1, chosen)
@@ -414,7 +538,7 @@ class MoleculeModule(ClippedModule):
         return {
             "library": dataset.group_libraries[group],
             "structure": structure,
-            "nearest": self.trainer.datamodule.nearest[structure],
+            **self.trainer.datamodule.flags[structure],
             "atoms": int(np.asarray(dataset.graphs.formulas[structure, 1:]).sum()),
         }
 
@@ -462,19 +586,12 @@ class MoleculeModule(ClippedModule):
             "formula_top1",
             "formula_top5",
         )
-        for suffix, part in {
-            "": results,
-            "_relative": results.filter(pl.col("nearest") >= RELATIVE_SIMILARITY),
-            "_novel": results.filter(pl.col("nearest") < RELATIVE_SIMILARITY),
-        }.items():
-            if not part.height:
-                continue
-            for name in names:
-                self.log(f"val/{name}{suffix}", part[name].cast(pl.Float64).mean())
-            self.log(
-                f"val/rare_recall{suffix}",
-                part.filter(pl.col("rare_bits") > 0)["rare_recall"].mean(),
-            )
+        for name in names:
+            self.log(f"val/{name}", results[name].cast(pl.Float64).mean())
+        self.log(
+            "val/rare_recall",
+            results.filter(pl.col("rare_bits") > 0)["rare_recall"].mean(),
+        )
 
     def on_validation_epoch_end(self) -> None:
         results = pl.DataFrame(self.validation_rows)
@@ -499,8 +616,6 @@ class MoleculeModule(ClippedModule):
         self.log("val/valid_fraction", results["valid"].sum() / samples)
         self.log("val/formula_kept", results["matched"].sum() / samples)
         for name, selection in {
-            "relative": pl.col("nearest") >= RELATIVE_SIMILARITY,
-            "novel": pl.col("nearest") < RELATIVE_SIMILARITY,
             "small": pl.col("atoms") < SMALL_ATOMS,
             "medium": pl.col("atoms").is_between(
                 SMALL_ATOMS, LARGE_ATOMS, closed="left"
@@ -512,6 +627,7 @@ class MoleculeModule(ClippedModule):
                 self.log(f"val/found_{name}", part["found"].mean())
                 self.log(f"val/mrr25_{name}", part["reciprocal_rank"].mean())
                 self.log(f"val/bit_precision_{name}", part["bit_precision"].mean())
+                self.log(f"val/truth_rate_{name}", part["truth_rate"].mean())
         for name in (
             "truth_rate",
             "bit_recall",
@@ -530,10 +646,6 @@ class MoleculeModule(ClippedModule):
             "val/rare_recall",
             results.filter(pl.col("rare_bits") > 0)["rare_recall"].mean(),
         )
-        natural = results.filter(pl.col("library") == NATURAL_PRODUCT_LIBRARY)
-        if natural.height:
-            self.log("val/mrr25_np", natural["reciprocal_rank"].mean())
-            self.log("val/formula_top1_np", natural["formula_top1"].mean())
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
@@ -542,9 +654,10 @@ class MoleculeModule(ClippedModule):
             weight_decay=self.config.trainer.weight_decay,
             fused=True,
         )
-        scheduler = cosine_schedule(
-            optimizer,
-            int(self.trainer.estimated_stepping_batches),
-            self.config.trainer.warmup_fraction,
+        if self.cooldown is not None:
+            steps, state = self.cooldown
+            optimizer.load_state_dict(state)
+            return step_schedule(optimizer, linear_decay(optimizer, steps))
+        return step_schedule(
+            optimizer, constant_schedule(optimizer, self.config.trainer.warmup_steps)
         )
-        return step_schedule(optimizer, scheduler)

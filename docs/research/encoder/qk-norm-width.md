@@ -2,8 +2,8 @@
 
 **Status, 2026-11-10.** Diagnosis from checkpoints on disk (CPU, 4 threads, no training). Nothing here is built or
 queued. It follows the entries "Width collapse diagnosed" and "Width with QK normalisation" in
-[encoder pretraining](../../ongoing/encoder-pretraining.md) and the gate log in
-[overnight 2026-11-10](../../ongoing/autoresearch/width-512-night.md).
+[encoder pretraining](../../validation/runs/encoder-pretraining.md) and the gate log in
+[overnight 2026-11-10](../../validation/runs/width-512-night.md).
 
 Tags: **[local]** measured for this note; **[est.]** estimate or judgement; **[hyp.]** hypothesis an experiment tests.
 Scripts: `outputs/analysis/qk-norm-width/` (`cpu_stats.py` attention statistics, inference interventions and

@@ -21,7 +21,6 @@ from pydantic_settings import (
 
 from enveda_casmi.cli import describe
 
-Fold = Annotated[StrictInt, Field(ge=0)]
 PositiveInt = Annotated[int, Field(gt=0)]
 PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
@@ -32,6 +31,9 @@ RULE_VERSIONS = {
     "pretraining": 1,
     "spectra": 3,
     "retrieval": 1,
+    "member-names": 1,
+    "roles": 1,
+    "multiplex": 1,
 }
 
 
@@ -55,6 +57,7 @@ class PathsConfig(ConfigModel):
     decoder_weights: Path | None
     encoder_weights: Path | None
     gems: Path
+    peak_targets: Path | None = None
 
     @field_validator("*")
     @classmethod
@@ -83,9 +86,7 @@ class GraphConfig(ConfigModel):
 
 class ValidationConfig(ConfigModel):
     fold_count: Annotated[int, Field(ge=2)]
-    folds: Annotated[list[Fold], Field(min_length=1)]
-    libraries: Annotated[list[str], Field(min_length=1)]
-    held_out: PositiveInt
+    subset: Literal["encoder", "deciding"]
     molecules: PositiveInt
 
 
@@ -99,6 +100,10 @@ class ModelConfig(ConfigModel):
     graph_depth: PositiveInt
     heads: PositiveInt
     dropout: Annotated[float, Field(ge=0, lt=1)]
+    bit_candidates: PositiveInt = 256
+    detector_layers: PositiveInt = 2
+    bit_queries: Annotated[int, Field(ge=0)] = 0
+    bit_readout: Literal["separate", "mixed"] = "separate"
 
 
 class DiffusionConfig(ConfigModel):
@@ -116,9 +121,10 @@ class TrainerConfig(ConfigModel):
     hydrogen_weight: Annotated[float, Field(ge=0)]
     ring_weight: Annotated[float, Field(ge=1)]
     formula_weight: Annotated[float, Field(ge=0)]
+    fingerprint_weight: Annotated[float, Field(ge=0)] = 1.0
     retrieval_weight: Annotated[float, Field(ge=0)]
     detection_weight: Annotated[float, Field(ge=0)]
-    warmup_fraction: Annotated[float, Field(ge=0, lt=1)]
+    warmup_steps: PositiveInt
     num_workers: Annotated[int, Field(ge=0)]
     precision: Literal["32-true", "16-mixed", "bf16-mixed"]
     library_weights: dict[str, PositiveFloat]
@@ -223,6 +229,27 @@ class ExperimentConfig(ConfigModel):
         }
         version = RULE_VERSIONS["retrieval"]
         return self.prepared_root / f"retrieval-v{version}-{settings_hash(inputs)}"
+
+    @property
+    def roles_dir(self) -> Path:
+        inputs = {
+            "structures": self.structures_dir.name,
+            "spectra": self.spectra_dir.name,
+            "fold_count": self.validation.fold_count,
+        }
+        version = RULE_VERSIONS["roles"]
+        return self.prepared_root / f"roles-v{version}-{settings_hash(inputs)}"
+
+    @property
+    def multiplex_dir(self) -> Path:
+        inputs = {
+            "roles": self.roles_dir.name,
+            "spectra": self.spectra.model_dump(
+                exclude={"min_peaks", "max_precursor_error_ppm"}
+            ),
+        }
+        version = RULE_VERSIONS["multiplex"]
+        return self.prepared_root / f"multiplex-v{version}-{settings_hash(inputs)}"
 
     @property
     def prepared_root(self) -> Path:

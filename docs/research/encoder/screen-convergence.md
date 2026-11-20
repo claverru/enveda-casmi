@@ -1,7 +1,7 @@
 # Why the simulated-stage screens start apart and converge (research, 2026-11-13)
 
 Why the reference screen (`encoder-screen-512-gems-3p-simulated`) starts lowest at epoch 0 (.605 bit recall), is level
-by epoch 2 and ends highest, and why every [simulated-fragment](../../ongoing/simulated-fragments.md) variant ends at
+by epoch 2 and ends highest, and why every [simulated-fragment](../../validation/runs/simulated-fragments.md) variant ends at
 .710-.717. Read-only on run outputs, plus one CPU probe on the final checkpoints (4 threads, nice 19, no GPU, nothing
 trained). Code revision `2227ec1` plus working changes.
 
@@ -50,7 +50,7 @@ log `outputs/training/logs/prior-head-swap-simulated-screens.log`.
 | 4M structures, one pass | 55.9 | 1.94 | 29.2 | 3.36 | .187 |
 
 - **One difference, on the baseline's side:** `encoder-screen-512-gems-3p` ran on 2026-11-12, before the sampler fix
-  of [non-finite batches](../../ongoing/non-finite-batches.md). It logs `inf` formula losses and the one-molecule
+  of [non-finite batches](depth-audit.md#follow-up-the-non-finite-formula-loss-2026-11-13). It logs `inf` formula losses and the one-molecule
   batch spike at step 3,171; the simulated screens do not. The fix changed nothing measurable in its own checks.
 
 ### The same weights start at .67 in two other screens
@@ -114,7 +114,7 @@ Mean loss above the cross-run median per 100 steps, ×1,000, largest window [log
   runs at the peak of 4e-4 [log: 3.997e-4 at step 2,399].
 - The stage trained the same weights at a peak of 2e-4, and 512-wide fine-tunes run at 2e-4 because 4e-4 collapses
   them ([width 512](width-512.md)). The jolts are the instability already recorded for 4e-4 screens ([non-finite
-  batches](../../ongoing/non-finite-batches.md)): a chance event from nondeterministic GPU kernels, at a different
+  batches](depth-audit.md#follow-up-the-non-finite-formula-loss-2026-11-13)): a chance event from nondeterministic GPU kernels, at a different
   step in each run.
 - A pretrained head makes it likelier, not certain: six of seven screens with a pretrained head and formula head
   jolted (per-peak did not); body-only and no stage, with fresh heads, did not. Not tested further.

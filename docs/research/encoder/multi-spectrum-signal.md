@@ -8,6 +8,11 @@ Tags: **[code]** read from `src/`; **[local]** from repo docs and saved probe su
 (scratch scripts, not kept; method under [Probes](#probes)); **[memory]** literature recalled, not re-read;
 **[inference]** my reading; **[est.]** my estimate.
 
+**Status, 2026-11-14.** Design 1 (sibling term, weight .025) ran: class-1 identity rose (same adduct hit@1 .897 →
+.919, opposite polarity .006 → .053) but bit recall fell .039 at epoch 1, so it was stopped. The light retry was
+stopped in epoch 0 and design 4 (separate identity projection) was built but never run. Results: [simulated-fragment
+stage](../../validation/runs/simulated-fragments.md#prior-and-identity-variants-on-the-stages-weights).
+
 ## Verdict
 
 - **Identity across adducts is absent, and nothing trains it.** Sibling queries of one molecule have cosine .88 with
@@ -246,7 +251,7 @@ path, so it is the fallback if design 1 gains identity and loses the prior.
 ### Not training signals, but shown by the probe
 
 - **A weight per spectrum in the prior's average.** The oracle best single spectrum is +.03 above the mean. The
-  [learned prior weight](../../ongoing/simulated-fragments.md) under test is per molecule; per spectrum is the same
+  [learned prior weight](../../validation/runs/simulated-fragments.md) under test is per molecule; per spectrum is the same
   idea one level down.
 - **Merging equal-mass tokens across spectra before the 128-token cut** (the consensus spectrum of MVP), so weak
   unique peaks keep their slots. Needs the duplicate share measured first.

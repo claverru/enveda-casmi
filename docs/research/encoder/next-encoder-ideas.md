@@ -1,15 +1,15 @@
 # Next encoder ideas for the encoder-only screen
 
-**Status, 2026-11-08.** Proposals only; nothing here has run. They queue after the screen's `ppm`, `fusion` and
-`nopair` variants ([Encoder-only screen](../../ongoing/encoder-screen.md)).
+**Status, 2026-11-08.** Screened: `signed` diverged, `pool` level and not adopted, `tied` rejected; `molnorm` and
+`rope-qk` were not run (see [screen round 2](screen-round-2.md)). Results in [Encoder-only screen](../../validation/runs/encoder-screen.md).
 
 Read-only research, 2026-11-08. Sources:
 - Code: `modeling/{encoder,peaks,bits,memory,tokens,model}.py`, `training/{lightning,losses,pretraining}.py`, and the
   screen variants in `outputs/experiments/encoder-screen/`.
 - Screen rows of `encoder-screen-base` and `encoder-screen-rope`: `fold-0/validation/epoch-4.parquet` and
   `metrics.csv`. Read with Polars, no model loaded.
-- The encoder research notes in this folder, plus the [rankless night](../../ongoing/autoresearch/rankless-night.md),
-  the [encoder night](../../ongoing/autoresearch/encoder-night.md) and the [backlog](../../backlog/untried-ideas.md).
+- The encoder research notes in this folder, plus the [rankless night](../../validation/runs/rankless-night.md),
+  the [encoder night](../../validation/runs/encoder-night.md) and the [backlog](../../backlog/untried-ideas.md).
 
 Tags: **[local]** this repository's runs, **[memory]** literature I did not re-read today, **[est.]** my judgement.
 
@@ -89,7 +89,7 @@ return pooled + prior
 - More spectra raise novel S p̂ ×1.19 per doubling, against ×.93 for relatives
   ([Novel bit misses](novel-bit-misses.md)). Under today's mean, extra spectra mostly dilute.
 - The most-missed common bits on novel molecules (methoxy, NH₂, [nH], aromatic C-N; the `unfold-e5` probe in the
-  [encoder night](../../ongoing/autoresearch/encoder-night.md)) leave losses that often appear only at higher
+  [encoder night](../../validation/runs/encoder-night.md)) leave losses that often appear only at higher
   energy.
 
 **Evidence.**
@@ -248,5 +248,5 @@ rotation of `attended`.
 | Bit readout on the mixer output (E2 of [Novel bit misses](novel-bit-misses.md)) | Bracketed by `fusion` (early cross-spectrum attention) and `pool` (late pooling); run it only if `fusion` wins and `pool` does not |
 | Formula as a bit-head input | Adds an input; `formula-bits-e5` was worse |
 | Removing the mixer | Does not touch the bits; `fusion` removes it anyway |
-| Denser grid, subformula tokens, augmentation, deeper encoder | Tried: level or worse ([Encoder night](../../ongoing/autoresearch/encoder-night.md)) |
+| Denser grid, subformula tokens, augmentation, deeper encoder | Tried: level or worse ([Encoder night](../../validation/runs/encoder-night.md)) |
 | GeMS encoder pretraining, structure-keyed memory | A pretraining stage (backlog) and an external pool (deferred retrieval work); neither is a single-change screen |

@@ -3,7 +3,7 @@
 **Status, 2026-11-08.** Adopted as policy: the benchmark is a filter, not a gate; only validity and large
 true-fingerprint gaps carry into fine-tuning ([script index](../../../scripts/adhoc/INDEX.md)). Built from the
 recommendations: per-molecule rows in `outputs/benchmark/rows/` (4), predicted rows with probability strengths (7,
-[gate-baseline-rewire-5m](../../ongoing/autoresearch/bit-pretraining.md)) and fold-1 true rows by default (8). Not
+[gate-baseline-rewire-5m](../../validation/runs/bit-pretraining.md)) and fold-1 true rows by default (8). Not
 built: the teacher-forced loss (6) and the check of 4-6 against the five fine-tuned decoders; [Decoder
 metric](decoder-metric.md) carries the question on.
 

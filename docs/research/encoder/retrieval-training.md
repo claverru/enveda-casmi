@@ -2,9 +2,9 @@
 
 **Status, 2026-11-08.** Idea 1 was adopted (`clean-fade2k3-knngrad-distill-e5`). Idea 2 was rejected
 (`knngrad-permol`, unstable after the epoch-2 memory refresh), but its follow-up, structure-deduplicated neighbours,
-was adopted (`gate-dedup`). Idea 3 was level and not adopted (`gate-mass`). Idea 4 is deferred to the retrieval stage
-([backlog](../../backlog/untried-ideas.md#retrieval)) after the pool-neighbour probe passed its go bar. The warm
-memory was rejected (`knngrad-warm`). Rows in the [rankless night](../../ongoing/autoresearch/rankless-night.md).
+was adopted (`gate-dedup`). Idea 3 was level and not adopted (`gate-mass`). Idea 4 was tried in the retrieval stage after the pool-neighbour probe passed its go bar, and closed when E1
+failed its first gate ([closed ideas](../../backlog/closed-ideas.md#retrieval-and-ranking)). The warm
+memory was rejected (`knngrad-warm`). Rows in the [rankless night](../../validation/runs/rankless-night.md).
 
 Design note of 2026-11-06. Sources: knngrad's variant code (identical to
 `outputs/training/clean-fade2k3-knngrad-e5/code`), the validation rows of

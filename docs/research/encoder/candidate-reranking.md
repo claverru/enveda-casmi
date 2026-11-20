@@ -3,7 +3,7 @@
 Measured 2026-11-11 on `ft-gate-h`, fold-0 validation (2,008 molecules), from the fingerprint lists of
 `probe-unified-list-s3-smiles` (top 25 candidates within ±10 ppm of the measured neutral mass, PubChem + COCONUT
 pool plus labelled structures). Only fixed features and small linear models fitted on CPU; no network is trained.
-Context: [retrieval capacity](../../ongoing/retrieval-capacity.md).
+Context: [retrieval capacity](retrieval-capacity.md).
 
 ## Answer
 

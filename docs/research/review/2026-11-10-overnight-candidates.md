@@ -4,7 +4,7 @@
 19 on 4 threads and used only arrays already on disk. Scratch scripts `prov.py`, `count.py`, `agree.py` and
 `reweight.py` are in the session scratchpad.
 
-Context: [Encoder pretraining, overnight 2026-11-09/10](../../ongoing/encoder-pretraining.md#overnight-2026-11-0910-bit-token-gate-on-the-clean-split-fine-tuning-front),
+Context: [Encoder pretraining, overnight 2026-11-09/10](../../validation/runs/gate-night-2026-11-09.md),
 [False strength](../encoder/false-strength.md) and [Code and direction review](2026-11-09-code-and-direction.md).
 
 The proposals start once the current queue (`ft-free-h`, `ft-frozen-h`, `ft-bias-h`, `encoder-screen-msa` and,
@@ -434,7 +434,7 @@ All four variants were checked against `fixed` with the same random batch: 3 mol
 |---|---|---|
 | Peak-level readout replacing the pooled linear head | Already in the code | `BitPredictor.logits` takes a log-mean-exp over each spectrum's peak tokens, then the mean over spectra (adopted with `dedup-peaks`). The pooled-precursor head that [Novel truth rate](../encoder/novel-truth-rate.md) idea 1 describes is gone |
 | Stop the graph loss's gradient into the backbone, or reweight BCE against it | Rejected | At equal epochs from the same start, the joint fine-tune's bits equal the encoder-only screen's (`r2_interf.py`, 2,008 molecules). `rv-ft-clean` − `encoder-screen-pre-clean`: true mass +.0002 ± .0011 (novel +.0002 ± .0014), recall +.0057 ± .0014. `rv-ft-nopair` − `encoder-screen-nopair`: true mass +.0023 ± .0011. The decoder's gradient neither costs nor buys bits |
-| Higher encoder learning rate | Rejected | `encoderlr-e5` (encoder at 2×) lost .010 precision ([Encoder night](../../ongoing/autoresearch/encoder-night.md)). Bits plateau within each run under the cosine decay: the screen's novel true mass is .361 / .363 / .363 at epochs 2-4, and `ft-fixed-h`'s .367 / .371 / .370. They rise again only with a new schedule, which is epochs, not an idea |
+| Higher encoder learning rate | Rejected | `encoderlr-e5` (encoder at 2×) lost .010 precision ([Encoder night](../../validation/runs/encoder-night.md)). Bits plateau within each run under the cosine decay: the screen's novel true mass is .361 / .363 / .363 at epochs 2-4, and `ft-fixed-h`'s .367 / .371 / .370. They rise again only with a new schedule, which is epochs, not an idea |
 | One neighbour softmax per molecule, or spectra weighted by retrieval confidence | Rejected offline | `offline_prior.py` on the `base_nb` arrays (2,008 molecules), with the head term held fixed. The molecule-wide softmax gives novel recall −.0050 ± .0011, precision −.0042 ± .0010 and true mass +.0007 ± .0008 (all molecules: true mass +.0039 ± .0008). Weights exp(40 · top-1 cos) give novel recall −.0030 ± .0012 and true mass +.0040 ± .0010. This is sharpening, not ranking. `knngrad-permol` was also unstable with live scores |
 | Per-bit trust in the prior | Closed | `peaks-trust` was rejected (novel p̂ .0164 against .0190, formula top-1 −.016) |
 | Formula-conditioned bit prediction | Closed as a readout input | `formbias` (bias from the predicted formula) was level in the screen, and `formula-bits-e5` was worse. The formula now enters only as a neighbour feature in `rescore`, where r3b gave it the largest weight |

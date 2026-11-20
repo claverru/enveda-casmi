@@ -1,6 +1,8 @@
 import copy
 import math
 import multiprocessing
+import queue
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -32,6 +34,7 @@ WORD_BITS = 56
 BYTE_WEIGHTS = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8)
 BYTE_SHIFTS = torch.tensor([48, 40, 32, 24, 16, 8, 0])
 PREFETCH = 2
+REPLICAS = {}
 
 
 class Embedder(nn.Module):
@@ -480,6 +483,34 @@ def atom_counts(texts: list[str], workers: int) -> list[int]:
         return pool.map(heavy_atoms, texts, chunksize=512)
 
 
+def replicas(
+    model: Glacier, device: torch.device
+) -> list[tuple[Glacier, torch.device]]:
+    if device.type != "cuda":
+        return [(model, device)]
+    first = torch.device("cuda", device.index or 0)
+    others = [
+        torch.device("cuda", index)
+        for index in range(torch.cuda.device_count())
+        if index != first.index
+    ]
+    cached = REPLICAS.setdefault(id(model), {})
+    for other in others:
+        if other not in cached:
+            cached[other] = copy.deepcopy(model).to(other)
+    return [(model, first), *((cached[other], other) for other in others)]
+
+
+def handed(inbox: queue.Queue, item, future) -> bool:
+    while True:
+        try:
+            inbox.put(item, timeout=1)
+            return True
+        except queue.Full:
+            if future.done():
+                return False
+
+
 def predicted_batches(
     model: Glacier,
     smiles: list[str],
@@ -505,17 +536,40 @@ def predicted_batches(
     )
     mzs = np.zeros((len(smiles), MAX_PEAKS), dtype=np.float32)
     heights = np.zeros((len(smiles), MAX_PEAKS), dtype=np.float32)
-    for kept, inputs in progress(loader) if progress else loader:
-        if inputs is None:
-            continue
+    targets = replicas(model, device)
+
+    def work(replica: Glacier, target: torch.device, inbox: queue.Queue) -> None:
+        while (item := inbox.get()) is not None:
+            kept, inputs = item
+            try:
+                masses, values, counts = replica.predict(batch_to(inputs, target))
+            except ValueError:
+                continue
+            for row, index in enumerate(kept):
+                mzs[index], heights[index] = packed(
+                    masses[row, : counts[row]], values[row, : counts[row]]
+                )
+
+    inboxes = [queue.Queue(maxsize=PREFETCH) for _ in targets]
+    with ThreadPoolExecutor(len(targets)) as threads:
+        futures = [
+            threads.submit(work, replica, target, inbox)
+            for (replica, target), inbox in zip(targets, inboxes, strict=True)
+        ]
         try:
-            masses, values, counts = model.predict(batch_to(inputs, device))
-        except ValueError:
-            continue
-        for row, index in enumerate(kept):
-            mzs[index], heights[index] = packed(
-                masses[row, : counts[row]], values[row, : counts[row]]
-            )
+            step = 0
+            for kept, inputs in progress(loader) if progress else loader:
+                if inputs is None:
+                    continue
+                place = step % len(targets)
+                if not handed(inboxes[place], (kept, inputs), futures[place]):
+                    break
+                step += 1
+        finally:
+            for inbox, future in zip(inboxes, futures, strict=True):
+                handed(inbox, None, future)
+        for future in futures:
+            future.result()
     return mzs, heights
 
 

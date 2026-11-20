@@ -2,8 +2,8 @@
 
 **Status, 2026-11-08.** Background for the 3D decoder runs (`scratch3d-e5`, `pretrained3d-e5`, `scratchbf-e5`,
 `pretrain-short-af3d`, `pretrain-short-output3d`), which failed or cost too much per step; 3D in the decoder is closed
-([Decoder pretraining at 5M](../../ongoing/autoresearch/decoder-pretraining.md), [decoder
-night](../../ongoing/autoresearch/decoder-night.md)).
+([Decoder pretraining at 5M](../../validation/runs/decoder-pretraining-5m.md), [decoder
+night](../../validation/runs/decoder-night.md)).
 
 Literature review, 2026-11-04. Scope: jointly denoising two coupled outputs where one modality can give away the other (3D geometry vs. bond graph; protein structure vs. sequence), plus the exposure-bias literature. All claims below were read from the paper HTML unless marked *unverified*.
 

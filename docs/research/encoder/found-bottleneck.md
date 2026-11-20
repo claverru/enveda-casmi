@@ -2,7 +2,7 @@
 
 **Status, 2026-11-08.** Probe 1 ran as `scripts/adhoc/probe_bit_tokens.py` on knngrad: found 13.4% with predicted
 tokens, 22.5% with false tokens padded, 22.9% with false tokens at strength 0, 16.5% with all true bits plus the most
-probable false ones and 48.5% with true bits only ([rankless night](../../ongoing/autoresearch/rankless-night.md),
+probable false ones and 48.5% with true bits only ([rankless night](../../validation/runs/rankless-night.md),
 bit-token probe row). False tokens and missing true bits both cap found. Idea 1 ran as `gate-count` (rejected), idea 2
 as `knngrad-live` (rejected) and idea 3 as `gate-focal2` (level, not adopted).
 

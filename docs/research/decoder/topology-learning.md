@@ -3,13 +3,13 @@
 **Status, 2026-11-08.** Candidate 1 ran as `pretrain-short-jointh-cfg`: guidance at s = 2 raised true-fingerprint
 fidelity but left the rings unchanged. Candidate 4 ran as `-ringaux` (level), and uniform training steps, a check on
 candidate 2's premise, were worse. The polydec distortion itself, stochasticity η (3) and the projector (5) were not
-run ([decoder night](../../ongoing/autoresearch/decoder-night.md)).
+run ([decoder night](../../validation/runs/decoder-night.md)).
 
 Literature review, 2026-11-05. Question: at a fixed training budget, what makes a DiGress-style
 conditional bond-diffusion decoder reproduce ring statistics (7+-membered rings, bridged systems)
 instead of inventing macrocycles and cages. Our defect: 46-70% of samples carry a 7+-ring and
 45-61% a bridged system against 4.5% and 4.9% in the truth, even with the true fingerprint
-(`outputs/benchmark/*.log`, autoresearch rows `decoder-benchmark` to `pretrain-short-jointh-steps100b`, now in [Decoder night](../../ongoing/autoresearch/decoder-night.md)).
+(`outputs/benchmark/*.log`, autoresearch rows `decoder-benchmark` to `pretrain-short-jointh-steps100b`, now in [Decoder night](../../validation/runs/decoder-night.md)).
 
 Everything below is from the cited papers; where a paper's own text or tables were unreachable the
 claim is marked **unverified**.

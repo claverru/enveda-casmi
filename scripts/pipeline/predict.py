@@ -13,6 +13,7 @@ from enveda_casmi.inference.forward_rerank import (
     measured_queries,
 )
 from enveda_casmi.inference.generation import FALLBACK_SMILES
+from enveda_casmi.inference.mist_features import measured_spectra
 from enveda_casmi.inference.pipeline import molecule_candidates
 from enveda_casmi.inference.ranking import CandidateScorer, candidate_table
 from enveda_casmi.kaggle import discover_data_root
@@ -45,11 +46,18 @@ class PredictCLI(CLISettings):
     )
     glacier: Path | None = Field(
         default=None,
-        description="GLACIER folder (glacier.pt, rerank.json): rerank the top "
-        "candidates of each molecule without a strong spectral match (best "
-        "spectral cosine below the gate) by the scorer score plus match statistics "
-        "of their GLACIER-predicted spectra against the measured ones of the "
-        "listed adducts",
+        description="GLACIER folder (glacier.pt, mist.pt, pool_keys.npy, "
+        "rerank.json): for each molecule without a strong spectral match (best "
+        "spectral cosine below the gate), rerank the scorer's top candidates by the "
+        "scorer score plus match statistics of their GLACIER-predicted spectra "
+        "against the measured ones of the listed adducts, add the pool structures "
+        "sharing the leader's formula (highest database prior up to the cap) and "
+        "rank the union by the scorer score, database prior, GLACIER statistics, "
+        "MIST fingerprint cosines and ChEBI and PubChemLite membership",
+    )
+    names: Path | None = Field(
+        default=None,
+        description="Member names of build_member_names.py, needed with --glacier",
     )
     device: str = Field(default="cuda", description="Torch device, cuda or cpu")
 
@@ -72,43 +80,53 @@ class PredictCLI(CLISettings):
         ]
         if head is None:
             scores = [scorer.scores(features) for _, features in tables]
-            orders = [np.argsort(-values, kind="stable") for values in scores]
+            smiles = [
+                [molecule.structures[key].smiles for key in keys]
+                for molecule, (keys, _) in zip(found.inputs, tables, strict=True)
+            ]
+            ranked = [
+                [texts[index] for index in np.argsort(-values, kind="stable")]
+                for texts, values in zip(smiles, scores, strict=True)
+            ]
             if self.glacier is not None and any(keys for keys, _ in tables):
-                reranker = ForwardReranker.load(self.glacier, device)
-                smiles = [
-                    [molecule.structures[key].smiles for key in keys]
-                    for molecule, (keys, _) in zip(found.inputs, tables, strict=True)
-                ]
-                chosen = [reranker.reranks(features) for _, features in tables]
-                orders = reranker.reordered(
+                reranker = ForwardReranker.load(
+                    self.glacier,
+                    device,
+                    self.bundle,
+                    self.names,
+                    self.retrieval,
+                )
+                ranked = reranker.reordered(
                     scores,
+                    tables,
                     smiles,
-                    chosen,
+                    [reranker.reranks(features) for _, features in tables],
                     measured_queries(
                         data_root, found.molecule_ids, found.config, reranker.adducts
                     ),
+                    [molecule.probabilities for molecule in found.inputs],
+                    measured_spectra(
+                        data_root,
+                        found.molecule_ids,
+                        found.config,
+                        reranker.mist_adducts,
+                        reranker.mist_spectra,
+                    ),
                     progress=True,
                 )
-            ranked = [
-                [keys[index] for index in order[:guesses]]
-                for (keys, _), order in zip(tables, orders, strict=True)
-            ]
         else:
             ranked = [
-                head.ranked(index, keys, features, guesses)
-                for index, (keys, features) in enumerate(tables)
+                [
+                    molecule.structures[key].smiles
+                    for key in head.ranked(index, keys, features, guesses)
+                ]
+                for index, (molecule, (keys, features)) in enumerate(
+                    zip(found.inputs, tables, strict=True)
+                )
             ]
         rows = [
-            (
-                name,
-                SEPARATOR.join(
-                    [molecule.structures[key].smiles for key in keys]
-                    or [FALLBACK_SMILES]
-                ),
-            )
-            for name, molecule, keys in zip(
-                found.molecule_ids, found.inputs, ranked, strict=True
-            )
+            (name, SEPARATOR.join(texts[:guesses] or [FALLBACK_SMILES]))
+            for name, texts in zip(found.molecule_ids, ranked, strict=True)
         ]
         submission = pl.DataFrame(rows, schema=["molecule_id", "smiles"], orient="row")
         validate_submission(

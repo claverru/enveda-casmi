@@ -1,12 +1,17 @@
 # Simulated spectra: refinements (research, 2026-11-13)
 
-How to get more out of the [simulated-fragment stage](../../ongoing/simulated-fragments.md) (design 1 of the
+How to get more out of the [simulated-fragment stage](../../validation/runs/simulated-fragments.md) (design 1 of the
 [encoder identity objective](encoder-identity-objective.md)) for the three encoder questions: embedding match
 (class 1), fingerprint match (class 2), decoder representation (class 3). Read-only on code and run outputs; two CPU
 probes on 500 fold-0 training molecules; nothing trained on GPU. Code revision `2227ec1` plus working changes.
 
 Tags: **[probe]** measured in this session, **[local]** from repo docs, code or logs, **[web]** read on the source
 page by a web subagent on 2026-11-13, **[est.]** my estimate.
+
+**Status, 2026-11-14.** Refinement 1 (learned, energy-aware fragment model) and refinement 3 (per-peak fragment
+targets) ran and lost to the original simulator; simulated pairs mixed into the screen lost to the separate stage,
+which stays. GLACIER moved to its own line ([forward models](forward-models.md)). Results: [simulated-fragment
+stage](../../validation/runs/simulated-fragments.md#variants-of-the-stage).
 
 ## Verdict
 

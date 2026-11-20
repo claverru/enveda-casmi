@@ -265,4 +265,4 @@ log-probabilities, plus the formula head's log density. No training.
 - The conditions probe failed twice with `CUDA driver error: device not ready` in `PackedLayout.unpack` and ran to
   completion with `CUDA_LAUNCH_BLOCKING=1`; an asynchronous-execution issue on that path, not yet diagnosed.
 - Related: [pool memory retrieval](pool-memory-retrieval.md) (the structure-tower route, E1, failed tonight),
-  [overnight log](../../ongoing/autoresearch/width-512-night.md).
+  [overnight log](../../validation/runs/width-512-night.md).

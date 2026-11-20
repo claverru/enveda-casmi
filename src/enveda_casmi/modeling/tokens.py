@@ -47,6 +47,7 @@ class ConditionedTokens(SpectrumTokens):
     retrieval: torch.Tensor | None = None
     detection: torch.Tensor | None = None
     chosen: torch.Tensor | None = None
+    peak_logits: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def select(self, index) -> "ConditionedTokens":
         return ConditionedTokens(

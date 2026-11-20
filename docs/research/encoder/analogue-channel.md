@@ -7,6 +7,10 @@ Measured 2026-11-11, CPU only, no model run: fold-0 validation of `ft-gate-h` (t
 
 ## Answer
 
+- **Update 2026-11-13: back in the inference, below strong spectral matches only.** The two-regime scorer of
+  [submission 7](#two-regime-scorer-with-analogue-features-2026-11-12) uses the analogue features in its open regime
+  (best spectral cosine under .90) and keeps the plain linear scorer above it; added everywhere they break
+  cross-instrument class 1. The rank-1 lock of the spectral leader was rejected there.
 - **Update 2026-11-11 evening: removed from the inference.** Inside the full candidate scorer the analogue features
   did not transfer to test-like data: on the timsTOF set the MLP scorer with them scored .806 on the natural-product
   subset against .864 without them (and the step features), and the whole set .697-.698 against .759
@@ -170,6 +174,65 @@ Script `scripts/adhoc/probe_analogue_channel.py`, run `outputs/training/probe-an
 - **What could change this:** a loss-coordinate (precursor-relative) embedding trained for shift-invariant
   analogue retrieval. That would be a new training objective, not a drop-in, and the entropy search is cheap enough
   that it is not needed.
+
+## Two-regime scorer with analogue features (2026-11-12)
+
+Levers 2 and 3 of the [gap-to-top review](../review/2026-11-12-gap-to-top.md#ranked-levers): analogue features back in
+the candidate scorer, and the rank-1 lock of the spectral leader with a non-linear ranker below it. Developed in the
+code copy `outputs/experiments/levers/code/enveda_casmi`, which the shipped bundles and the GLACIER probes run
+(on `PYTHONPATH`). **Not merged into `src`** (checked 2026-11-14): `src` has `inference/analogues.py`, but its
+`CandidateScorer` is still one linear scorer; the planned merge (`fit_candidate_scorer.py` taking over the fit,
+`probe_candidate_tables.py` the analogue store, `export.py` and `refresh_bundle_memory.py` the references) is open.
+The copy holds `inference/analogues.py` (the
+entropy analogue search of `gate-scorer4`, reading one bank spectrum per structure and polarity from the bundle's
+`analogues/`, timsTOF first, then most peaks; 368k spectra, 282 MB, written by
+`scripts/adhoc/write_analogue_references.py`), ten analogue features in `inference/ranking.py` `FEATURES` (strong,
+linear, best, weighted, top; each also without analogues identical to the candidate). Decision rule: adopt on
+board-like validation provided the timsTOF set and the visible test do not drop.
+
+**Lock and ranker form on submission 4's tables** (`probe-locked-ranker-512-fixed`,
+`scripts/adhoc/probe_locked_ranker.py`, tables `probe-candidate-tables-512-fixed`, no analogue features, 5-fold by
+structure, board rows ×10):
+
+| Ranker | lock | class 1 ↑ | class 2 ↑ | class 3 ↑ | weighted ↑ | board-like ↑ |
+|---|---|---|---|---|---|---|
+| linear | — | .748 | .643 | .082 | .411 | .319 |
+| linear | .85 | .812 | .596 | .080 | .409 | .333 |
+| linear | .90 | .799 | .618 | .082 | .414 | .331 |
+| MLP 64 | — | .713 | .723 | .179 | .473 | .383 |
+| MLP 64 | .85 | .768 | .630 | .143 | .439 | .372 |
+| MLP 64 | .90 | .741 | .660 | .155 | .448 | .374 |
+
+**On the labelled-pretraining model's tables, with test-like checks.** Validation tables
+`probe-analogue-tables-512-b3` (B3 tables plus the ten analogue features, store simulated as for the spectral list);
+evaluation tables `probe-eval-tables-512-b3-levers-{timstof-eval,visible-test}` (real inference on
+`gate-512-b3-levers`). Scorers 5-fold on validation, fitted on every validation row for the evaluation sets
+(`probe-locked-ranker-512-b3{,-analogues}`).
+
+| Scorer | board-like ↑ | timsTOF set ↑ | `enveda-np-examples` (59) ↑ | spike-ins (99) ↑ | visible test ↑ |
+|---|---|---|---|---|---|
+| linear, current features | .318 | .913 | .852 | .949 | 1.000 |
+| + rank-1 lock at .90 | .333 | .849 | .739 | — | 1.000 |
+| + analogue features | .352 | .861 | .915 | .829 | .935 |
+| MLP 64 + analogue features | .408 | .844 | — | — | .212 |
+| analogue features only below spectral top .90 (two linear scorers) | .332 | .920 | .882 | .943 | 1.000 |
+| one linear scorer, analogue features zeroed at top ≥ .90 | .328 | .912 | .849 | .949 | 1.000 |
+| **MLP 64 with analogue features below .90, current linear above** | **.372** | **.919** | **.896** | .933 | **1.000** |
+| same, gate at .80 | .363 | .919 | .869 | .949 | 1.000 |
+| same, gate at .95 | .381 | .899 | .939 | .876 | .989 |
+
+- **The rank-1 lock is rejected:** +.011-.015 board-like, but it costs the timsTOF set .06, mostly the natural
+  products, whose high-cosine spectral leaders are wrong.
+- **Analogue features and the MLP help only where no strong spectral match exists.** Added everywhere they break
+  the cross-instrument spike-ins (class 1 at test) and the visible test; on the natural products they gain .06.
+- **Adopted: the two-regime scorer.** `CandidateScorer` with `GATE` .90 on `spectral_top`; `matched`: linear over the
+  features without analogue columns; `open`: linear plus GELU MLP 64 over all 45 features. Fitted by
+  `scripts/adhoc/fit_gated_scorer.py` (`fit-gated-scorer-512-b3/scorer.json`): 5-fold board-like .372 (class 1 .816,
+  class 2 .684, class 3 .136), timsTOF set .919, visible test 1.000. The gate was chosen on the evaluation sets from
+  five values, so expect a little less.
+- **Board:** `gate-512-b3-gated-full` (nothing held out) is submission 7, public .329 (+.009 over submission 4's
+  .320, against +.054 board-like locally: right direction, about a sixth of the size, inside the board's ±.03
+  noise). Every visible-test top-1 matches submission 4; the lists share 14.5 of 25 guesses.
 
 ## Other pieces the public pipelines have and we lack
 

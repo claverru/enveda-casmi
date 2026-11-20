@@ -2,7 +2,7 @@
 
 **Status, 2026-11-08.** C1 ran as `clean-fade2k3-knngrad-e5`, matched the rank-loss champion's found at higher bit
 precision and was adopted, with A1 and A2 folded into it; A4 ran as `knngrad-onepool` and was rejected. The rankless
-encoder was ported to `src` on 2026-11-07 ([rankless night](../../ongoing/autoresearch/rankless-night.md#result)).
+encoder was ported to `src` on 2026-11-07 ([rankless night](../../validation/runs/rankless-night.md#result)).
 Step 0's probe was not run.
 
 Design note of 2026-11-06. Sources: `src/enveda_casmi/modeling/{bits,encoder,memory,model,peaks,tokens}.py`,

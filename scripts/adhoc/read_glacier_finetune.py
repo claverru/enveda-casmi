@@ -23,7 +23,7 @@ from probe_forward_model_isomers import (
     similarities,
 )
 
-from enveda_casmi.training.lightning import fold_rows
+from enveda_casmi.training.lightning import role_rows
 
 READ_ADDUCTS = ("[M+H]+", "[M-H]-", "[M+Na]+")
 ENVEDA_ADDUCTS = ("[M+H]+", "[M-H]-")
@@ -115,12 +115,14 @@ def real_peaks(mzs: np.ndarray, heights: np.ndarray, count: int):
     return mzs[:count][order], heights[:count][order]
 
 
-def isomer_read(cli: ReadCLI, config, model, device) -> tuple[pl.DataFrame, dict]:
+def isomer_read(
+    cli, config, predict, adducts=READ_ADDUCTS
+) -> tuple[pl.DataFrame, dict]:
     molecules = membership(
         pl.read_parquet(cli.data / "molecules.parquet"), cli.massspecgym
     ).filter(~pl.col("train"))
-    _, validation, _ = fold_rows(
-        load_config(cli.config, overrides={"validation": {"molecules": 2048}}), 0
+    _, validation, _ = role_rows(
+        load_config(cli.config, overrides={"validation": {"molecules": 20000}})
     )
     spectra = (
         validation.with_columns(
@@ -129,7 +131,7 @@ def isomer_read(cli: ReadCLI, config, model, device) -> tuple[pl.DataFrame, dict
                 dict(enumerate(ADDUCTS)), return_dtype=pl.String
             ),
         )
-        .filter(pl.col("adduct").is_in(READ_ADDUCTS))
+        .filter(pl.col("adduct").is_in(adducts))
         .join(molecules.select("structure"), on="structure")
         .sort("row")
     )
@@ -146,7 +148,7 @@ def isomer_read(cli: ReadCLI, config, model, device) -> tuple[pl.DataFrame, dict
     )
     grid = np.array(sorted(cli.energies))
     records = []
-    for adduct in READ_ADDUCTS:
+    for adduct in adducts:
         queries = spectra.filter(pl.col("adduct") == adduct)
         chosen = candidates.join(
             queries.select("structure").unique(), on="structure"
@@ -154,15 +156,12 @@ def isomer_read(cli: ReadCLI, config, model, device) -> tuple[pl.DataFrame, dict
         jobs = sorted(set(chosen["canonical"].to_list()))
         smiles = [text for text in jobs for _ in grid]
         energies = [float(energy) for _ in jobs for energy in grid]
-        predicted_mzs, predicted_heights = predict_conditioned(
-            model,
+        predicted_mzs, predicted_heights = predict(
             smiles,
             energies,
             [adduct] * len(smiles),
             [cli.instrument] * len(smiles),
-            cli.batch,
-            device,
-            lambda items, adduct=adduct: tqdm(items, desc=f"predict {adduct}"),
+            f"predict {adduct}",
         )
         lookup = {
             (text, energy): index
@@ -215,13 +214,14 @@ def isomer_read(cli: ReadCLI, config, model, device) -> tuple[pl.DataFrame, dict
                     "glacier_rr": reciprocal_rank(totals),
                     "truth": float(totals[0]),
                     "others": float(totals[1:].mean()),
+                    "scores": totals.tolist(),
                 }
             )
     results = pl.DataFrame(records).join(
         molecules.select("structure", "nearest", "fingerprint_rr"), on="structure"
     )
     summary = {}
-    for adduct in READ_ADDUCTS:
+    for adduct in adducts:
         for label, mask in (
             ("not in MassSpecGym train", pl.lit(True)),
             ("not in MassSpecGym train, novel", pl.col("nearest") < NOVEL),
@@ -237,7 +237,7 @@ def isomer_read(cli: ReadCLI, config, model, device) -> tuple[pl.DataFrame, dict
     return results, summary
 
 
-def enveda_read(cli: ReadCLI, config, model, device) -> dict:
+def enveda_read(cli, config, predict, adducts=ENVEDA_ADDUCTS) -> dict:
     held = (
         pl.read_parquet(cli.held_out)
         .filter(pl.col("library") == "enveda-180")
@@ -261,7 +261,7 @@ def enveda_read(cli: ReadCLI, config, model, device) -> dict:
         .filter(
             pl.col("ingest_lib") == "enveda-180",
             pl.col("count") >= MIN_PEAKS,
-            pl.col("adduct_id").is_in([ADDUCTS.index(name) for name in ENVEDA_ADDUCTS]),
+            pl.col("adduct_id").is_in([ADDUCTS.index(name) for name in adducts]),
         )
         .join(labels, on="normalized_smiles")
         .join(held, on="structure")
@@ -270,13 +270,13 @@ def enveda_read(cli: ReadCLI, config, model, device) -> dict:
                 dict(enumerate(ADDUCTS)), return_dtype=pl.String
             )
         )
-        .filter(pl.col("adduct").is_in(ENVEDA_ADDUCTS))
+        .filter(pl.col("adduct").is_in(adducts))
     )
     structures = pl.read_parquet(
         config.structures_dir / "structures.parquet", columns=["structure", "smiles"]
     ).with_columns(pl.col("structure").cast(pl.Int64))
     summary = {}
-    for adduct in ENVEDA_ADDUCTS:
+    for adduct in adducts:
         sample = (
             rows.filter(pl.col("adduct") == adduct)
             .sort("row")
@@ -295,15 +295,12 @@ def enveda_read(cli: ReadCLI, config, model, device) -> dict:
             .filter(pl.col("canonical").is_not_null())
         )
         mzs, heights = peaks_of(sample["row"].to_numpy(), config.spectra_dir)
-        predicted_mzs, predicted_heights = predict_conditioned(
-            model,
+        predicted_mzs, predicted_heights = predict(
             sample["canonical"].to_list(),
             sample["energy"].to_list(),
             [adduct] * sample.height,
             ["QTOF"] * sample.height,
-            cli.batch,
-            device,
-            lambda items, adduct=adduct: tqdm(items, desc=f"enveda-180 {adduct}"),
+            f"enveda-180 {adduct}",
         )
         scores = np.array(
             [
@@ -364,9 +361,22 @@ def run(cli: ReadCLI) -> None:
     config = load_config(cli.config)
     model = load_finetuned(cli.checkpoint, cli.released, device)
     cli.output.mkdir(parents=True, exist_ok=True)
-    results, summary = isomer_read(cli, config, model, device)
+
+    def predict(smiles, energies, adducts, instruments, desc):
+        return predict_conditioned(
+            model,
+            smiles,
+            energies,
+            adducts,
+            instruments,
+            cli.batch,
+            device,
+            lambda items: tqdm(items, desc=desc),
+        )
+
+    results, summary = isomer_read(cli, config, predict)
     results.write_parquet(cli.output / "molecules.parquet")
-    summary |= enveda_read(cli, config, model, device)
+    summary |= enveda_read(cli, config, predict)
     reference = json.loads(cli.reference.read_text()) if cli.reference else None
     (cli.output / "summary.json").write_text(json.dumps(summary, indent=2))
     table = pl.DataFrame(

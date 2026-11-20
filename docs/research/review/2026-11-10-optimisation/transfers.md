@@ -1,8 +1,8 @@
 # Optimisation transfers, 2026-11-10 (Part 1)
 
 Status: implemented on 2026-11-10; what was kept, rejected and measured is in
-[Training speed](../../../ongoing/training-speed.md#optimisation-pass-2026-11-10). The estimates below are the
-proposal's. It checks where each speed fix in [Training speed](../../../ongoing/training-speed.md)
+[Training speed](../../../engineering/training-speed.md#optimisation-pass-2026-11-10). The estimates below are the
+proposal's. It checks where each speed fix in [Training speed](../../../engineering/training-speed.md)
 applies today, and where else the same or a similar change would help. Code: commit `2227ec1` plus the working tree of
 2026-11-10 (`model.peak_layers`, the encoder cooldown). Optimisations that exist nowhere in the code yet are in
 [Part 2](new-optimisations.md), and both parts are sequenced in the [implementation order](implementation-order.md).
@@ -132,7 +132,7 @@ equivalent** means different random draws from the same distribution.
 
 - **Source:** `SizeBatchSampler` sorts within pools and caps pairs per batch (`data/dataset.py:466-483`). The refresh
   keeps every batch at 2,048 spectra (`modeling/memory.py:211-228`), because batches sorted by peak count each had a
-  new shape and paged under WSL ([training-speed.md](../../../ongoing/training-speed.md#encoder-only-and-the-memory-bank-2026-11-08)).
+  new shape and paged under WSL ([training-speed.md](../../../engineering/training-speed.md#encoder-only-and-the-memory-bank-2026-11-08)).
 - **Change:** sort the training spectra by peak count and use 4 fixed widths: 26, 51, 76 and 101 tokens, the precursor
   included. Each batch holds 2,048 × 101 // width spectra, so every batch has the same token count and equal-sized
   activations. Owners and rows are permuted with the spectra; `update` writes by row, so order does not matter.
@@ -185,8 +185,8 @@ equivalent** means different random draws from the same distribution.
   makes −17% to −47% of the dominant sampling cost, plus 1 drain instead of 25 on 4 CPUs.
 - **Not for validation:** validation batches follow structure index, which follows size (Spearman .92). There,
   per-batch sorting already gives 1.35× against 1.33× for one stream [measured, CPU].
-- **Exactness:** statistically equivalent: each sample gets different torch draws. Prediction is not torch-seeded
-  today ([backlog](../../../backlog/untried-ideas.md#tooling)).
+- **Exactness:** statistically equivalent: each sample gets different torch draws. Prediction was not torch-seeded
+  then; it is now ([closed ideas](../../../backlog/closed-ideas.md#validation-and-tooling)).
 - **Risk:** one call holds every molecule's collectors until the end, which is small.
 - **Validate:** `just infer` timing and found-style overlap on the visible test.
 
@@ -194,7 +194,7 @@ equivalent** means different random draws from the same distribution.
 
 - **Source and gap:** the `justfile` exports `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and
   `_RJEM_MALLOC_CONF` (`justfile:5-6`). The queue launches with plain `uv run`, as does
-  [full pretraining](../../../ongoing/full-pretraining.md). The live `pre-wsd` process has no `PYTORCH_CUDA_ALLOC_CONF`
+  [full pretraining](../../../validation/runs/full-cache-pretraining.md). The live `pre-wsd` process has no `PYTORCH_CUDA_ALLOC_CONF`
   in its environment. In the other direction, `runner.sh:7` and `queue.sh:5` set `TMPDIR` and
   `TORCHINDUCTOR_CACHE_DIR`, but the `justfile` does not. A `just train` or `just pretrain` therefore writes the
   inductor cache and checkpoint temporaries to the 20 GB tmpfs that killed `logbias-e5`. The Kaggle notebook sets

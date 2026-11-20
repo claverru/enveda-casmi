@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytorch_lightning as L
 from pydantic import Field
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -5,28 +7,48 @@ from pytorch_lightning.callbacks import ModelCheckpoint
 from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
 from enveda_casmi.training.lightning import MoleculeDataModule, MoleculeModule
-from enveda_casmi.training.runs import keep_metrics, run_trainer, write_run
+from enveda_casmi.training.runs import (
+    COOLDOWN_SEED,
+    LOADER_THREADS,
+    configure_process,
+    cooldown_start,
+    cooldown_steps,
+    keep_metrics,
+    run_trainer,
+    write_run,
+)
 
 
 class TrainOptions(ConfigOptions):
     model_config = describe(
-        "Train the YAML's folds into a fresh named run; a dotted "
-        "flag overrides that field of the YAML"
+        "Train on the role table's training role into a fresh named run at a constant "
+        "rate after trainer.warmup_steps, reading the read fold and writing a full "
+        "checkpoint (weights and AdamW state) every epoch; --cooldown-from branches a "
+        "linear decay to zero from one of them into the run's cooldown/ folder, then "
+        "reads it; a dotted flag overrides that field of the YAML"
     )
 
     run_id: str = Field(description="Run name under the output root")
     resume: bool = Field(
         default=False,
-        description="Continue the named run from each fold's last checkpoint with "
+        description="Continue the named run from its last checkpoint with "
         "the run's saved config",
+    )
+    cooldown_from: Path | None = Field(
+        default=None,
+        description="Epoch checkpoint of the named run to branch a cooldown from",
+    )
+    cooldown_fraction: float = Field(
+        default=0.1, gt=0, description="Cooldown length as a fraction of an epoch"
     )
 
 
 def main() -> None:
+    configure_process(LOADER_THREADS)
     args, overrides = parse_experiment_arguments(TrainOptions)
     config = load_config(args.config, overrides=overrides)
     run_dir = config.paths.output_root / args.run_id
-    if args.resume:
+    if args.resume or args.cooldown_from is not None:
         config = load_config(run_dir / "config.yaml")
         resolved = config.model_dump(mode="json")
         resolved["paths"]["decoder_weights"] = None
@@ -35,32 +57,56 @@ def main() -> None:
         run_dir.mkdir(parents=True, exist_ok=False)
         resolved = config.model_dump(mode="json")
         write_run(run_dir, args.config, overrides, resolved)
-    for fold in config.validation.folds:
-        L.seed_everything(config.seed + fold, workers=True)
-        fold_dir = run_dir / f"fold-{fold}"
-        trainer = run_trainer(
-            fold_dir,
-            config.trainer.precision,
-            config.trainer.epochs,
-            [
-                ModelCheckpoint(
-                    dirpath=fold_dir / "checkpoints",
-                    filename="last",
-                    enable_version_counter=False,
-                )
-            ],
-            limit_train_batches=config.trainer.limit_train_batches,
-            limit_val_batches=config.trainer.limit_val_batches,
-            num_sanity_val_steps=0,
-        )
-        checkpoint = fold_dir / "checkpoints" / "last.ckpt" if args.resume else None
-        if args.resume:
-            keep_metrics(fold_dir)
-        trainer.fit(
-            MoleculeModule(resolved),
-            MoleculeDataModule(config, fold),
-            ckpt_path=checkpoint,
-        )
+    if args.cooldown_from is not None:
+        cool(args, config, resolved, run_dir)
+        return
+    L.seed_everything(config.seed, workers=True)
+    trainer = run_trainer(
+        run_dir,
+        config.trainer.precision,
+        config.trainer.epochs,
+        [
+            ModelCheckpoint(
+                dirpath=run_dir / "checkpoints",
+                filename="epoch-{epoch}",
+                save_top_k=-1,
+                save_last="link",
+                enable_version_counter=False,
+            )
+        ],
+        limit_train_batches=config.trainer.limit_train_batches,
+        limit_val_batches=config.trainer.limit_val_batches,
+        num_sanity_val_steps=0,
+    )
+    checkpoint = run_dir / "checkpoints" / "last.ckpt" if args.resume else None
+    if args.resume:
+        keep_metrics(run_dir)
+    trainer.fit(
+        MoleculeModule(resolved), MoleculeDataModule(config), ckpt_path=checkpoint
+    )
+
+
+def cool(args: TrainOptions, config, resolved: dict, run_dir: Path) -> None:
+    L.seed_everything(config.seed + COOLDOWN_SEED, workers=True)
+    branch = run_dir / "cooldown" / args.cooldown_from.stem
+    branch.mkdir(parents=True, exist_ok=False)
+    data = MoleculeDataModule(config)
+    data.setup("fit")
+    steps = cooldown_steps(len(data.train_dataloader()), args.cooldown_fraction)
+    module = MoleculeModule(resolved)
+    module.cooldown = (steps, cooldown_start(module, args.cooldown_from))
+    trainer = run_trainer(
+        branch,
+        config.trainer.precision,
+        1,
+        [],
+        max_steps=steps,
+        limit_val_batches=config.trainer.limit_val_batches,
+        num_sanity_val_steps=0,
+    )
+    trainer.fit(module, data)
+    trainer.validate(module, data)
+    trainer.save_checkpoint(branch / "final.ckpt")
 
 
 if __name__ == "__main__":

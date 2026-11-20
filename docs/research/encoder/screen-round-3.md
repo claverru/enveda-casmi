@@ -1,6 +1,6 @@
 # Encoder screen, round 3: query, keys and target of the kNN prior
 
-**Status, 2026-11-08.** `molquery` and `centroid` queued as encoder-only screens. `liketarget` not run: on 512 training queries of the nopair checkpoint, the likelihood target (ε .2, temperature 15.2 to match the Tanimoto target's entropy 1.87) correlates .975 (median, within each fetched set) with Tanimoto, so it would barely change the training signal (`outputs/analysis/screen-round-3/calibrate_liketarget.py`).
+**Status, 2026-11-08.** `molquery` and `centroid` dropped before screening: the offline memory pre-check (`r3c`) gave a worse prior for a mean query and for centroid keys ([Encoder-only screen](../../validation/runs/encoder-screen.md)); `fpkey` and `formbias` were screened (rejected and level). `liketarget` not run: on 512 training queries of the nopair checkpoint, the likelihood target (ε .2, temperature 15.2 to match the Tanimoto target's entropy 1.87) correlates .975 (median, within each fetched set) with Tanimoto, so it would barely change the training signal (`outputs/analysis/screen-round-3/calibrate_liketarget.py`).
 
 
 Light CPU analysis, no model run on GPU. Sources:

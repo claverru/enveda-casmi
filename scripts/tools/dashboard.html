@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CASMI Dashboard</title>
+<script src="__PLOTLY__"></script>
+<style>
+:root { color-scheme: dark; --bg: #1a1a19; --card: #262624; --ink: #ffffff; --ink2: #c3c2b7; --grid: #383835;
+  --other: #75746e; --s1: #3987e5; --s2: #d95926; --bad: #e66767; --up: #3cc68f; --down: #f07a7a; --tint: #23324a; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1280px; padding: 12px 16px 40px; background: var(--bg); color: var(--ink);
+  font: 14px/1.45 system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 12px; }
+header h1 { font-size: 18px; margin: 0; flex: 1; min-width: 0; }
+header .sub { flex-basis: 100%; order: 3; }
+.sub { color: var(--ink2); font-size: 12.5px; }
+button { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--grid); border-radius: 8px;
+  padding: 6px 12px; min-height: 36px; cursor: pointer; }
+nav { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin-bottom: 16px;
+  border-bottom: 1px solid var(--grid); }
+nav a { flex: none; padding: 8px 14px; color: var(--ink2); text-decoration: none; border-bottom: 2px solid transparent;
+  margin-bottom: -1px; font-weight: 500; }
+nav a[aria-current] { color: var(--ink); border-bottom-color: var(--s1); font-weight: 600; }
+section[hidden] { display: none; }
+h2 { font-size: 12.5px; color: var(--ink2); text-transform: uppercase; letter-spacing: .04em; margin: 28px 0 8px; }
+h2 .note { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.card { background: var(--card); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.tile .label { color: var(--ink2); font-size: 12px; }
+.tile .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; margin-top: 2px; }
+.tile .fact { font-size: 12.5px; color: var(--ink2); margin-top: 2px; overflow-wrap: anywhere; }
+.chart { padding: 6px 4px 0; }
+.chart .caption { font-weight: 600; font-size: 13px; padding: 4px 8px 0; }
+.chart .caption .sub { font-weight: 400; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+.up { color: var(--up); font-weight: 600; } .down { color: var(--down); font-weight: 600; } .flat { color: var(--ink2); }
+.table { overflow-x: auto; padding: 0; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--ink2); font-weight: 600; white-space: nowrap; position: sticky; top: 0; background: var(--card); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.when { white-space: nowrap; color: var(--ink2); font-variant-numeric: tabular-nums; }
+tr.row { cursor: pointer; }
+tr.row:hover td { background: color-mix(in srgb, var(--tint) 60%, transparent); }
+tr.row.best td { background: var(--tint); }
+tr.row td.id { font-weight: 650; white-space: nowrap; }
+tr.row.best td.id::after { content: " ★"; color: var(--s1); }
+tr.row.selected td { box-shadow: inset 0 1px 0 var(--s1), inset 0 -1px 0 var(--s1); }
+tr.row .title { font-weight: 600; }
+tr.detail td { background: var(--bg); color: var(--ink2); font-size: 12.5px; padding: 8px 12px 12px; }
+tr.detail p { margin: 0 0 6px; }
+tr.detail code { font-size: 11.5px; overflow-wrap: anywhere; }
+.chip { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--grid); color: var(--ink2); margin-left: 6px; vertical-align: 1px; white-space: nowrap; }
+.chip.failed { color: var(--down); border-color: var(--down); }
+.chip.pending { color: var(--s2); border-color: var(--s2); }
+.filters { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 0 0 8px; font-size: 13px; color: var(--ink2); }
+.filters label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+footer { margin-top: 28px; }
+@media (max-width: 900px) { .tiles { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .split { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 640px) { th.hide, td.hide { display: none; } .tile .value { font-size: 22px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Enveda CASMI 2026</h1>
+  <div class="sub" id="generated"></div>
+</header>
+<nav id="tabs"><a href="#submissions" data-tab="submissions">Submissions</a></nav>
+<main>
+<section data-tab="submissions">
+  <div class="tiles" id="tiles"></div>
+  <h2>Public score evolution <span class="note">· hover a point for what it adds, click to open its row</span></h2>
+  <div class="card chart"><div id="evolution"></div></div>
+  <div class="split">
+    <div class="card chart"><div class="caption">Gain over the submission it builds on <span class="sub">· public score</span></div><div id="gains"></div></div>
+    <div class="card chart"><div class="caption">Where we stand <span class="sub">· public leaderboard, teams per .01</span></div><div id="board"></div></div>
+  </div>
+  <h2>Kaggle time per submission <span class="note">· submit to score is the hidden-test rerun plus queueing, from our polling notes; limit 9 h</span></h2>
+  <div class="card chart"><div id="times"></div></div>
+  <h2>All submissions <span class="note">· click a row for details</span></h2>
+  <div class="filters"><label><input type="checkbox" id="show-diagnostics"> Diagnostics and failed runs</label></div>
+  <div class="card table"><table>
+    <thead><tr><th>#</th><th class="hide">Submitted (UTC) <span class="sub">(to score)</span></th><th class="num">Public ↑</th><th class="num">Δ parent ↑</th>
+      <th class="hide">Builds on</th><th>What it adds</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+</section>
+</main>
+<footer class="sub">Annotations: <code>docs/validation/submissions.yaml</code> · scores and leaderboard: Kaggle, rebuilt at most every 5 min on reload.</footer>
+<script>
+const DATA = __DATA__;
+const root = document.documentElement;
+const css = name => getComputedStyle(root).getPropertyValue(name).trim();
+const fmt = v => v == null ? "–" : v.toFixed(3).replace(/^0/, "");
+const signed = v => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(3).replace(/^0/, "");
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const wrap = (text, width = 64) => {
+  const lines = []; let line = "";
+  for (const word of String(text).split(" ")) {
+    if ((line + " " + word).trim().length > width) { lines.push(line); line = word; } else line = (line + " " + word).trim();
+  }
+  return lines.concat(line).map(esc).join("<br>");
+};
+const duration = (minutes, bound) => {
+  if (minutes == null) return "–";
+  const m = Math.round(minutes), text = m < 60 ? m + " min" : Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0");
+  return (bound ? "< " : "") + text;
+};
+const LIMIT_MINUTES = 540;
+const narrow = matchMedia("(max-width: 640px)");
+
+const entries = DATA.entries.map((e, i) => ({...e, index: i,
+  id: e.number == null ? "?" : e.kind === "failed" ? e.number + " v1" : String(e.number)}));
+const byNumber = new Map(entries.filter(e => e.kind !== "failed" && e.number != null).map(e => [e.number, e]));
+entries.forEach(e => {
+  const parent = e.parent != null ? byNumber.get(e.parent) : null;
+  e.parentEntry = parent;
+  e.gain = parent && e.score != null && parent.score != null ? e.score - parent.score : null;
+  e.pending = e.status === "pending";
+});
+let best = null;
+entries.forEach(e => {
+  if (e.kind === "main" && e.score != null && (best == null || e.score > best.score)) best = e;
+  e.bestSoFar = best ? best.score : null;
+});
+const board = DATA.board;
+
+document.getElementById("generated").textContent =
+  "Updated " + DATA.generated + " · " + entries.filter(e => e.score != null).length + " scored submissions";
+
+function tiles() {
+  const latest = entries[entries.length - 1];
+  const share = board.rank ? Math.round(100 * board.rank / board.teams) : null;
+  const items = [
+    ["Best public score", fmt(best.score), "#" + best.id + " · " + best.title],
+    ["Leaderboard rank", board.rank ? board.rank.toLocaleString() : "–",
+      "of " + board.teams.toLocaleString() + " teams" + (share ? " · top " + share + "%" : "")],
+    ["Gap to the leader", signed(best.score - board.leader), fmt(board.leader) + " · " + board.leaderName],
+    [latest.pending ? "Waiting for a score" : "Latest submission", "#" + latest.id,
+      latest.title + (latest.pending ? " · submitted " + latest.submitted.slice(5, 16) + " UTC" : " · " + fmt(latest.score))],
+  ];
+  document.getElementById("tiles").innerHTML = items.map(([label, value, fact]) =>
+    `<div class="card tile"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div><div class="fact">${esc(fact)}</div></div>`).join("");
+}
+
+function base(height) {
+  return {
+    height, margin: {l: 48, r: 16, t: 12, b: 40}, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    font: {family: "system-ui, sans-serif", size: 12, color: css("--ink2")},
+    hoverlabel: {bgcolor: css("--card"), bordercolor: css("--grid"), font: {color: css("--ink"), size: 12.5}, align: "left"},
+    xaxis: {gridcolor: css("--grid"), zeroline: false, linecolor: css("--grid"), fixedrange: narrow.matches},
+    yaxis: {gridcolor: css("--grid"), zeroline: false, tickformat: ".2f", fixedrange: narrow.matches},
+    showlegend: false, dragmode: narrow.matches ? false : "zoom",
+  };
+}
+const CONFIG = {displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"]};
+
+function hover(e) {
+  const gain = e.parentEntry ? `${signed(e.gain)} vs #${e.parentEntry.id}` : "first submission";
+  return `<b>#${esc(e.id)} · ${esc(e.title)}</b><br>public ${fmt(e.score)} · ${gain}<br>${e.submitted.slice(0, 16)} UTC<br><br>${wrap(e.adds)}`;
+}
+
+function evolution() {
+  const scored = entries.filter(e => e.score != null && e.kind === "main");
+  const at = new Map(scored.map((e, i) => [e, i]));
+  const main = scored;
+  const links = {x: [], y: []};
+  main.forEach(e => { if (e.parentEntry && e.parentEntry.score != null) {
+    links.x.push(at.get(e.parentEntry), at.get(e), null); links.y.push(e.parentEntry.score, e.score, null); } });
+  const steps = scored.filter(e => e.bestSoFar != null);
+  const bg = css("--bg");
+  const last = scored.length - 1 + 0.4;
+  const traces = [
+    {x: links.x, y: links.y, mode: "lines", line: {color: css("--other"), width: 1}, hoverinfo: "skip"},
+    {x: steps.map(e => at.get(e)).concat(last), y: steps.map(e => e.bestSoFar).concat(steps[steps.length - 1].bestSoFar),
+      mode: "lines", line: {color: css("--s1"), width: 2, shape: "hv"}, opacity: .45, hoverinfo: "skip"},
+    {x: main.map(e => at.get(e)), y: main.map(e => e.score), mode: "markers", customdata: main.map(e => e.index),
+      marker: {size: main.map(e => e === best ? 14 : 10), color: css("--s1"), line: {color: bg, width: 2}},
+      hovertemplate: main.map(e => hover(e) + "<extra></extra>")},
+  ];
+  const layout = base(narrow.matches ? 340 : 400);
+  layout.xaxis = {...layout.xaxis, tickmode: "array", tickvals: scored.map(e => at.get(e)), ticktext: scored.map(e => e.id),
+    range: [-0.6, last], title: {text: "submission", standoff: 6, font: {size: 11.5}}, showgrid: false};
+  layout.yaxis = {...layout.yaxis, range: [Math.min(...scored.map(e => e.score)) - 0.03, Math.max(board.leader, best.score) + 0.03], title: {text: "public MRR@25", font: {size: 11.5}}};
+  layout.margin = {l: 56, r: 16, t: 12, b: 48};
+  const ink2 = css("--ink2");
+  const reference = (y, text) => ({type: "line", xref: "paper", x0: 0, x1: 1, y0: y, y1: y,
+    line: {color: css("--other"), width: 1.2, dash: "dash"}});
+  layout.shapes = [reference(board.leader), reference(board.median)];
+  layout.annotations = [
+    {xref: "paper", x: 0, y: board.leader, text: `Leader ${fmt(board.leader)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: ink2}},
+    {xref: "paper", x: 0, y: board.median, text: `Median team ${fmt(board.median)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: ink2}},
+    {x: at.get(best), y: best.score, text: `<b>${fmt(best.score)}</b>`, showarrow: false, yshift: 16, font: {size: 12.5, color: css("--ink")}},
+  ];
+  Plotly.react("evolution", traces, layout, CONFIG);
+}
+
+function gains() {
+  const items = entries.filter(e => e.kind === "main" && e.gain != null);
+  const up = css("--up"), down = css("--down");
+  const traces = [{type: "bar", x: items.map(e => "#" + e.id), y: items.map(e => e.gain), customdata: items.map(e => e.index),
+    marker: {color: items.map(e => e.gain >= 0 ? up : down), cornerradius: 4},
+    text: items.map(e => Math.abs(e.gain) >= 0.01 ? signed(e.gain) : ""), textposition: "outside", cliponaxis: false,
+    textfont: {color: css("--ink2"), size: 11.5},
+    hovertemplate: items.map(e => `<b>#${esc(e.id)} vs #${esc(e.parentEntry.id)}</b> · ${signed(e.gain)}<br>${wrap(e.adds, 52)}<extra></extra>`)}];
+  const layout = base(300);
+  layout.yaxis = {...layout.yaxis, tickformat: "+.2f", zeroline: true, zerolinecolor: css("--other")};
+  layout.xaxis = {...layout.xaxis, showgrid: false, type: "category"};
+  layout.margin = {l: 52, r: 8, t: 20, b: 36};
+  layout.bargap = 0.3;
+  Plotly.react("gains", traces, layout, CONFIG);
+}
+
+function standing() {
+  const scores = board.scores.filter(s => s > 0);
+  const traces = [{type: "histogram", x: scores, xbins: {start: 0, end: 0.6, size: 0.01},
+    marker: {color: css("--other"), line: {color: css("--bg"), width: 1}},
+    hovertemplate: "%{x}<br>%{y} teams<extra></extra>"}];
+  const layout = base(300);
+  layout.margin = {l: 48, r: 12, t: 20, b: 36};
+  layout.xaxis = {...layout.xaxis, range: [0, Math.max(board.leader, 0.5) + 0.02], tickformat: ".1f", showgrid: false};
+  layout.yaxis = {...layout.yaxis, tickformat: ",d"};
+  const marks = [[best.score, css("--s1"), `us ${fmt(best.score)}` + (board.rank ? ` · #${board.rank.toLocaleString()}` : "")],
+    [board.leader, css("--ink2"), `leader ${fmt(board.leader)}`]];
+  layout.shapes = marks.map(([x, color]) => ({type: "line", x0: x, x1: x, yref: "paper", y0: 0, y1: 1, line: {color, width: 2}}));
+  layout.annotations = marks.map(([x, color, text], i) => ({x, yref: "paper", y: i === 0 ? 1 : 0.9, text, showarrow: false,
+    xanchor: "right", xshift: -4, yanchor: "top", bgcolor: css("--card"), font: {size: 11.5, color: css("--ink")}}));
+  Plotly.react("board", traces, layout, CONFIG);
+}
+
+function times() {
+  const items = entries.filter(e => e.kind === "main" && (e.score_minutes != null || e.run_minutes != null));
+  const x = items.map(e => "#" + e.id);
+  const score = items.map(e => e.score_minutes == null ? null : e.score_minutes / 60);
+  const run = items.map(e => e.run_minutes == null ? null : e.run_minutes / 60);
+  const bg = css("--bg");
+  const tip = (e, label, minutes, extra) => `<b>#${esc(e.id)} · ${esc(e.title)}</b><br>${label}: ${duration(minutes, extra)}`
+    + (e.kind === "failed" ? "<br>failed the hidden rerun" : extra ? "<br>upper bound (polling gap)" : "") + "<extra></extra>";
+  const traces = [
+    {type: "bar", name: "Submit → score", x, y: score, customdata: items.map(e => e.index),
+      marker: {color: items.map(e => e.kind === "failed" ? css("--down") : css("--s1")), cornerradius: 4,
+        pattern: {shape: items.map(e => e.score_bound ? "/" : ""), fgcolor: bg, solidity: 0.35}},
+      hovertemplate: items.map(e => tip(e, "submit → score", e.score_minutes, e.score_bound))},
+    {type: "bar", name: "Visible commit run", x, y: run, customdata: items.map(e => e.index),
+      marker: {color: css("--s2"), cornerradius: 4},
+      hovertemplate: items.map(e => tip(e, "visible commit run", e.run_minutes, false))},
+  ];
+  const layout = base(narrow.matches ? 300 : 320);
+  layout.showlegend = true;
+  layout.legend = {orientation: "h", x: 0, y: 1.12, font: {color: css("--ink2")}};
+  layout.margin = {l: 48, r: 12, t: 36, b: 36};
+  layout.barmode = "group"; layout.bargap = 0.25; layout.bargroupgap = 0.08;
+  layout.xaxis = {...layout.xaxis, type: "category", showgrid: false};
+  layout.yaxis = {...layout.yaxis, range: [0, LIMIT_MINUTES / 60 + 0.4], tickformat: "d", ticksuffix: " h", dtick: 1};
+  layout.shapes = [{type: "line", xref: "paper", x0: 0, x1: 1, y0: LIMIT_MINUTES / 60, y1: LIMIT_MINUTES / 60,
+    line: {color: css("--down"), width: 1.2, dash: "dash"}}];
+  layout.annotations = [{xref: "paper", x: 1, y: LIMIT_MINUTES / 60, text: "9 h limit", showarrow: false,
+    xanchor: "right", yanchor: "bottom", font: {size: 11.5, color: css("--ink2")}}];
+  Plotly.react("times", traces, layout, CONFIG);
+}
+
+function rows() {
+  const showAll = document.getElementById("show-diagnostics").checked;
+  const body = document.getElementById("rows");
+  body.innerHTML = entries.slice().reverse().filter(e => showAll || e.kind === "main").map(e => {
+    const chip = e.kind === "failed" ? '<span class="chip failed">✕ failed</span>'
+      : e.pending ? '<span class="chip pending">pending</span>'
+      : e.kind !== "main" ? `<span class="chip">${esc(e.kind)}</span>` : "";
+    const gainClass = e.gain == null ? "flat" : e.gain > 0.0005 ? "up" : e.gain < -0.0005 ? "down" : "flat";
+    const parent = e.parentEntry ? `#${esc(e.parentEntry.id)} <span class="sub">${esc(e.parentEntry.title)}</span>` : "–";
+    return `<tr class="row${e === best ? " best" : ""}" data-index="${e.index}">
+      <td class="id">${esc(e.id)}</td><td class="when hide">${esc(e.submitted.slice(5, 16))}${e.score_minutes == null ? "" : e.kind === "failed" ? ` <span class="down">(✕ ${duration(e.score_minutes)})</span>` : ` (${duration(e.score_minutes, e.score_bound)})`}</td>
+      <td class="num">${fmt(e.score)}</td><td class="num ${gainClass}">${signed(e.gain)}</td>
+      <td class="hide">${parent}</td>
+      <td><span class="title">${esc(e.title)}</span>${chip}<div>${esc(e.adds)}</div></td></tr>
+      <tr class="detail" data-for="${e.index}" hidden><td colspan="6">
+        ${e.detail ? `<p>${esc(e.detail)}</p>` : ""}
+        ${e.error ? `<p class="down">${esc(e.error)}</p>` : ""}
+        <p>Kaggle description: ${esc(e.description)}</p>
+        ${e.run_minutes != null ? `<p>Visible-test commit run: ${duration(e.run_minutes)}.</p>` : ""}
+        ${e.docs ? `<p>Notes: <code>${esc(e.docs)}</code></p>` : ""}
+      </td></tr>`;
+  }).join("");
+}
+
+function toggle(index, open) {
+  const row = document.querySelector(`tr.row[data-index="${index}"]`);
+  const detail = document.querySelector(`tr.detail[data-for="${index}"]`);
+  if (!row) return;
+  const show = open ?? detail.hidden;
+  detail.hidden = !show;
+  row.classList.toggle("selected", show);
+  return row;
+}
+document.getElementById("rows").addEventListener("click", event => {
+  const row = event.target.closest("tr.row");
+  if (row) toggle(row.dataset.index);
+});
+document.getElementById("show-diagnostics").addEventListener("change", rows);
+
+function draw() {
+  tiles(); evolution(); gains(); standing(); times();
+  ["evolution", "gains", "times"].forEach(id => { const gd = document.getElementById(id); gd.removeAllListeners("plotly_click"); gd.on("plotly_click", event => {
+    const index = event.points[0].customdata;
+    if (index == null) return;
+    if (!document.querySelector(`tr.row[data-index="${index}"]`)) {
+      document.getElementById("show-diagnostics").checked = true; rows();
+    }
+    toggle(index, true).scrollIntoView({behavior: "smooth", block: "center"});
+  }); });
+}
+
+function route() {
+  const tabs = [...document.querySelectorAll("nav a")];
+  const name = location.hash.slice(1) || tabs[0].dataset.tab;
+  tabs.forEach(a => a.toggleAttribute("aria-current", a.dataset.tab === name));
+  document.querySelectorAll("main > section").forEach(s => s.hidden = s.dataset.tab !== name);
+  window.dispatchEvent(new Event("resize"));
+}
+window.addEventListener("hashchange", route);
+
+narrow.addEventListener("change", draw);
+
+rows(); route(); draw();
+</script>
+</body>
+</html>

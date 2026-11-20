@@ -65,14 +65,23 @@ GRAPH_KEYS = ("atoms", "atom_mask", "bonds", "hydrogens", "formulas")
 
 
 def graph_losses(
-    model: MoleculeModel, config: ExperimentConfig, batch: dict, tokens: SpectrumTokens
+    model: MoleculeModel,
+    config: ExperimentConfig,
+    batch: dict,
+    tokens: SpectrumTokens,
+    every_graph: bool = False,
 ) -> dict:
-    kept = batch["atom_mask"].any(dim=1).nonzero().squeeze(1)
-    if len(kept) == 0:
-        zero = tokens.values.sum() * 0.0
-        return dict.fromkeys(("graph", "hydrogens", "valence", "hydrogen_total"), zero)
-    batch = {key: batch[key][kept] for key in GRAPH_KEYS}
-    tokens = tokens.select(kept)
+    if every_graph:
+        batch = {key: batch[key] for key in GRAPH_KEYS}
+    else:
+        kept = batch["atom_mask"].any(dim=1).nonzero().squeeze(1)
+        if len(kept) == 0:
+            zero = tokens.values.sum() * 0.0
+            return dict.fromkeys(
+                ("graph", "hydrogens", "valence", "hydrogen_total"), zero
+            )
+        batch = {key: batch[key][kept] for key in GRAPH_KEYS}
+        tokens = tokens.select(kept)
     mask = batch["atom_mask"]
     steps = torch.randint(
         1, model.diffusion.steps + 1, (len(mask),), device=mask.device
@@ -132,3 +141,27 @@ def graph_losses(
         "valence": config.trainer.valence_weight * valence,
         "hydrogen_total": config.trainer.hydrogen_total_weight * hydrogen_total,
     }
+
+
+def peak_target_loss(
+    logits: tuple[torch.Tensor, torch.Tensor], batch: dict
+) -> torch.Tensor:
+    bits = batch["peak_bits"]
+    molecules = batch["spectrum_molecule"][batch["peak_spectra"]]
+    others = 1 - batch["fingerprints"][molecules].float()
+    width = others.shape[1]
+    columns = torch.where(bits >= 0, bits, width)
+    slots = torch.arange(bits.shape[1], device=bits.device)
+    masks = batch["peak_masks"]
+    total = others.new_zeros(())
+    for side, scores in enumerate(logits):
+        held = (masks[:, 2 * side, None] >> slots) & 1
+        possible = (masks[:, 2 * side + 1, None] >> slots) & 1
+        padded = F.pad(others, (0, 1))
+        targets = torch.zeros_like(padded).scatter(1, columns, held.float())
+        weights = padded.scatter(1, columns, 1 - (possible - held).float())
+        weights = weights[:, :width]
+        total = total + F.binary_cross_entropy_with_logits(
+            scores, targets[:, :width], weight=weights, reduction="sum"
+        ) / weights.sum().clamp(min=1)
+    return total

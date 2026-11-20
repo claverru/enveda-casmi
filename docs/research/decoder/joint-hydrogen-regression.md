@@ -1,7 +1,7 @@
 # Why joint hydrogens may be worse than the precedent
 
 **Status, 2026-11-08.** Reason 1 was refuted by `precedent-noaux-e0`: the hydrogen and valence losses do not train the
-encoder ([Decoder pretraining at 5M](../../ongoing/autoresearch/decoder-pretraining.md#rewired-5m-pretraining)).
+encoder ([Decoder pretraining at 5M](../../validation/runs/decoder-pretraining-5m.md#rewired-5m-pretraining)).
 Reason 4 agrees with the rewiring ablations; reasons 2, 3 and 5-7 were not checked. Joint hydrogens stayed in the
 recipe.
 

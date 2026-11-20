@@ -5,11 +5,17 @@ its spectra land together, its molecule is the nearest structure among all same-
 not, the representation can rebuild the structure, and belief spreads where isomers cannot be told apart. Read-only
 on code and run outputs; three CPU probes on saved caches; nothing trained. Code revision `2227ec1` plus working
 changes. Context: [gap to the top](../review/2026-11-12-gap-to-top.md),
-[failure analysis](../review/2026-11-12-failure-analysis.md), [rank-loss screen](../../ongoing/rank-loss-screen.md),
-[fragment scorer](../../ongoing/fragment-scorer.md), [same-molecule retrieval research](same-molecule-retrieval-research.md).
+[failure analysis](../review/2026-11-12-failure-analysis.md), [rank-loss screen](../../validation/runs/rank-loss-screen.md),
+[fragment scorer](../../validation/runs/fragment-scorer.md), [same-molecule retrieval research](same-molecule-retrieval-research.md).
 
 Tags: **[probe]** measured in this session, **[local]** from repo docs or code, **[memory]** literature recalled and
 not re-read, **[est.]** my estimate.
+
+**Status, 2026-11-14.** Design 1 ran and is kept: the simulated-fragment stage gains +.009 novel bit recall and
++.02 isomer reciprocal rank in the screen (between the go and stop bars of section 3) and reaches the fine-tune
+(found 19.7% against 17.3%). Design 3 (isomer likelihood, weight .1, learned temperature) broke calibration and was
+stopped; design 2 ran as per-peak targets inside the simulated stage and lost. Results: [simulated-fragment
+stage](../../validation/runs/simulated-fragments.md).
 
 ## Verdict
 

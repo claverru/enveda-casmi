@@ -1,7 +1,8 @@
 # Encoder pretraining objectives: what transfers, and how to choose cheaply
 
-**Status, 2026-11-08.** The decision is recorded in the [backlog](../../backlog/untried-ideas.md#representation):
-encoder pretraining on GeMS, chosen by transfer to fine-tuning. Not started.
+**Status, 2026-11-14.** Decided 2026-11-08: encoder pretraining on GeMS, chosen by transfer to fine-tuning. Built as
+stage 1 (replaced-peak ELECTRA on GeMS-A; [run log](../../validation/runs/encoder-pretraining.md),
+[closed ideas](../../backlog/closed-ideas.md#encoder)).
 
 Research of 2026-11-06 from the encoder code, the fine-tune `metrics.csv` files, the
 [benchmark review](../evaluation/benchmark-review.md), [External spectra](../external-spectra.md) and the papers

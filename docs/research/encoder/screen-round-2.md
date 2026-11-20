@@ -1,7 +1,7 @@
 # Encoder screen, round 2: next three runs after rope, ppm and fusion
 
-**Status, 2026-11-08.** These are proposals only. None of them has run. They queue after `nopair`, `signed` and `pool`
-([Encoder-only screen](../../ongoing/encoder-screen.md)).
+**Status, 2026-11-08.** Screened: `tied` and `sizenorm` rejected; `rope-qk` (conditional on rope) not run, since rope
+was rejected. Results in [Encoder-only screen](../../validation/runs/encoder-screen.md).
 
 Read-only research, 2026-11-08. Sources:
 - Fold-0 final-epoch rows `outputs/training/encoder-screen-<run>/fold-0/validation/epoch-{0,4}.parquet` for base,

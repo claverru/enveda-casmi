@@ -1,6 +1,9 @@
 # False strength: what sets it, and what lowering it can buy
 
-**Status, 2026-11-09.** Analysis plus one GPU probe script that has not been run
+**Status, 2026-11-10.** Experiment 1 ran: silencing a fifth of false tokens recovers .16 of the full gain, so
+experiment 2 was built; the learned detection gate was level on the clean re-validation and not adopted. Results:
+[dose-response](../../validation/runs/staged-fine-tunes.md#strength-dose-response-sd-ft-clean-warm), [gate decision](../../validation/runs/gate-night-2026-11-09.md#gate-decision).
+The analysis below is of 2026-11-09: analysis plus one GPU probe script that had not been run
 ([`probe_strength_dose.py`](../../../scripts/adhoc/probe_strength_dose.py), experiment 1). No source, config or queue
 changes. The CPU work ran at nice 19 on 4 threads.
 

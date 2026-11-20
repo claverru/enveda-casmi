@@ -82,6 +82,7 @@ EDGE_FEATURES = (
     len(BOND_TYPES) + 1 + 2 + 2 + 2 * len(RING_SIZES) + 2 + len(BOND_STEREO) + 1
 )
 SPATIAL_MAX = 1024
+UNREACHED = np.int16(32767)
 FORMULA = re.compile(r"([A-Z][a-z]*)([0-9]*)")
 INSTRUMENTS = {"Orbitrap": 0, "QTOF": 1}
 MIN_ATOMS = 3
@@ -200,26 +201,55 @@ def random_walk(adjacency: np.ndarray, steps: int) -> torch.Tensor:
 
 def shortest_paths(adjacency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     count = len(adjacency)
-    distances = np.full((count, count), np.int16(32767), dtype=np.int16)
-    parents = np.full((count, count), -1, dtype=np.int16)
-    for source in range(count):
-        visited = np.zeros(count, dtype=bool)
-        frontier = np.zeros(count, dtype=bool)
-        frontier[source] = visited[source] = True
-        distances[source, source] = 0
-        parents[source, source] = source
-        depth = np.int16(0)
-        while frontier.any():
-            reached = adjacency[frontier].any(axis=0) & ~visited
-            if not reached.any():
-                break
-            depth = np.int16(depth + 1)
-            distances[source, reached] = depth
-            links = adjacency[:, reached] & frontier[:, None]
-            parents[source, reached] = links.argmax(axis=0).astype(np.int16)
-            visited |= reached
-            frontier = reached
+    links = adjacency.astype(np.float32)
+    distances = np.full((count, count), UNREACHED, dtype=np.int16)
+    frontier = np.eye(count, dtype=bool)
+    visited = frontier.copy()
+    distances[frontier] = 0
+    depth = 0
+    while True:
+        reached = ((frontier.astype(np.float32) @ links) > 0) & ~visited
+        if not reached.any():
+            break
+        depth += 1
+        distances[reached] = depth
+        visited |= reached
+        frontier = reached
+    before = distances.astype(np.int32) - 1
+    candidates = adjacency[None, :, :] & (
+        distances[:, :, None].astype(np.int32) == before[:, None, :]
+    )
+    parents = candidates.argmax(axis=1).astype(np.int16)
+    parents[distances == UNREACHED] = -1
+    np.fill_diagonal(parents, np.arange(count, dtype=np.int16))
     return distances, parents
+
+
+def hop_paths(
+    distances: np.ndarray, parents: np.ndarray, edges: np.ndarray, max_hops: int
+) -> np.ndarray:
+    count = len(distances)
+    paths = np.zeros((count, count, max_hops, EDGE_FEATURES), dtype=np.int8)
+    reached = (distances != UNREACHED) & ~np.eye(count, dtype=bool)
+    if not reached.any():
+        return paths
+    lengths = np.where(reached, distances, 0).astype(np.int64)
+    longest = int(lengths.max())
+    rows = np.arange(count)[:, None]
+    chain = np.empty((longest + 1, count, count), dtype=np.int64)
+    chain[0] = np.arange(count)[None, :]
+    safe = np.where(parents < 0, 0, parents).astype(np.int64)
+    for step in range(longest):
+        chain[step + 1] = safe[rows, chain[step]]
+    sources, targets = np.nonzero(reached)
+    span = lengths[sources, targets]
+    for hop in range(min(max_hops, longest)):
+        kept = span > hop
+        source, target, length = sources[kept], targets[kept], span[kept]
+        first = chain[length - hop, source, target]
+        second = chain[length - hop - 1, source, target]
+        paths[source, target, hop] = edges[first, second]
+    return paths
 
 
 def graphormer_input(molecule, walk_steps: int, max_hops: int) -> dict:
@@ -250,20 +280,7 @@ def graphormer_input(molecule, walk_steps: int, max_hops: int) -> dict:
         first, second = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
         values = bond_features(bond, bond_rings.get(tuple(sorted((first, second))), 0))
         edges[first, second] = edges[second, first] = values
-    paths = np.zeros((count, count, max_hops, EDGE_FEATURES), dtype=np.int8)
-    for source in range(count):
-        row = parents[source]
-        for target in range(count):
-            if target == source or row[target] == -1:
-                continue
-            nodes = [target]
-            current = target
-            while current != source:
-                current = int(row[current])
-                nodes.append(current)
-            nodes.reverse()
-            for hop in range(min(len(nodes) - 1, max_hops)):
-                paths[source, target, hop] = edges[nodes[hop], nodes[hop + 1]]
+    paths = hop_paths(distances, parents, edges, max_hops)
     attn_bias = F.pad(
         torch.where(spatial >= SPATIAL_MAX, -99999, 0.0), (1, 0, 1, 0), value=0.0
     )
@@ -277,7 +294,8 @@ def graphormer_input(molecule, walk_steps: int, max_hops: int) -> dict:
 
 
 def featurize(smiles: str, walk_steps: int, max_hops: int) -> dict:
-    kekule = Chem.MolFromSmiles(smiles)
+    parsed = Chem.MolFromSmiles(smiles)
+    kekule = Chem.Mol(parsed)
     Chem.Kekulize(kekule, clearAromaticFlags=True)
     symbols = [atom.GetSymbol() for atom in kekule.GetAtoms()]
     hydrogens = np.array(
@@ -294,10 +312,8 @@ def featurize(smiles: str, walk_steps: int, max_hops: int) -> dict:
             for symbol, atom in zip(symbols, kekule.GetAtoms(), strict=True)
         ]
     )
-    molecule = Chem.RemoveHs(Chem.MolFromSmiles(smiles))
-    formula = re.findall(r"^([^\+,^\-]*)", CalcMolFormula(Chem.MolFromSmiles(smiles)))[
-        0
-    ]
+    molecule = Chem.RemoveHs(parsed)
+    formula = re.findall(r"^([^\+,^\-]*)", CalcMolFormula(parsed))[0]
     return {
         "masses": torch.tensor(hydrogens * MASSES["H"] + weights, dtype=torch.float32),
         "root_form_vec": torch.from_numpy(dense_formula(formula)),

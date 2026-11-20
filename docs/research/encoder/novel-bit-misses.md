@@ -1,7 +1,7 @@
 # Why rare true bits did not raise novel p̂, and what to try next
 
 **Status, 2026-11-08.** E1 ran as `clean-fade2k3-peaks-common-e5` and E3 as `clean-fade2k3-peaks-hide-e5`; both were
-rejected on novel p̂ ([rankless night](../../ongoing/autoresearch/rankless-night.md)). E2 and the sampling- and
+rejected on novel p̂ ([rankless night](../../validation/runs/rankless-night.md)). E2 and the sampling- and
 decoder-side levers were not run.
 
 Analysis of 2026-11-07, without GPU or model loading. Sources:

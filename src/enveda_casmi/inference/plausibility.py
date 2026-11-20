@@ -85,7 +85,10 @@ def bare_pentavalent_phosphorus(molecule: Chem.Mol) -> bool:
 
 def implausible(molecule: Chem.Mol) -> bool:
     kekulized = Chem.Mol(molecule)
-    Chem.Kekulize(kekulized, clearAromaticFlags=True)
+    try:
+        Chem.Kekulize(kekulized, clearAromaticFlags=True)
+    except Chem.KekulizeException:
+        return True
     return (
         any(kekulized.HasSubstructMatch(pattern) for pattern in PATTERNS)
         or strained_rings(kekulized)

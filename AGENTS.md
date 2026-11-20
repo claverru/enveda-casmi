@@ -9,6 +9,7 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - Keep datasets, model weights, and credentials out of version control.
 - Update [docs/data/registry.md](docs/data/registry.md) in the same change that adds, rebuilds, uploads, supersedes or deletes a data directory, bundle or Kaggle dataset, and run `just data-check`.
 - Raise a cache kind's entry in `RULE_VERSIONS` (`src/enveda_casmi/config.py`) in the same change that alters what its builder writes for the same settings.
+- Package joint checkpoints for Kaggle only with `scripts/pipeline/export_joint.py`, which builds the bank memory the kernel loads; never swap `joint.pt` in an existing folder.
 - Use only open-source code under an OSI-approved licence that does not limit commercial use, and only external data and models that are freely and publicly available.
 
 ## Documentation and scripts
@@ -31,6 +32,7 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - Do not write or run tests.
 - Treat accepted implementation decisions as fixed behavior, not configurable alternatives. Replace superseded implementations and remove their branches, flags, and configuration fields; update affected callers and documentation. Do not retain legacy behavior, compatibility fallbacks, or aliases for old configs, checkpoints, or APIs. Keep options only for parameters or alternatives we actually intend to vary, never for rejected approaches or speculative future use.
 - Keep logs per step light - they make training slower.
+- No body in commits.
 
 ## Experiments
 

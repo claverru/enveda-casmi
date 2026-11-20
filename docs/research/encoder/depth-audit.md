@@ -1,6 +1,8 @@
 # Audit of the GeMS-only encoder-depth runs (3, 4 and 5 passes)
 
-**Status, 2026-11-13.** Audit by reading run files, logs, CSVs and checkpoints on CPU; nothing was retrained.
+**Status, 2026-11-13.** Audit by reading run files, logs, CSVs and checkpoints on CPU; nothing was retrained. Item 2
+of the fixes was then traced and fixed ([follow-up](#follow-up-the-non-finite-formula-loss-2026-11-13)): the
+non-finite loss was a compiler bug on one-molecule batches, and the 5-pass collapse did not reproduce.
 Runs: `outputs/experiments/data-fixes/queue-encoder-passes-gems-interleaved.sh`, night of 2026-11-12.
 
 ## Verdict
@@ -184,8 +186,8 @@ Paired final-epoch differences against pass 3 in the screens, and against `ft-51
 1. **Do not use 5 passes.** Stage 4 is running from `wide512-gems-5p-warm-start.pt`, the damaged encoder. Three passes
    (`wide512-gems-3p-warm-start.pt`) is the clean choice: the only screen without a lasting jump, and no measured
    loss against 4 or 5 passes.
-2. **Find the non-finite formula loss.** In `MoleculeModule.training_step`, when the loss is not finite, record
-   `batch["groups"]` and the formula sizes. One epoch finds about twelve molecules.
+2. **Find the non-finite formula loss.** Done: a compiler bug on one-molecule batches, fixed in the sampler; see
+   [the follow-up](#follow-up-the-non-finite-formula-loss-2026-11-13).
 3. **Do not read depth from 4e-4 screens on this data until item 2 is fixed.** Screen differences under about .02
    true mass are within the jump noise; the per-molecule standard errors do not include it.
 4. **No pretraining rerun is needed.** Optional hardening: seed resumed passes by pass number
@@ -194,3 +196,45 @@ Paired final-epoch differences against pass 3 in the screens, and against `ft-51
 
 Scratch scripts: `curves.py`, `ck.py`, `screens.py`, `inf*.py`, `weights.py`, `ws.py`, `val.py`, `dummy.py`,
 `big.py` in the session scratchpad.
+
+## Follow-up: the non-finite formula loss (2026-11-13)
+
+Item 2 was run as a batch trace and a skip test, both repeats of `encoder-screen-512-gems-5p` (same encoder, seed and
+data order). Code copy `outputs/experiments/filler/code`: `MoleculeModule.trace` appended every non-finite or
+one-molecule training batch to `<run>/fold-0/metrics/batch-trace.jsonl` (groups, formulas, candidate counts, compiled
+losses and an eager float32 recomputation), restoring the random state so the run kept its trajectory;
+`SKIP_NON_FINITE=1` returned `None` from `training_step` on a non-finite loss.
+
+**Cause: a compiler bug on one-molecule batches, not data.** `encoder-screen-512-gems-5p-batch-trace` logged 55
+non-finite batches, every one a single molecule (27 molecules of 73-223 carbons, each heavy enough to fill a batch
+alone under `MAX_BATCH_PAIRS`); no multi-molecule batch was non-finite, and the eager loss on the same batches was
+finite (at most 3.1). Isolated on CUDA (torch 2.11.0+cu130): under `torch.compile(dynamic=True)`, an `index_add` into
+a length-1 tensor of a computed input (for example `x.exp()`) is wrong; a plain input, or any length of 2 or more, is
+right. In `chosen_nll` this gives an infinite loss and a zero formula gradient (eager gradient norm .043). The encoder
+uses the same per-molecule pattern (`modeling/encoder.py` token counts, `modeling/memory.py`, `modeling/bits.py`),
+so a compiled one-molecule batch is not trusted anywhere. The structures-v2 suspect above is cleared.
+
+**Fix (`src`):** `SizeBatchSampler` (`data/dataset.py`) never forms a one-molecule batch: each batch holds at least
+`MIN_BATCH = 2` molecules even when `MAX_BATCH_PAIRS` allows one, and a one-molecule remainder takes a molecule from
+the batch before it, or merges with it when that batch has two. It covers fine-tunes, screens and decoder pretraining
+(encoder pretraining drops its last batch). Synthetic check on 200k molecules plus 60 heavy: no one-molecule batch,
+every molecule kept, the largest batch at 2.9× the pair budget. Rejected:
+- `torch.fx.experimental._config.backed_size_oblivious = True` in `configure_compiler`: exact on the isolated ops
+  (largest difference 3.7e-4 on a sum of 513 terms), but `encoder-screen-512-gems-5p-size-oblivious` crashed at the
+  first step with an inductor `AssertionError` on an unbacked symbol in `Scheduler.compute_dependencies`;
+- an eager branch for one-molecule batches (a workaround);
+- a padded `logsumexp` `chosen_nll` (fixes only the formula loss).
+
+**The 5-pass collapse does not reproduce.** The trace run, with the bug still present, ends at true mass
+.494/.500/.502/.502 (epochs 1-4), level with 3 passes (.502) and 4 passes (.497), against .302 at epoch 1 for the
+original. The original drifted from about step 3,110 (fingerprint loss .044 against .031), before the one-molecule
+batch at 3,171 that every run shows as a fingerprint spike (about .20). So the collapse was a chance event of that run
+(nondeterministic GPU kernels), not the depth, and not shown to be the one-molecule batches; the trace run is the clean
+5-pass screen, and depths 3-5 tie in screens as in fine-tunes. The skip run was stopped in favour of the fix, so
+whether such batches cause the other 4e-4 jumps is not settled (their formula gradient was zero, not wrong; the encoder
+part is unverified).
+
+**Fine-tune check:** `ft-512-gems-3p-two-per-batch` (as `ft-512-gems-3p`, sampler fix only), final epoch, 502
+molecules paired: novel p̂ .025 → .026 (+.001 ± .004), p̂ .053 → .052 (−.000 ± .003), true mass .511 → .512
+(+.001 ± .001); no `inf` logged (the original logged 6), peak GPU memory 12.6 of 24 GB. The fix changes nothing
+measurable and is kept. The screen rerun on the fix is `encoder-screen-512-gems-5p-two-per-batch` (new data order).

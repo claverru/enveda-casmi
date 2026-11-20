@@ -3,7 +3,7 @@
 **Status, 2026-11-08.** Idea 1 was adopted as `clean-fade2k3-dedup-peaks-e5` (novel p̂ .0190 against .0176, below the
 paired standard error). Idea 2's probe ran: 54.4% of novel molecules have a pool neighbour at Tanimoto ≥ .7, past the
 40% go bar, but the build is deferred to retrieval. Ideas 3 (`dedup-lift`) and 4 (`peaks-trust`) were rejected
-([rankless night](../../ongoing/autoresearch/rankless-night.md)).
+([rankless night](../../validation/runs/rankless-night.md)).
 
 Analysis of 2026-11-07, without GPU or model loading. Sources:
 - p̂ rescore rows of five runs, `outputs/benchmark/rescore/<run>/validation/epoch-0.parquet` (503 fold-0 molecules,
@@ -246,7 +246,7 @@ Bar for every idea:
   - For the 503 fold-0 validation structures, compute the max Tanimoto to the pool. Pack the sparse on-bits into
     `uint64[4096/64]` and process the pool in 100k-row chunks with `np.bitwise_count`, single-threaded.
   - **Result (2026-11-10):** 84.0% of novel held-out rows reach ≥ .7 in the 85.8M pool (median .812 against .573 to
-    training); Go. Details in [Encoder pretraining](../../ongoing/encoder-pretraining.md#pool-coverage-probe-pool-coverage-0428-outputstrainingpool-coveragesummarymd).
+    training); Go. Details in [Encoder pretraining](../../validation/runs/gate-night-2026-11-09.md#pool-probes).
   - Superseded on 2026-11-09 by a GPU probe over the full 85.8M pool on the 2,008 held-out molecules
     (`scripts/adhoc/probe_pool_coverage.py`, queued as `pool-coverage`); about 44 GB packed, so it streams chunks.
   - Output: a nearest-to-pool column per structure, plus the transition table of the labelled bins against the pool

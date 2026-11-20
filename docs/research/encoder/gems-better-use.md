@@ -1,6 +1,6 @@
 # Using GeMS for what simulated spectra cannot give (research, 2026-11-13)
 
-How GeMS-A should be used now that the [simulated-fragment stage](../../ongoing/simulated-fragments.md) gives gains
+How GeMS-A should be used now that the [simulated-fragment stage](../../validation/runs/simulated-fragments.md) gives gains
 of the same size as the replaced-peak (ELECTRA) pretraining, for the three encoder questions: embedding match
 (class 1), fingerprint match (class 2), decoder representation (class 3). Read-only on code and run outputs; three
 CPU probes on GeMS-A metadata, 12,000 peak-list pairs and the pool's formulas; nothing trained. Code revision
@@ -208,7 +208,7 @@ structures). The same loss with the pipeline's posterior as the prior is directi
 
 Masked m/z, data2vec, masked intensity, held-out peaks, DINO, two learned generators, same-run donors, mixed and
 graded fakes were all screened and none beat donor ELECTRA; three to five passes equal two
-([encoder pretraining](../../ongoing/encoder-pretraining.md#overnight-results), [depth audit](depth-audit.md)).
+([encoder pretraining](../../validation/runs/encoder-pretraining.md#objective-screen), [depth audit](depth-audit.md)).
 Precursor or formula prediction from fragments has no label here: the precursor is an input and the formula is
 unknown. Retention order is the one untried objective with a signal of its own (polarity), but DreaMS found it
 minor [local] and composition already carries it. Not proposed.

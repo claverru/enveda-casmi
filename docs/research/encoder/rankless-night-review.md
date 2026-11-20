@@ -3,9 +3,9 @@
 **Status, 2026-11-08.** Idea 1 (`dedup-massT`) was withdrawn when the decision metric moved to novel p̂; idea 4 ran as
 `peaks-trust` and was rejected; ideas 2 and 3 and the instrumentation of section 6 were not built, apart from the
 truth rate p̂. The infinite formula loss at step 9,019 (pattern 10) is unresolved ([rankless
-night](../../ongoing/autoresearch/rankless-night.md)).
+night](../../validation/runs/rankless-night.md)).
 
-Analysis of 2026-11-07 from the [rankless night](../../ongoing/autoresearch/rankless-night.md) log, each run's
+Analysis of 2026-11-07 from the [rankless night](../../validation/runs/rankless-night.md) log, each run's
 `fold-0/metrics/metrics.csv` and `fold-0/validation/epoch-N.parquet` (503 fold-0 molecules, 286 relatives with
 nearest training Tanimoto ≥ .7, 217 novel; small < 20 atoms, medium 20-29, large ≥ 30), each run's `code/` diffed
 against its parent's, and the [found bottleneck](found-bottleneck.md), [retrieval training](retrieval-training.md),

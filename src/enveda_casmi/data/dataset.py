@@ -34,6 +34,7 @@ HYDROGENS = "hydrogens.npy"
 BIT_GAPS = "fingerprint_gaps.npy"
 BIT_GAP_COUNTS = "fingerprint_gap_counts.npy"
 PEAK_HASHES = "peak_hashes.npy"
+SIDE_STRUCTURES = "structures"
 COMPACT = "compact"
 BOND_KINDS = 3
 PARENT_REACH = 9
@@ -41,6 +42,7 @@ PARENT_CODES = PARENT_REACH * BOND_KINDS + 1
 INDEX_BITS = 7
 INDEX_MASK = 2**INDEX_BITS - 1
 GAP_STEP = 255
+PEAK_TARGET_SLOTS = 64
 MANIFEST = "manifest.json"
 MAX_SPECTRA = 16
 SET_SIZE_SUCCESS = 0.25
@@ -210,6 +212,61 @@ def load_graphs(directory: Path) -> GraphStore:
     return graph_store(directory, np.load(directory / FINGERPRINTS, mmap_mode="r"))
 
 
+class Stacked:
+    def __init__(self, first: np.ndarray, second: np.ndarray):
+        self.first, self.second = first, second
+        self.split = len(first)
+        self.shape = (self.split + len(second), *first.shape[1:])
+        self.dtype = first.dtype
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, key):
+        index, rest = (key[0], key[1:]) if isinstance(key, tuple) else (key, ())
+        if isinstance(index, slice):
+            start, stop, _ = index.indices(len(self))
+            if stop <= self.split:
+                return self.first[(slice(start, stop), *rest)]
+            if start >= self.split:
+                return self.second[
+                    (slice(start - self.split, stop - self.split), *rest)
+                ]
+            return np.concatenate(
+                [
+                    np.asarray(self.first[(slice(start, self.split), *rest)]),
+                    np.asarray(self.second[(slice(0, stop - self.split), *rest)]),
+                ]
+            )
+        if np.ndim(index) == 0:
+            index = int(index)
+            if index < self.split:
+                return self.first[(index, *rest)]
+            return self.second[(index - self.split, *rest)]
+        index = np.asarray(index)
+        low = index < self.split
+        part = np.asarray(self.first[(index[:0], *rest)])
+        found = np.empty((len(index), *part.shape[1:]), dtype=part.dtype)
+        found[low] = self.first[(index[low], *rest)]
+        found[~low] = self.second[(index[~low] - self.split, *rest)]
+        return found
+
+
+def stacked_graphs(first: GraphStore, second: GraphStore) -> GraphStore:
+    return GraphStore(
+        atoms=Stacked(first.atoms, second.atoms),
+        atom_offsets=np.concatenate(
+            [first.atom_offsets, second.atom_offsets[1:] + first.atom_offsets[-1]]
+        ),
+        bonds=Stacked(first.bonds, second.bonds),
+        bond_offsets=np.concatenate(
+            [first.bond_offsets, second.bond_offsets[1:] + first.bond_offsets[-1]]
+        ),
+        formulas=Stacked(first.formulas, second.formulas),
+        fingerprints=Stacked(first.fingerprints, second.fingerprints),
+    )
+
+
 def load_bond_marginals(directory: Path) -> torch.Tensor:
     manifest = json.loads((directory / MANIFEST).read_text())
     return torch.tensor(manifest["bond_marginals"])
@@ -279,12 +336,67 @@ def hash_peaks(directory: Path) -> np.ndarray:
     return hashes
 
 
+@dataclass(frozen=True)
+class PeakTargets:
+    structure_offsets: np.ndarray
+    structure_bits: np.ndarray
+    row_offsets: np.ndarray
+    columns: np.ndarray
+    masks: np.ndarray
+
+    @staticmethod
+    def load(directory: Path) -> "PeakTargets":
+        return PeakTargets(
+            *(
+                np.load(directory / f"{name}.npy", mmap_mode="r")
+                for name in (
+                    "structure_offsets",
+                    "structure_bits",
+                    "row_offsets",
+                    "columns",
+                    "masks",
+                )
+            )
+        )
+
+    def batch(self, rows: np.ndarray, structures: np.ndarray) -> dict:
+        starts, stops = self.row_offsets[rows], self.row_offsets[rows + 1]
+        counts = stops - starts
+        spectra = np.repeat(np.arange(len(rows)), counts)
+        flat = np.concatenate(
+            [np.arange(start, stop) for start, stop in zip(starts, stops, strict=True)]
+            or [np.zeros(0, np.int64)]
+        )
+        owners = structures[spectra]
+        first, last = self.structure_offsets[owners], self.structure_offsets[owners + 1]
+        slots = np.arange(PEAK_TARGET_SLOTS)
+        places = first[:, None] + slots[None]
+        bits = np.where(
+            places < last[:, None],
+            np.asarray(self.structure_bits)[
+                np.minimum(places, len(self.structure_bits) - 1)
+            ],
+            -1,
+        )
+        return {
+            "peak_spectra": torch.from_numpy(spectra.astype(np.int64)),
+            "peak_positions": torch.from_numpy(
+                np.asarray(self.columns[flat]).astype(np.int64) + 1
+            ),
+            "peak_bits": torch.from_numpy(bits.astype(np.int64)),
+            "peak_masks": torch.from_numpy(
+                np.asarray(self.masks[flat]).view(np.int64).copy()
+            ),
+        }
+
+
 class MoleculeDataset(Dataset):
     def __init__(
         self,
         rows: pl.DataFrame,
         config: ExperimentConfig,
         training: bool,
+        side: bool = False,
     ):
         self.training = training
         self.tolerance = config.generation.mass_tolerance_ppm
@@ -293,13 +405,26 @@ class MoleculeDataset(Dataset):
         self.bits = config.fingerprint.bits
         self.graphs = load_graphs(config.structures_dir)
         directory = config.spectra_dir
+        mzs = np.load(directory / MZS, mmap_mode="r")
+        intensities = np.load(directory / INTENSITIES, mmap_mode="r")
+        if side:
+            extra = config.multiplex_dir
+            self.graphs = stacked_graphs(
+                self.graphs, load_graphs(extra / SIDE_STRUCTURES)
+            )
+            mzs = Stacked(mzs, np.load(extra / MZS, mmap_mode="r"))
+            intensities = Stacked(
+                intensities, np.load(extra / INTENSITIES, mmap_mode="r")
+            )
+        if "certain" not in rows.columns:
+            rows = rows.with_columns(certain=pl.lit(True))
         rows = mass_corrections(rows)
         self.row_positions = rows["row"].to_numpy()
         shifts = rows["precursor_shift"].to_numpy()
         self.neutral_masses = rows["neutral_mass"].to_numpy() + shifts
         self.arrays = SpectrumArrays(
-            mzs=np.load(directory / MZS, mmap_mode="r"),
-            intensities=np.load(directory / INTENSITIES, mmap_mode="r"),
+            mzs=mzs,
+            intensities=intensities,
             counts=rows["count"].to_numpy(),
             precursors=(rows["precursor_mz"].to_numpy() + shifts).astype(np.float32),
             energies=rows["energy"].to_numpy(),
@@ -312,9 +437,10 @@ class MoleculeDataset(Dataset):
         groups = (
             rows.with_row_index("position")
             .group_by("structure", "ingest_lib")
-            .agg(pl.col("position"))
+            .agg(pl.col("position"), pl.col("certain").all())
             .sort("structure", "ingest_lib")
         )
+        self.group_certain = groups["certain"].to_numpy()
         weights = config.trainer.library_weights
         self.group_structures = groups["structure"].to_numpy()
         self.group_libraries = groups["ingest_lib"].to_list()
@@ -323,6 +449,9 @@ class MoleculeDataset(Dataset):
         )
         self.offsets = np.cumsum([0, *groups["position"].list.len().to_list()])
         self.positions = groups["position"].explode().to_numpy()
+        self.peak_targets = None
+        if training and config.paths.peak_targets is not None:
+            self.peak_targets = PeakTargets.load(config.paths.peak_targets)
         if training:
             changes = np.flatnonzero(np.diff(self.group_structures)) + 1
             self.starts = np.concatenate([[0], changes, [groups.height]])
@@ -385,6 +514,9 @@ class MoleculeDataset(Dataset):
             dtype=torch.float64,
         )
         batch["groups"] = torch.tensor([item["group"] for item in items])
+        certain = self.group_certain[[item["group"] for item in items]]
+        batch["certain"] = torch.from_numpy(certain)
+        batch["spectrum_certain"] = torch.from_numpy(certain[owners])
         structures = self.group_structures[[item["group"] for item in items]]
         graphs = self.graphs
         atoms, mask, bonds = graph_arrays(graphs, structures)
@@ -399,6 +531,8 @@ class MoleculeDataset(Dataset):
         batch["formula_owners"] = torch.from_numpy(
             np.repeat(np.arange(len(choices)), [len(item) for item in choices])
         )
+        if self.peak_targets is not None:
+            batch |= self.peak_targets.batch(positions, structures[owners])
         return batch
 
 

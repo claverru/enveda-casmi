@@ -28,14 +28,7 @@ graph:
 
 validation:
   fold_count: 5
-  folds: [0]
-  libraries:
-    - enveda-np-examples
-    - gnps
-    - riken
-    - massbank
-    - mona
-  held_out: 2048
+  subset: deciding
   molecules: 512
 
 model:
@@ -63,9 +56,10 @@ trainer:
   hydrogen_weight: 0.1
   ring_weight: 4.0
   formula_weight: 0.01
+  fingerprint_weight: 1.0
   retrieval_weight: 0.025
   detection_weight: 0.1
-  warmup_fraction: 0.2
+  warmup_steps: 64
   num_workers: 12
   precision: bf16-mixed
   library_weights:

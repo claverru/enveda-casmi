@@ -1,8 +1,8 @@
-import multiprocessing
 from pathlib import Path
 
 import numpy as np
 import polars as pl
+import torch
 
 from enveda_casmi.chemistry import ADDUCTS
 from enveda_casmi.data.dataset import SPECTRA
@@ -15,10 +15,8 @@ FLOOR = 0.002
 QUERIES = 32
 OFFSET = 100.0
 SAME = 0.999
-WORKERS = 4
 POSITIVE = np.array([name.endswith("+") for name in ADDUCTS] + [True])
 FEATURES = ("strong", "linear", "best", "weighted", "top")
-SHARED = {}
 
 
 def clean(intensities: np.ndarray) -> np.ndarray:
@@ -38,76 +36,104 @@ def xlogx(values: np.ndarray) -> np.ndarray:
     return values * np.log(np.where(values > 0, values, 1.0))
 
 
-def build_index(coordinates: np.ndarray, shares: np.ndarray) -> dict:
+def build_index(coordinates: np.ndarray, shares: np.ndarray, device) -> dict:
     owners, places = np.nonzero(shares > 0)
     values = coordinates[owners, places].astype(np.float64)
     bins = np.floor((values + OFFSET) / TOLERANCE).astype(np.int64)
     order = np.argsort(bins, kind="stable")
     bins = bins[order]
     weights = shares[owners, places][order]
-    return {
+    found = {
         "starts": np.searchsorted(bins, np.arange(int(bins[-1]) + 3)),
         "values": values[order],
         "weights": weights,
         "entropy": xlogx(weights),
-        "owners": owners[order].astype(np.int32),
+        "owners": owners[order].astype(np.int64),
     }
+    return {name: torch.from_numpy(value).to(device) for name, value in found.items()}
+
+
+def gains(values: torch.Tensor) -> torch.Tensor:
+    return values * torch.log(torch.where(values > 0, values, 1.0))
+
+
+def lexsorted(primary: torch.Tensor, secondary: torch.Tensor) -> torch.Tensor:
+    order = torch.argsort(secondary, stable=True)
+    return order[torch.argsort(primary[order], stable=True)]
 
 
 def matched(
-    index: dict, values: np.ndarray, weights: np.ndarray, allowed
-) -> np.ndarray:
+    index: dict, values: torch.Tensor, weights: torch.Tensor, allowed: torch.Tensor
+) -> torch.Tensor:
     starts = index["starts"]
-    bins = np.floor((values + OFFSET) / TOLERANCE).astype(np.int64)
-    low = starts[np.clip(bins - 1, 0, len(starts) - 1)]
-    high = starts[np.clip(bins + 2, 0, len(starts) - 1)]
-    lengths = high - low
+    last = len(starts) - 1
+    bins = torch.floor((values + OFFSET) / TOLERANCE).long()
+    low = starts[(bins - 1).clamp(0, last)]
+    lengths = starts[(bins + 2).clamp(0, last)] - low
     total = int(lengths.sum())
     reach = len(allowed)
+    found = torch.zeros(reach, dtype=torch.float64, device=values.device)
     if total == 0:
-        return np.zeros(reach)
-    peaks = np.repeat(np.arange(len(values)), lengths)
-    positions = np.repeat(low - np.cumsum(lengths) + lengths, lengths) + np.arange(
-        total
-    )
+        return found
+    spans = torch.arange(len(values), device=values.device)
+    peaks = torch.repeat_interleave(spans, lengths, output_size=total)
+    positions = torch.repeat_interleave(
+        low - torch.cumsum(lengths, 0) + lengths, lengths, output_size=total
+    ) + torch.arange(total, device=values.device)
     owners = index["owners"][positions]
     keep = allowed[owners] & (
-        np.abs(index["values"][positions] - values[peaks]) <= TOLERANCE
+        (index["values"][positions] - values[peaks]).abs() <= TOLERANCE
     )
     peaks, positions, owners = peaks[keep], positions[keep], owners[keep]
     first = weights[peaks]
-    second = index["weights"][positions]
-    gain = xlogx(first + second) - xlogx(first) - index["entropy"][positions]
+    gain = gains(first + index["weights"][positions]) - gains(first)
+    gain = gain - index["entropy"][positions]
     for side in range(2):
-        key = positions if side == 0 else owners.astype(np.int64) * len(values) + peaks
-        order = np.lexsort((-gain, key))
+        key = positions if side == 0 else owners * len(values) + peaks
+        order = lexsorted(key, -gain)
         key, gain, owners, peaks, positions = (
             item[order] for item in (key, gain, owners, peaks, positions)
         )
-        single = np.ones(len(key), dtype=bool)
+        single = torch.ones(len(key), dtype=torch.bool, device=values.device)
         single[1:] = key[1:] != key[:-1]
         gain, owners, peaks, positions = (
             item[single] for item in (gain, owners, peaks, positions)
         )
-    return np.bincount(owners, weights=gain, minlength=reach) / np.log(4.0)
+    return found.index_add_(0, owners, gain) / np.log(4.0)
 
 
-def molecule_analogues(item: tuple) -> tuple[np.ndarray, np.ndarray]:
-    target, spectra, excluded = item
-    masses = SHARED["masses"]
-    window = (np.abs(masses - target) <= WINDOW) & (SHARED["groups"] != excluded)
-    best = np.zeros(len(masses))
+def analogue_worlds(
+    state: dict, target: float, spectra: list, blocked: list
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    masses = state["masses"]
+    device = masses.device
+    window = (masses - target).abs() <= WINDOW
+    kept = [~mask for mask in blocked]
+    best = [torch.zeros(len(masses), dtype=torch.float64, device=device) for _ in kept]
     for mzs, shares, positive in spectra:
-        allowed = window & (SHARED["positive"] == positive)
-        direct = matched(SHARED["direct"], mzs, shares, allowed)
-        shifted = matched(SHARED["loss"], target - mzs, shares, allowed)
-        np.maximum(best, np.maximum(direct, shifted), out=best)
-    found = np.flatnonzero(best > 0)
-    found = found[np.argsort(-best[found], kind="stable")]
-    structures = SHARED["structures"][found]
-    _, first = np.unique(structures, return_index=True)
-    first = np.sort(first)[:ANALOGUES]
-    return structures[first], best[found][first].clip(max=1.0)
+        allowed = window & (state["positive"] == positive)
+        mzs = torch.from_numpy(mzs).to(device)
+        shares = torch.from_numpy(shares).to(device)
+        direct = matched(state["direct"], mzs, shares, allowed)
+        shifted = matched(state["loss"], target - mzs, shares, allowed)
+        both = torch.maximum(direct, shifted)
+        for found, keep in zip(best, kept, strict=True):
+            torch.maximum(found, both * keep, out=found)
+    results = []
+    for found in best:
+        found = found.cpu().numpy()
+        ranked = np.flatnonzero(found > 0)
+        ranked = ranked[np.argsort(-found[ranked], kind="stable")]
+        structures = state["structures"][ranked]
+        _, first = np.unique(structures, return_index=True)
+        first = np.sort(first)[:ANALOGUES]
+        results.append((structures[first], found[ranked][first].clip(max=1.0)))
+    return results
+
+
+def molecule_analogues(state: dict, item: tuple) -> tuple[np.ndarray, np.ndarray]:
+    target, spectra, excluded = item
+    return analogue_worlds(state, target, spectra, [state["groups"] == excluded])[0]
 
 
 def query_spectra(arrays, positions: np.ndarray, rows: np.ndarray) -> list[tuple]:
@@ -183,16 +209,17 @@ class AnalogueIndex:
         positive: np.ndarray,
         structure_masses: np.ndarray,
     ):
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         shares = clean(intensities)
         owners = structures.astype(np.int64)
         masses = structure_masses[owners]
         self.state = {
-            "masses": masses,
-            "positive": positive,
+            "masses": torch.from_numpy(masses).to(device),
+            "positive": torch.from_numpy(positive).to(device),
             "structures": owners,
-            "groups": groups,
-            "direct": build_index(mzs, shares),
-            "loss": build_index(masses[:, None] - mzs, shares),
+            "groups": torch.from_numpy(groups.astype(np.int64)).to(device),
+            "direct": build_index(mzs, shares, device),
+            "loss": build_index(masses[:, None] - mzs, shares, device),
         }
 
     @classmethod
@@ -230,9 +257,8 @@ class AnalogueIndex:
         )
 
     def search(self, items: list[tuple]) -> list[tuple[np.ndarray, np.ndarray]]:
-        SHARED.update(self.state)
-        with multiprocessing.get_context("fork").Pool(WORKERS) as pool:
-            return pool.map(molecule_analogues, items, chunksize=4)
+        with torch.inference_mode():
+            return [molecule_analogues(self.state, item) for item in items]
 
 
 def analogue_features(similarity: np.ndarray, sims: np.ndarray) -> np.ndarray:

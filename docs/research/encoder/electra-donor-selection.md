@@ -2,7 +2,7 @@
 
 **Status, 2026-11-09.** Research only; nothing built or queued. Question: which fake peaks should vanilla donor
 ELECTRA (`replaced`, `electra-gems-a`) use so it transfers more to novel molecules? The current task and its results
-are in [Encoder pretraining on GeMS](../../ongoing/encoder-pretraining.md). The earlier cue test is in
+are in [Encoder pretraining on GeMS](../../validation/runs/encoder-pretraining.md). The earlier cue test is in
 [Pretraining alternatives](pretraining-alternatives.md#11-the-isotope-shortcut-does-not-explain-965-detection).
 
 Tags: [local] measured here; [source] read today; [memory] not re-fetched; [est.] estimate.

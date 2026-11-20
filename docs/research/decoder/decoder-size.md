@@ -1,7 +1,7 @@
 # Decoder size for the full pretraining cache
 
 **Status, 2026-11-08.** Recommendation B was adopted: `pretrain-full-d512` (d512, edge 64, 5 layers) on the full cache
-([Full-cache pretraining](../../ongoing/full-pretraining.md)).
+([Full-cache pretraining](../../validation/runs/full-cache-pretraining.md)).
 
 Question: which `GraphDenoiser` size to pretrain on `data/prepared/pretraining-v1.1-da70167cce11` (85,762,833 structures,
 compact, at most 80 heavy atoms), and how long one pass takes at each size. Sections 1-4 are estimates from code,
@@ -73,7 +73,7 @@ What the local curves say:
   validity and ran 20% slower. The cost model below predicts +18%, which confirms its decoder share. Its lower found
   (3.4% against 4.2%, one seed, no pretraining) says nothing about pretraining capacity.
 - **The ring excess** (46% of samples with a 7+-ring against 4.5% in the truth) is a formula-conditioned prior of the
-  decoder that only more data and passes have reduced ([Decoder night](../../ongoing/autoresearch/decoder-night.md)). That is the kind of error more capacity
+  decoder that only more data and passes have reduced ([Decoder night](../../validation/runs/decoder-night.md)). That is the kind of error more capacity
   plus more data should cut.
 
 Literature, briefly, from memory and not rechecked:

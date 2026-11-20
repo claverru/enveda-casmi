@@ -351,6 +351,26 @@ and `gate-scorer2` 12.9 min on the 400 visible-test molecules (1,213 spectra). B
 | 8 | 2026-11-14 02:26:19 | submission 7's bundle (`claverru/casmi-gate-512-gated` v1) plus the GLACIER rerank: MassSpecGym GLACIER weights, top 25 reordered with five match statistics per scorer regime, [M+H]+ at 20 and 40 eV (`claverru/casmi-glacier` v2) | `claverru/casmi-inference-gate-512-glacier` v2 (`scripts/pipeline/inference.ipynb` with the glacier overlay, T4, internet off; v1 failed on a missing `ForwardReranker.regime`) | 32.1 min (GLACIER 5.9 min, 18,284 spectra) | ≈59 min (scored by 03:25:38, polled every 90 s) | **.323** |
 | 9 | 2026-11-14 04:00:22 | submission 7's bundle plus the fine-tuned GLACIER rerank: weights fine-tuned on our spectra for all adducts, [M+H]+, [M-H]-, [M+CH2O2-H]- and [M+Cl]-, refitted fused weights (`claverru/casmi-glacier-v2` v1) | `claverru/casmi-inference-gate-512-glacier-v2` v1 (`scripts/pipeline/inference.ipynb` with the glacier overlay, T4, internet off) | 32.0 min (GLACIER 7.0 min, 12,317 items) | ≈58 min (scored by 04:58:09, polled every 90 s) | **.364** |
 | 10 | 2026-11-14 05:26:19 | submission 9 with molecules whose best spectral cosine is at least .90 kept in scorer order (`claverru/casmi-glacier-v3` v1, rule version 3) | `claverru/casmi-inference-gate-512-glacier-v3` v1 (`scripts/pipeline/inference.ipynb` with the glacier overlay, T4, internet off) | 24.7 min (GLACIER skipped: all 400 visible molecules are strong matches) | ≈58 min (scored by 06:24:03, polled every 90 s) | **.368** |
+| 11 | 2026-11-14 18:06:39 | GLACIER v5: version 3 rule plus the same-formula pool union, fine-tuned MIST cosines and ChEBI and PubChemLite membership features in the open regime (claverru/casmi-glacier-v5 v1, rule version 5; validation board-like .402 against v4's .391) | claverru/casmi-inference-gate-512-glacier-v5 v1 (T4, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`) | 24.2 min (GLACIER skipped: all 400 visible molecules are strong matches) | under 3 h (polling gap) | .369 |
+| 12 | 2026-11-15 01:36:56 | joint model de novo list (64 samples, kNN memory rebuilt on every labelled spectrum) in place of the decoder list, GLACIER v6: version 4 rule and gated scorer refitted on the joint lists (`claverru/casmi-glacier-v6` v1, `claverru/casmi-joint-novo` v1; validation board-like .415) | `claverru/casmi-inference-gate-512-joint-novo` v1 (T4, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`) | 149.5 min (joint 134 min, of which memory rebuild 124 min and 64 samples 8.6 min; predict 15 min, GLACIER skipped) | under 2 h 41 min (polled every 5 min) | **.386** |
+| 13 | 2026-11-15 09:56:31 | submission 12 with the joint de novo list at 256 samples in count order (split over T4 × 2, fixed memory rebuild) and GLACIER v8: version 5 union weights refitted on the 256-sample lists (`claverru/casmi-glacier-v8` v1; local board-like .435 against .426 for the 64-sample list) | `claverru/casmi-inference-gate-512-joint-256` v1 (T4 × 2, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-joint-novo` v1) | 46 min (joint 29 min, of which memory rebuild 9-10 min and 256 samples 17-19 min per GPU; predict 16 min, GLACIER skipped) | ≈2 h 46 min (polled every 2 min) | .383 |
+| 14 | 2026-11-15 22:36 | submission 12 plus ICEBERG: released `msg_all` weights add an entropy term on the open-regime [M+H]+ top 25 (rule 6, `claverru/casmi-glacier-v9` v1), with the precomputed bank memory (`claverru/casmi-joint-novo-v2` v1, 64 samples) | `claverru/casmi-inference-gate-512-joint-novo-iceberg` v1 (T4, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`) | 36 min (joint 20 min, of which memory load 9.8 min and 64 samples 8.7 min; predict 15.6 min, GLACIER and ICEBERG skipped) | ≈2 h 21 min (polled every 2 min) | .382 |
+| 15 | 2026-11-16 05:17:44 | merged-20 joint model (`claverru/casmi-joint-novo-v3` v1: merged MIST fine-tune, precomputed bank memory, 64 samples split over T4 × 2) with GLACIER v10: class-2 COCONUT refit of the union weights and gated scorer (`claverru/casmi-glacier-v10` v1), plain v8 predict after the joint step, no ICEBERG; version 1 of the kernel (overlay predict overlapped with the joint step) failed the hidden rerun | `claverru/casmi-inference-gate-512-joint-v3-coconut` v2 (T4 × 2, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-v3`) | 23 min (joint 8.2 min, of which memory load 1.6 min and 64 samples 5.8 min per GPU; predict 14.8 min, GLACIER skipped) | ≈2 h 15 min (polled every 2 min) | **.389** |
+| 16 | 2026-11-16 09:52:54 | submission 15 with the merged-64 joint model (`claverru/casmi-joint-novo-v4` v1: `modular-pipeline/joint-finetune-e2e-merged-64-mist`, MIST predict cap, 64 samples split over T4 × 2) and the faster GLACIER featurization (identical feature tensors); plain v8 predict after the joint step, GLACIER v10 | `claverru/casmi-inference-gate-512-joint-v4-coconut` v1 (T4 × 2, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-v4`) | 31.5 min (joint 16.3 min, of which memory load 9.6 min and 64 samples 5.7 min per GPU, peak 6,995 MiB per GPU; predict 14.7 min, GLACIER skipped) | ≈2 h 17 min (polled every 2 min) | **.409** |
+| 17 | 2026-11-16 11:33:37 | submission 16 with GLACIER v12 (`claverru/casmi-glacier-v12` v1: LightGBM open-regime scorer of build 2, union refitted on its scores) and the predict speed-ups: GLACIER `features.py` v2, two-GPU GLACIER `model.py`, RAM-loaded retrieval and GPU analogue search (near-tie analogue order swaps in 2 of 400 visible lists); predict sees both GPUs after the joint step | `claverru/casmi-inference-gate-512-joint-v4-gbdt` v1 (T4 × 2, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v12`, `casmi-joint-novo-v4`) | 20.8 min (joint 8.9 min, peak 6,995 MiB per GPU; predict 11.0 min, GLACIER skipped) | ≈1 h 49 min (polled every 2 min) | .398 |
+| 18 | 2026-11-16 23:45:20 | simulated-fragment encoder joint (`claverru/casmi-joint-novo-v5`, 64 samples); retrieval from the joint encoder and its bank with the .5 bits + MIST blend; refitted preranker, v8 scorer and union refitted on the new tables (GLACIER v10) | `claverru/casmi-inference-gate-512-joint-v5-retrieval` v1 (T4 × 2, `claverru/casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-v5`) | 26 min (retrieval bundle 32 s; joint 8.2 min, peak 6,995 MiB per GPU; predict 15.3 min) | ≈2 h 0 min (polled every 10 min) | .373 |
+| 19 | 2026-11-17 16:35:10 | submission 16 with retrieval from the joint v4 encoder (.5 bits + .5 MIST, retrieval bundle built in the kernel from `casmi-joint-novo-v4`) and the candidate scorer and union refitted on that encoder's tables (`claverru/casmi-glacier-v14` v1, all rows; [refit](../../validation/submissions/sub18-diagnosis.md#refit-result-1635)); fixed `plausibility.py` overlaid | `claverru/casmi-inference-gate-512-joint-v4-blend-refit` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`) | 23 min (joint 6.9 min, peak 6,995 MiB per GPU; predict 15.3 min); visible test .998 | about 1 h 56 min (watcher polled every 10 min) | **.431** |
+| 20 | 2026-11-17 18:50:31 | diagnostic: submission 16 with retrieval from the joint v4 MIST fingerprint alone (retrieval bundle built in the kernel from `casmi-joint-novo-v4`), v10 ranker | `claverru/casmi-inference-gate-512-joint-v4-retrieval-mist` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-v4`) | 24 min (retrieval bundle 47 s; joint 7.7 min, peak 6,995 MiB per GPU; predict 14.7 min); visible test .994 | ≈2 h 15 min (polled every 10 min) | .428 |
+| 21 | 2026-11-17 18:51:05 | diagnostic: submission 16 with retrieval from the joint v4 encoder (.5 bits + .5 MIST, retrieval bundle built in the kernel from `casmi-joint-novo-v4`), v10 ranker unrefitted (submission 19 without the refit) | `claverru/casmi-inference-gate-512-joint-v4-joint-retrieval` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-v4`) | 24 min (retrieval bundle 24 s; joint 7.6 min, peak 6,995 MiB per GPU; predict 15.8 min); visible test 1.000 | ≈2 h 15 min (polled every 10 min) | **.431** |
+| 22 | 2026-11-17 19:01:21 | diagnostic: submission 16 with only the joint model switched to `casmi-joint-novo-v5` | `claverru/casmi-inference-gate-512-joint-v5-only` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-v5`) | 24 min (joint 8.1 min, peak 6,995 MiB per GPU; predict 14.7 min); visible test 1.000 | ≤2 h 16 min (polled every 10 min) | .395 |
+| 23 | 2026-11-17 23:22:33 | submission 19 with the joint model swapped to v6 (`claverru/casmi-joint-novo-v6`: merged-64 recipe started from the carrier-aware MIST, predictor converted to the old layout in the kernel) and the candidate scorer and union refitted on v6 tables (`claverru/casmi-glacier-v15`); fallback with the v14 ranker not submitted | `claverru/casmi-inference-gate-512-joint-v6-refit` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v15`, `casmi-joint-novo-v6`) | about 26 min; visible test .992 | ≈2 h 20 min (polled every 10 min) | .423 |
+| 24 | 2026-11-18 13:50:40 | submission 21's kernel (v10 ranker unrefitted, plausibility overlay) with the joint model swapped to the fusion joint (`claverru/casmi-joint-novo-fusion`, `joint-finetune-e2e-merged-64-fusion-trained`): a learned fusion of encoder bits, MIST and the kNN prior replaces the fixed .5 blend for both de novo and retrieval | `claverru/casmi-inference-gate-512-joint-fusion` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v10`, `casmi-joint-novo-fusion`) | 24 min; visible test .992 | ≤2 h 40 min | .422 |
+| 25 | 2026-11-18 17:59:48 | submission 19 on the fast base (submission 17's speed-ups and stored member names) plus an analogue list: up to 25 structures of the 10 ppm window ranked by the strong-foreign analogue score, shipped v14 ranker unrefitted ([candidate entry routes](candidate-entry-routes.md)) | `claverru/casmi-inference-analogue-list` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`, notebook output `casmi-member-names`) | 21 min (joint 7.8 min, predict 12.0 min, RAM peak 17.5 GiB); visible test .998 | ≈1 h 29 min (polled every 2 min) | .417 |
+| 26 | 2026-11-18 20:22:12 | submission 19 on the fast base plus a GLACIER list: up to 25 structures of the 10 ppm window ranked by GLACIER match statistics alone, statistics cached for the rerank and union, shipped v14 ranker unrefitted ([candidate entry routes](candidate-entry-routes.md)) | `claverru/casmi-inference-glacier-list` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`, notebook output `casmi-member-names`) | 118 min (joint 7.1 min, predict 110.8 min, RAM peak 20.0 GiB); visible test .998 | ≈2 h 49 min (polled every 3 min) | .400 |
+| 27 | 2026-11-19 03:21:51 | the one-model cross-encoder ranker (`runs/full-e4`, 4 epochs) after the joint v4 de novo step: `predict_ranker.py` rebuilds the training caches' stages on the test set and orders the class-2 lists ([one-model ranker](../../ongoing/one-model-ranker.md)) | `claverru/casmi-inference-ranker` v1 (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`, `casmi-ranker-inference`, notebook output `casmi-member-names`) | 22 min (joint 8.1 min, predict_ranker 12.9 min, RAM peak 17.5 GiB); visible test .793 | ≈43 min (polled every 3 min) | .356 |
+| 28 | 2026-11-19 10:33:25 | submission 19 on the fast base plus the fine-tuned ICEBERG as rule 6 (z form, w = .3, top 25, [M+H]+ open regime), rank 1 by confidence .5 and agreement with GLACIER entropy ([ICEBERG submissions](../../validation/submissions/iceberg-submissions.md)) | `claverru/casmi-inference-iceberg-agreement` (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`, `casmi-iceberg-finetuned` v2, notebook output `casmi-member-names`) | 16 min (joint 7.3 min, predict 8.3 min, RAM peak 16.6 GiB); visible test .998 | ≤1 h 52 min | .434 |
+| 29 | 2026-11-19 10:33:36 | as 28, rank 1 by confidence .5 alone | `claverru/casmi-inference-iceberg-confidence` (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`, `casmi-iceberg-finetuned` v2, notebook output `casmi-member-names`) | 16 min (joint 7.6 min, predict 7.7 min, RAM peak 16.6 GiB); visible test .998 | ≤1 h 52 min | **.442** |
+| 30 | 2026-11-19 10:45:47 | as 28, rank 1 frozen | `claverru/casmi-inference-iceberg-frozen` (T4 × 2, `casmi-gate-512-gated`, `casmi-structure-pool` v2, `casmi-retrieval`, `casmi-glacier-v14`, `casmi-joint-novo-v4`, `casmi-iceberg-finetuned` v2, notebook output `casmi-member-names`) | 16 min (joint 6.9 min, predict 7.8 min, RAM peak 17.0 GiB); visible test .998 | ≤1 h 40 min | .434 |
 
 - Submission 1 scored .293 on the public LB (31% of the hidden test). The expectation was a simulated weighted MRR@25
   of .44-.48 and .860 on the timsTOF set. The leaderboard top was .537 on 2026-11-09.
@@ -385,3 +405,110 @@ and `gate-scorer2` 12.9 min on the 400 visible-test molecules (1,213 spectra). B
 - The [board-like validation metric](board-like-metric.md) (.301 cross-validated for this scorer) matches the board;
   the full weighted validation (.442) does not.
 
+
+## E180 replay set
+
+Lever 4, check 2 of the [gap review](../review/2026-11-15-gap-to-top.md#4-validation-repair): a larger board-like
+set with timsTOF queries, truths absent from training and truths sitting in the structure pool as ordinary rows.
+Built 2026-11-15 by `scripts/tools/build_e180_replay.py --config configs/baseline.yaml --output
+data/prepared/e180-replay` (CPU, 4 processes, about 4 min).
+
+**Source and licence.** Kaggle dataset `aryanawasthiteykik/casmi26-e180-not-in-train` (CC BY 4.0, "as the original
+release"; built by its `83_e180_probe_lib.py` from both Zenodo releases of Enveda-180). The two Zenodo records,
+[20436851](https://doi.org/10.5281/zenodo.20436851) (v1.0.0, 2026-05-29) and 21346580 (2026-07-13), are CC BY 4.0
+on the record; their `enveda-180.jsonl.gz` were downloaded too (md5 match the record and the Kaggle `report.json`),
+because the Kaggle file drops collision energies and raw intensities, which every test spectrum has. The set is
+built from the Zenodo files; the Kaggle parquet serves as the cross-check. Compounds are Enamine screening
+compounds (`enamine_catalog_id`), synthetic and drug-like, not natural products.
+
+**Reconciling 14,471 with the audit's +4,508.** The [data audit](../review/2026-11-12-data-audit.md#sources-not-downloaded)
+compared spectrum counts: the May release has 1,158,293 spectra against 1,153,785 `enveda-180` rows in train. That
+is not a count of absent structures. By structure: the May release holds 1,765 spectra of 528 structures outside
+train; the July release holds 14,341 of 3,717 such structures (526 shared with May); 14,489 distinct spectra over
+3,719 structures once the shared ones are merged. The Kaggle file's 14,471 is the same set after its own ≥ 3 peak
+filter and duplicate rule. The July release adds compounds and annotates in-source fragments
+(`[M-H2O+H]+` 2,821, `[M-NH3+H]+` 1,115, …), which is why most of the new spectra are not `[M+H]+`.
+
+**Leakage checks** (metric key = `chemistry.metric_key`):
+
+| Check | Result |
+|---|---|
+| InChIKey first block in `train.parquet` `inchikey14` | 0 of 3,719 |
+| metric key in the labelled structures (`structures-v2-8b38dd6ea23b`) or in train `inchikey14` | 0 (23 keys differ from the InChIKey block through the tautomer; none is in train) |
+| MassSpecGym 1.5 train / val / test, by metric key of its SMILES and by its InChIKey block | 0 / 0 / 0 |
+
+So no model, bank, scorer or GLACIER and MIST fine-tune has seen these structures' spectra. Their structures are
+pool rows, so the decoder pretraining has seen them as structures, as for any hidden-test class-2 truth.
+
+**Build rules** (shared with this page's set): duplicates across releases merged on (InChIKey block, energies, peak
+count, retention time), July kept; test adducts only (`[M-H4O2+H]+` read as `[M-2H2O+H]+`, `[M+FA-H]-` as
+`[M+CH2O2-H]-`), all within 15 ppm of the SMILES mass (none dropped); at least 5 peaks; at most 16 spectra per
+molecule (the largest has 13); m/z and precursor rounded to 4 decimals as train is, positive mode minus the electron
+mass; intensities over the base peak, `base_peak_intensity` the raw base peak, `collision_energy_orig` as
+published and `collision_energy_ev` the sorted absolute energies, as train converts the same records. 1,765 of the
+3,719 structures have no test-adduct spectrum and drop out.
+
+**Classes, the board's way.** Class 1: metric key in the labelled set. Class 2: metric key in the pool, either a
+graph row of `pretraining-v1.1-da70167cce11` (`keys.parquet`) or a graphless row of `retrieval-v1-62af54aa18f0/rows`.
+Class 3: neither. Nothing is added to the pool: membership is looked up, and the priors (`coconut`, lowest CID,
+substances, articles) are read from the truth's own pool row, as inference sees them. `novel` is a nearest labelled
+Tanimoto below .7 (4,096-bit Morgan, as validation); `documented` is at least one PubMed article.
+
+| Class | molecules | spectra | COCONUT | documented | novel | novel undocumented | median mass |
+|---|---|---|---|---|---|---|---|
+| 1 | 0 | 0 | — | — | — | — | — |
+| 2 | 1,894 | 6,987 | 0 | 49 | 1,234 | 1,212 | 327 |
+| 3 | 60 | 219 | 0 | 0 | 47 | 47 | 331 |
+
+1,892 class-2 truths are graph rows and 2 graphless rows. The COCONUT share is 0: the COCONUT metric cannot be read
+here.
+
+| Polarity | adduct | spectra | molecules | class 2 | class 3 |
+|---|---|---|---|---|---|
+| positive | `[M-H2O+H]+` | 2,813 | 839 | 817 | 22 |
+| positive | `[M+H]+` | 1,410 | 417 | 403 | 14 |
+| positive | `[M+NH4]+` | 987 | 291 | 284 | 7 |
+| positive | `[M-2H2O+H]+` | 921 | 290 | 278 | 12 |
+| negative | `[M-H2O-H]-` | 558 | 225 | 216 | 9 |
+| negative | `[M-H]-` | 220 | 81 | 80 | 1 |
+| positive | `[M+Na]+` | 160 | 49 | 47 | 2 |
+| negative | `[M+CH2O2-H]-` | 93 | 38 | 38 | 0 |
+| positive | `[M+K]+` | 29 | 11 | 11 | 0 |
+| negative | `[M+Cl]-` | 15 | 7 | 7 | 0 |
+
+Molecules by polarity: 1,605 positive only, 89 negative only, 260 both.
+
+**Limits.**
+- Mostly a class-2 test (97%) on undocumented synthetic PubChem compounds, with no COCONUT truths; class 3 has 60
+  molecules. It checks instrument, pool path and priors on undocumented truths, not natural-product ranking.
+- The adduct mix is unlike the visible test's (79% `[M+H]+`, 16% `[M-H]-`): 839 molecules carry `[M-H2O+H]+`.
+- The GLACIER rerank only touches molecules with a `[M+H]+`, `[M-H]-`, `[M+CH2O2-H]-` or `[M+Cl]-` spectrum (473:
+  459 class 2, 14 class 3); versions 3 and 5 are identical elsewhere. Read rerank versions on that subgroup.
+
+### Running the versions
+
+`outputs/experiments/e180-replay/run.sh <versions>` runs each listed version on the GPU (it refuses to start while
+another process holds it), each under `guard.sh` with only its 6 GB available-memory floor, logs to
+`<version>/predict.log` and the times to `timing.log`, then scores every finished submission. Versions, as
+submitted on Kaggle (bundle `gate-512-b3-gated-full`, pool `pretraining-v1.1-da70167cce11`, retrieval
+`retrieval-v1-62af54aa18f0`; code = bundle code with the GLACIER overlay copied over it, as the notebook does):
+
+| Version | GLACIER folder | extra | estimate, RTX 3090 [est.] |
+|---|---|---|---|
+| `v3` | `outputs/kaggle/glacier-rerank-v3/dataset` | — | 30-35 min |
+| `v5` | `outputs/kaggle/glacier-rerank-v5/dataset` | same-formula union up to 2,000 on the 473 GLACIER-adduct molecules | 45-60 min |
+| `v4-joint` | `outputs/kaggle/glacier-rerank-v6/dataset`, `--scorer` its `scorer.json` | `scripts.pipeline.joint_novo` from `outputs/kaggle/joint-novo-v1/dataset` (64 samples) first | 1.3-1.7 h |
+
+All three: `nohup bash outputs/experiments/e180-replay/run.sh v3 v5 v4-joint > outputs/experiments/e180-replay/run.log
+2>&1 &`, about 2.7-3.5 h. Basis of the estimates: the gated bundle ran the 400 visible molecules (1,213 spectra) in
+4.7 min locally (`eval-gate-512-b3-gated`), scaled by 4.9× molecules and 5.9× spectra; GLACIER at 566
+structure-condition pairs a second ([cap 2,000 run](../encoder/forward-models.md#full-run)), about 1,000-2,000 pairs
+per union molecule; joint sampling at about 1 s a molecule for 64 samples (`modular-pipeline/joint-novo/sample.log`).
+`v3` first calibrates the rest.
+
+Scoring alone (CPU, 4 processes, about 1 min):
+`python -m scripts.tools.score_e180_replay --replay data/prepared/e180-replay --submissions <csv>,<csv>,…
+--output outputs/experiments/e180-replay/scores`: MRR@25 by class and subgroup (novel, documented, GLACIER
+adducts, polarity, adduct), the board-like metric under .22/.325/.455 and .17/.45/.38 (novel rows, class 2
+undocumented; weights renormalised over classes 2 and 3, since class 1 is empty), the COCONUT metric (n/a here) and
+the paired bootstrap sd of each version's gap to the first. Results: pending.

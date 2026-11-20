@@ -183,7 +183,7 @@ class SimulatedStage(ClippedModule):
         molecules = batch["molecules"]
         prior = torch.logit(encoder.memory.marginal().float().clamp(*PRIOR_RANGE))
         logits = encoder.predictor.logits(
-            peaks, padding, owners, prior.expand(molecules, -1)
+            peaks, padding, owners, prior.expand(molecules, -1), batch["peak_tokens"]
         )
         fingerprint = F.binary_cross_entropy_with_logits(
             logits.float(), batch["fingerprints"]

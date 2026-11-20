@@ -1,10 +1,10 @@
 # Joint bond and hydrogen denoising ("Kakuro" rule): design
 
 **Status, 2026-11-08.** Built as `jointh-e5`, level with `pretrained5m-e5` when added in fine-tuning only ([Decoder
-pretraining at 5M](../../ongoing/autoresearch/decoder-pretraining.md)), then made part of the pretraining recipe from
+pretraining at 5M](../../validation/runs/decoder-pretraining-5m.md)), then made part of the pretraining recipe from
 `pretrain-short-jointh` and `pretrain-5m-rewire` on; it is the current design. Superseded detail: on 2026-11-07 exact
 hydrogen counts raised the per-atom classes from 4 (0-3) to 7 (0-6) ([Closed backlog
-ideas](../../ongoing/autoresearch/closed-backlog-ideas.md)).
+ideas](../../backlog/closed-ideas.md)).
 
 Design of 2026-11-04. Scripts and logs were in the session scratchpad (`hdesign_valence_stats.py`,
 `hdesign_solver_sp.py`, `hdesign_solver_sp_v2.py` and their `.log` files), CPU only. The solver probes are small

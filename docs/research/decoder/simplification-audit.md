@@ -1,7 +1,7 @@
 # Graph decoder simplification audit
 
 **Status, 2026-11-08.** Tested with short pretrainings on the [decoder
-night](../../ongoing/autoresearch/decoder-night.md). Passed as removals: R2 (`-nocycles`), the pair walk counts
+night](../../validation/runs/decoder-night.md). Passed as removals: R2 (`-nocycles`), the pair walk counts
 (`-nowalks`) and P1, RRWP replacing I1-I5 (`-rrwp`, also level on rewire-lr8). None was ported: `src` keeps the
 original structural features, `valence_gap`, `endpoint_product`, `ring_weight` 4 and the valence and hydrogen-total
 losses ([backlog](../../backlog/untried-ideas.md#decoder-training)). A rollout variant of A1 was level and A2

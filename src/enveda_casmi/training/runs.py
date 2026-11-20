@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +14,10 @@ from torch import nn
 from enveda_casmi.provenance import git_revision
 
 LOG_STEPS = 10
+TEMPORARY = Path.home() / ".cache/enveda-tmp"
+INDUCTOR_CACHE = Path.home() / ".cache/torchinductor"
+COOLDOWN_SEED = 1000
+LOADER_THREADS = 1
 PROGRESS_STEPS = 10
 GRADIENT_CLIP = 1.0
 RECOMPILE_LIMIT = 32
@@ -19,21 +25,40 @@ WARMUP_START = 0.01
 COOLDOWN_WARMUP = 256
 
 
-def cosine_schedule(
-    optimizer: torch.optim.Optimizer, steps: int, warmup_fraction: float
+def configure_process(threads: int) -> None:
+    os.environ.setdefault("TMPDIR", str(TEMPORARY))
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(INDUCTOR_CACHE))
+    Path(os.environ["TMPDIR"]).mkdir(parents=True, exist_ok=True)
+    tempfile.tempdir = None
+    torch.set_num_threads(threads)
+    if torch.cuda.is_available():
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+
+
+def cooldown_start(module: L.LightningModule, path: Path) -> dict:
+    saved = torch.load(path, map_location="cpu", weights_only=False)
+    module.on_load_checkpoint(saved)
+    module.load_state_dict(saved["state_dict"])
+    return saved["optimizer_states"][0]
+
+
+def cooldown_steps(per_epoch: int, fraction: float) -> int:
+    return max(1, round(per_epoch * fraction))
+
+
+def constant_schedule(
+    optimizer: torch.optim.Optimizer, warmup: int
 ) -> torch.optim.lr_scheduler.LRScheduler:
-    warmup = max(int(steps * warmup_fraction), 1)
-    return torch.optim.lr_scheduler.SequentialLR(
-        optimizer,
-        [
-            torch.optim.lr_scheduler.LinearLR(
-                optimizer, WARMUP_START, total_iters=warmup
-            ),
-            torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer, T_max=max(steps - warmup, 1)
-            ),
-        ],
-        milestones=[warmup],
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: min(1.0, (step + 1) / warmup)
+    )
+
+
+def linear_decay(
+    optimizer: torch.optim.Optimizer, steps: int
+) -> torch.optim.lr_scheduler.LRScheduler:
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: max(0.0, 1 - step / steps)
     )
 
 

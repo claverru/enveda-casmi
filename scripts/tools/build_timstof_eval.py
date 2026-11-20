@@ -49,24 +49,21 @@ class BuildCLI(CLISettings):
         "Build a test-like timsTOF evaluation set in the competition's test.parquet "
         "and sample_submission.csv format, with a molecule_id,smiles solution: the TIMS-Bench plasma and plant "
         "spike-in spectra whose structures train holds (all non-timsTOF, or also "
-        "timsTOF), and the enveda-np-examples molecules of the validation fold "
-        "(held out of that fold's checkpoints); test adducts only, at least 5 peaks, at "
+        "timsTOF), and the enveda-np-examples molecules of the role table's hold-out; "
+        "test adducts only, at least 5 peaks, at "
         "most 16 spectra per molecule, positive-mode m/z corrected for the electron mass "
         "as the hidden test is"
     )
 
-    config: Path = Field(description="Experiment YAML file, for the structure folds")
+    config: Path = Field(description="Experiment YAML file, for the role table")
     output: Path = Field(
         description="Directory to write test.parquet, solution.csv and molecules.parquet"
-    )
-    fold: int = Field(
-        default=0, description="Validation fold whose np-examples are held out"
     )
 
     def cli_cmd(self) -> None:
         config = load_config(self.config)
         frame = pl.concat(
-            [spike_ins(train_smiles()), natural_products(config, self.fold)],
+            [spike_ins(train_smiles()), natural_products(config)],
             how="vertical_relaxed",
         )
         frame = corrected(
@@ -177,10 +174,13 @@ def spike_ins(smiles: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def natural_products(config, fold: int) -> pl.DataFrame:
+def natural_products(config) -> pl.DataFrame:
+    from enveda_casmi.training.lightning import role_rows
+
+    held = role_rows(config)[2].select("structure")
     structures = pl.read_parquet(
-        config.structures_dir / STRUCTURES, columns=["structure", "split_hash", "mass"]
-    ).filter(pl.col("split_hash") % config.validation.fold_count == fold)
+        config.structures_dir / STRUCTURES, columns=["structure", "mass"]
+    ).join(held, on="structure")
     held = pl.read_parquet(config.structures_dir / LABELS).join(
         structures.select("structure", "mass"), on="structure"
     )
@@ -190,7 +190,7 @@ def natural_products(config, fold: int) -> pl.DataFrame:
         .collect()
         .join(held, on="normalized_smiles")
         .select(
-            source=pl.lit(f"{NATURAL}, fold {fold}"),
+            source=pl.lit(f"{NATURAL}, fold 0"),
             group=pl.lit("held out of the fold's training"),
             inchikey14="inchikey14",
             normalized_smiles="normalized_smiles",
@@ -208,13 +208,18 @@ def natural_products(config, fold: int) -> pl.DataFrame:
     )
 
 
+def ionized(frame: pl.DataFrame) -> pl.DataFrame:
+    return frame.with_columns(
+        ionization_mode=pl.when(pl.col("adduct").str.ends_with("+"))
+        .then(pl.lit("positive"))
+        .otherwise(pl.lit("negative"))
+    )
+
+
 def corrected(frame: pl.DataFrame) -> pl.DataFrame:
     positive = pl.col("adduct").str.ends_with("+")
     shift = pl.when(positive).then(ELECTRON_MASS).otherwise(0.0)
-    return frame.with_columns(
-        ionization_mode=pl.when(positive)
-        .then(pl.lit("positive"))
-        .otherwise(pl.lit("negative")),
+    return ionized(frame).with_columns(
         precursor_mz=pl.col("precursor_mz") - shift,
         ms2_mzs=pl.when(positive)
         .then(pl.col("ms2_mzs").list.eval(pl.element() - ELECTRON_MASS))

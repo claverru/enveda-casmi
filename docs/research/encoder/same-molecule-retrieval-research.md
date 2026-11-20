@@ -1,6 +1,6 @@
 # Same-molecule retrieval: what is known (research, 2026-11-11)
 
-Research note for the [retrieval-capacity study](../../ongoing/retrieval-capacity.md). It answers the user's open
+Research note for the [retrieval-capacity study](retrieval-capacity.md). It answers the user's open
 questions with local evidence first and literature second. It does not pick a design or set thresholds; de novo
 stays the focus. No scripts were run; local numbers come from repo docs and `outputs/training/probe-same-molecule-s*/summary.md`.
 
@@ -181,8 +181,8 @@ the negative-mode adducts should be far. A per-pair read of `retrieval.parquet` 
 | `onepool`: formula head on the pooled precursor feature | formula | rejected; the mixer summary carries formula information the mean lacks |
 | Same-molecule probe, pooled peak-token mean as the embedding | identity | hit@1 .793 against .862 for the precursor token |
 
-Sources: [Screen round 3](screen-round-3.md), [encoder screen](../../ongoing/encoder-screen.md),
-[novel bit misses](novel-bit-misses.md), [rankless night](../../ongoing/autoresearch/rankless-night.md).
+Sources: [Screen round 3](screen-round-3.md), [encoder screen](../../validation/runs/encoder-screen.md),
+[novel bit misses](novel-bit-misses.md), [rankless night](../../validation/runs/rankless-night.md).
 
 - **The decoder reads per-spectrum detail today.** It gets up to 128 assembled peak tokens from all spectra after
   one mixing layer, plus 64 bit tokens. `ft-nomix` showed the decoder needs the mixer [local].
@@ -221,7 +221,7 @@ construction. Whether a pooled identity embedding would also suit the prior is u
 - **Stage 1's space is compressed** (best foreign row .987). With `SHARPNESS` 40, that would make the kNN weights
   nearly flat. Ranking still works [local; inference].
 - **Stage 3 trains the encoder for the decoder too.** `ft-frozen-h` (stage-2 encoder frozen through stage 3): true
-  mass −.019, p̂ −.0061 ± .0032 ([width-512 night](../../ongoing/autoresearch/width-512-night.md)). A frozen
+  mass −.019, p̂ −.0061 ± .0032 ([width-512 night](../../validation/runs/width-512-night.md)). A frozen
   retrieval-only encoder beside the generator would give up that gain, unless it is a separate model [local].
 - **Training the retrieval space was the bit lever,** through knngrad and then the Tanimoto retrieval loss (precision
   .398 → .466) ([retrieval training](retrieval-training.md)). Any change to that space's objective is a change to

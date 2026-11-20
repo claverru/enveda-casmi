@@ -7,9 +7,9 @@ from enveda_casmi.modeling.attention import fused_kernels
 SAMPLE_STRIDE = 16
 CAPACITY = 16384
 MARGIN = 1 / 256
-BLOCK_QUERIES = 128
+BLOCK_QUERIES = 64
 BLOCK_ROWS = 64
-BLOCK_DEPTH = 32
+BLOCK_DEPTH = 64
 
 
 @triton.jit
@@ -28,8 +28,9 @@ def filtered_scores(
     BR: tl.constexpr,
     BK: tl.constexpr,
 ):
-    asked = tl.program_id(1) * BQ + tl.arange(0, BQ)
-    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    query_blocks = tl.cdiv(query_count, BQ)
+    asked = tl.program_id(0) % query_blocks * BQ + tl.arange(0, BQ)
+    rows = tl.program_id(0) // query_blocks * BR + tl.arange(0, BR)
     depth = tl.arange(0, BK)
     live_queries = asked < query_count
     live_rows = rows < row_count
@@ -70,7 +71,7 @@ def fused_top_scores(
     kept_scores = queries.new_full((count, CAPACITY), -torch.inf, dtype=torch.float32)
     kept_rows = queries.new_full((count, CAPACITY), len(bank), dtype=torch.int64)
     counts = queries.new_zeros(count, dtype=torch.int32)
-    grid = (triton.cdiv(len(bank), BLOCK_ROWS), triton.cdiv(count, BLOCK_QUERIES))
+    grid = (triton.cdiv(len(bank), BLOCK_ROWS) * triton.cdiv(count, BLOCK_QUERIES),)
     filtered_scores[grid](
         queries.contiguous(),
         bank,

@@ -1,7 +1,7 @@
 # Encoder pretraining alternatives to donor-peak ELECTRA
 
 **Status, 2026-11-08.** Research only. No option here has been built or run. The current stage-1 task and its results
-are in [Encoder pretraining on GeMS](../../ongoing/encoder-pretraining.md). The first task survey (masked m/z,
+are in [Encoder pretraining on GeMS](../../validation/runs/encoder-pretraining.md). The first task survey (masked m/z,
 data2vec, fake peaks, contrastive, retention order, precursor prediction, self-training) and its comparison protocol
 are in [Encoder pretraining objectives](pretraining-objectives.md). This document does not repeat them.
 
@@ -333,7 +333,7 @@ whether an external embedding target helps the query at all, before option 3's c
 ahead by at least 2 standard errors.
 
 **Risks.** The DreaMS embedding was not supervised on structure, and DreaMS as a fine-tuned encoder never beat ours
-([backlog](../../backlog/untried-ideas.md#representation)). A level result is the expected outcome; it is a probe,
+([closed ideas](../../backlog/closed-ideas.md#encoder)). A level result is the expected outcome; it is a probe,
 not a bet.
 
 **Rules.** DreaMS and GeMS are MIT.

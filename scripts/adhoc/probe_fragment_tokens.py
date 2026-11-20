@@ -89,6 +89,11 @@ class TokenOptions(BaseModel):
         description="Folder of simulate_fragment_spectra.py; with --negatives from "
         "mine_pool_isomers.py the molecules are simulated pool structures",
     )
+    candidates: Path | None = Field(
+        default=None,
+        description="Parquet of fold-0 validation candidates (structure, library, "
+        "key, smiles), instead of --tables and --unified",
+    )
     workers: int = Field(default=4, description="Fragmenting processes")
 
 
@@ -217,6 +222,22 @@ def training_molecules(args, config, structures: pl.DataFrame):
         ]
         names.append((structure, library))
         candidates.append((part["key"].to_list(), texts))
+    return dataset, names, candidates
+
+
+def listed_molecules(args, config):
+    from enveda_casmi.training.lightning import fold_rows
+
+    _, validation, _ = fold_rows(config, 0)
+    dataset = MoleculeDataset(validation, config, training=False)
+    names, candidates = [], []
+    for (structure, library), part in (
+        pl.read_parquet(args.candidates)
+        .unique(["structure", "library", "key"], maintain_order=True)
+        .group_by("structure", "library", maintain_order=True)
+    ):
+        names.append((int(structure), library))
+        candidates.append((part["key"].to_list(), part["smiles"].to_list()))
     return dataset, names, candidates
 
 
@@ -359,6 +380,8 @@ def main() -> None:
         dataset, names, candidates = training_molecules(args, config, structures)
     elif args.evaluation is not None:
         dataset, names, candidates = evaluation_molecules(args, config, structures)
+    elif args.candidates is not None:
+        dataset, names, candidates = listed_molecules(args, config)
     else:
         dataset, names, candidates = validation_molecules(args, config, structures)
     groups = {
@@ -367,6 +390,14 @@ def main() -> None:
             zip(dataset.group_structures, dataset.group_libraries, strict=True)
         )
     }
+    if args.candidates is not None:
+        kept = [index for index, name in enumerate(names) if name in groups]
+        print(
+            f"listed molecules outside the dataset: {len(names) - len(kept)}",
+            flush=True,
+        )
+        names = [names[index] for index in kept]
+        candidates = [candidates[index] for index in kept]
     count = len(names)
     peaks = np.zeros((count, TOKENS, len(PEAK_FEATURES)), dtype=np.float16)
     mask = np.zeros((count, TOKENS), dtype=bool)

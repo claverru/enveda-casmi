@@ -19,7 +19,7 @@ from enveda_casmi.modeling.memory import (
     without_structures,
 )
 from enveda_casmi.modeling.model import MoleculeModel
-from enveda_casmi.training.lightning import bank_rows, fold_rows
+from enveda_casmi.training.lightning import bank_rows, role_rows
 
 MODEL = "model.pt"
 CONFIG = "config.yaml"
@@ -44,8 +44,8 @@ class RefreshCLI(CLISettings):
     bundle: Path = Field(description="Bundle directory to update")
     evaluation: bool = Field(
         default=False,
-        description="Hold out the validation fold's enveda-np-examples structures, "
-        "for scoring on the timsTOF evaluation set",
+        description="Hold out the role table's hold-out structures, for scoring "
+        "held-out replays",
     )
 
     def cli_cmd(self) -> None:
@@ -70,10 +70,7 @@ class RefreshCLI(CLISettings):
         model.to(torch.device("cuda")).eval()
         held = pl.DataFrame(schema={"structure": pl.Int32})
         if self.evaluation:
-            settings = {"validation": {"held_out": 1, "molecules": 1}}
-            _, _, held = fold_rows(
-                load_config(self.bundle / CONFIG, overrides=settings), 0
-            )
+            _, _, held = role_rows(config)
         dataset = MoleculeDataset(bank_rows(config, held), config, training=False)
         with torch.inference_mode():
             refresh_memory(model.encoder, dataset)

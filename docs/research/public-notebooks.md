@@ -132,3 +132,30 @@ Checked in `scripts/pipeline/predict.py`, `src/enveda_casmi/inference/retrieval.
 
 Before tuning any of these on simulations, one board score of the current bundle would calibrate the .23-.34
 estimate against the public .465 base; that needs the pool dataset and is the user's call.
+
+## heliosli .494 ("new public dataset", read 2026-11-16)
+
+Source: `outputs/analysis/public-notebooks-2026-11-16/heliosli_casmi26-0-494-new-public-dataset/` (Kaggle CLI pull).
+It is the .489 notebook with its private datasets now public (`heliosli/casmi26-rr-v3`, `-denovo-v3`, `-frigid-e1`,
+`-joint-ranker`, `-pxv2-deploy`, `-rt-np`) and one new stage, M5. Licences are not checked; ideas only.
+
+- **M5, rank-1 challenge judge** (cell 27). For each list, in order of a list-confidence gate `p1` (an L2 logistic over
+  the list's own views; its lowest 30% of lists have a right rank 1 22% of the time against about 56% for the rest),
+  rank 1 is compared with each candidate at ranks 2..K:
+  - ICEBERG fullT predicts every candidate at every test spectrum;
+  - structure records (MAGMa depth 4 plus 1-2 bond cuts) become evidence units;
+  - five M3 fold models give z(c), the preference for c over rank 1.
+  - J2 (11-13) replaces z with a multi-evidence utility difference: M3 z, base rank, PubChem popularity and sources,
+    NP flags, COCONUT collections, NP-likeness, functional groups × measured adducts.
+  - Mode `swap`: the challenger becomes rank 1 and the old rank 1 rank 2 when z exceeds the stratum's tau (3.38 for
+    low-confidence and confident lists, 5.0 on natural-product lists).
+  - It was validated on drug-like timsTOF lists only, so lists whose rank 1 is in its NP table are gated.
+- **Before M5, kept from .489:** the cvjoint rank-1 re-judge (LightGBM over fold-safe FPNet, channel score, an RT
+  model and NP membership on all PubChem isomers of the rank-1 formula; margin ≥ 2.66 swaps, ≥ .58 inserts at rank 2;
+  in-domain top 1 .461 against .324) and the FRIGID rank-2 insert.
+- **Board probing:** a `m5d1` mode writes methane at the rank 1 of the lists the swap would change (or the whole
+  submission). The taus carry notes such as "11-10 S1: 0.495", so they were fitted on the public board, and part of
+  .489 → .494 may be public-split fit.
+- **For us:** the same lever as our class-2 loss (rank 1 against same-formula isomers inside the top 25,
+  [class-2 board gap](review/2026-11-16-class2-board-gap.md)), done as a gated pairwise judge with forward-model
+  evidence per candidate rather than one listwise logit.

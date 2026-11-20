@@ -2,7 +2,7 @@
 
 **Status, 2026-11-08.** The vocabulary and coverage measurements stand; the diagnosis and mechanisms do not. M1 ran as
 `pretrain-short-jointh-rollout` (level) and `-rollout5` (worse), M2 as `-rrwp` (level, no ring gain) and M3 as
-`-absorbing` (worse). The [decoder night](../../ongoing/autoresearch/decoder-night.md) concluded that the ring excess
+`-absorbing` (worse). The [decoder night](../../validation/runs/decoder-night.md) concluded that the ring excess
 is the decoder's formula-conditioned prior, not exposure bias: the formula-only decoder already makes 74% large rings,
 and another molecule's fingerprint leaves the ring shares unchanged.
 

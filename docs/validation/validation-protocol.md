@@ -3,30 +3,23 @@
 - **Folds.** A structure's fold is the first four bytes of the SHA-256 of its metric key modulo
   `validation.fold_count`. All spectra of a structure share a fold across libraries, and the
   assignment does not depend on row order or on the Python, NumPy or Polars version.
-- **Held-out spectra.** The fold's spectra from `validation.libraries` with a test adduct and a
-  precursor error within `spectra.max_precursor_error_ppm`, computed from `neutral_mass` and the
-  structure's mass because the raw `precursor_error_ppm` is a proton off on formate rows. Other
-  libraries stay out of
-  validation; `enveda-180` and MSnLib would dominate it with chemistry and instruments unlike
-  the test set. Peak-count filtering applies to training only.
-- **Pseudo-molecules.** One per structure and library, approximating a test molecule that was
-  measured several times. Spectra are drawn at the training set size, median 3 and at most 16,
-  fixed per pseudo-molecule, to match the test.
-- **Held-out set.** Every `enveda-np-examples` pseudo-molecule in the fold, the closest match to the
-  test set, then a seeded random sample of the others up to `validation.held_out` (2,048), in
-  that order (`fold_rows` in `training/lightning.py`). Training anti-joins every held-out
-  structure; the rest of the fold trains.
-- **Validated sample.** The first `validation.molecules` of the held-out set (512 in fine-tunes,
-  503 listed rows; 2,048 in encoder-only screens and re-validations, 2,008 rows), because
-  generation is much slower than a forward pass. Smaller samples are nested in larger ones, so a
-  re-validation at 2,048 scores exactly the held-out set and nothing the run trained on.
-  `validation.molecules` above `validation.held_out` is refused, and
-  `scripts/adhoc/validate_checkpoint.py` refuses a checkpoint that held out fewer molecules than
-  requested (a checkpoint without `held_out` held out its `molecules`). Since 2026-11-09 the 503
-  and 2,008 sets are unchanged and fine-tunes train on the screens' training set (260,550
-  structures); before it, fine-tunes trained on the 1,536 molecules of the 2,048 outside their 512, so
-  re-validations of those checkpoints at 2,048 are contaminated
-  ([code review](../research/review/2026-11-09-code-and-direction.md#11-re-validation-scores-trained-molecules-high)).
+- **Roles (from 2026-11-20).** One role table, `data/prepared/roles-v1-b3578b55c159/roles.parquet` (built by
+  `scripts.tools.build_roles`, read by `role_rows` and `role_table` in `training/lightning.py`), assigns every
+  structure: hold-out is hash fold 0 whole plus the Multiplex replay molecules, training is the rest; the 4 hold-out
+  structures sharing an InChIKey first block with training moved to training, so no structure, metric key or first
+  block is in both. Rule, slices and per-training use: [data splits](../ongoing/data-splits.md). The old seeded
+  2,048-molecule draw (`fold_rows`, `validation.folds`, `validation.libraries`, `validation.held_out`) is gone.
+- **Training rows.** Training-role spectra with a known adduct, a precursor error within
+  `spectra.max_precursor_error_ppm` (computed from `neutral_mass` and the structure's mass, because the raw
+  `precursor_error_ppm` is a proton off on formate rows) and at least `spectra.min_peaks` peaks, duplicates of the
+  same structure's peaks removed.
+- **Read fold.** Hold-out inner fold 0 ((split_hash // 5) % 5), labelled structures only, with the 332 timsTOF
+  held-out and the 59 natural products placed in it: 11,187 structures, ordered `enveda-np-examples` first, then
+  non-`enveda-180`, then the rest, by a hash. Every library reads; slices decide.
+- **Validated sample.** The first `validation.molecules` structures of the read order, their test-adduct spectra
+  within `generation.mass_tolerance_ppm`; smaller samples are nested in larger ones. Pseudo-molecules stay one per
+  structure and library, spectra drawn at the training set size (median 3, at most 16). Reads before 2026-11-20
+  used the old draw and are not comparable with reads on the read fold.
 
 ## Scores
 
@@ -58,22 +51,31 @@ validation structures while it may see Class 1 test structures. The class mix is
 
 Calibrating this against the public leaderboard is still to do.
 
+## Accepting a change
+
+From 2026-11-16 (user): a change that improves its decision metric is kept. There are no invented go bars, such as
+"baseline + 1.5 SE", for a single run: a consistent positive point estimate on the decision metric across its
+groups (all, novel, relatives) counts as an improvement. A change is rejected only when the decision metric falls,
+or when another metric the decision depends on falls clearly. A trade-off between two such metrics (found@16 up,
+p̂ down) is settled by measuring at the shipping condition (64 de novo samples, then the submitted ranking), not
+by a bar.
+
 ## Noise
 
 - `val/found` on 503 molecules has a standard deviation near .7 points at 2.5%, so small gaps are noise
-  ([corrected-validation notes](../ongoing/autoresearch/corrected-validation.md#notes)).
+  ([corrected-validation notes](runs/corrected-validation.md#notes)).
 - Rerunning `dropout-e5`'s validation with other sampling seeds found 9 molecules against 21 at training validation
   with the same weights, so found varies far more between sampling seeds than between molecules alone.
 - One seed on 512 molecules: about ±.015 MRR between identical runs and about ±.02 between consecutive validation
   epochs, so MRR differences under about .01 are reported as level
-  ([fine-tuning night](../ongoing/autoresearch/finetuning-night.md)).
+  ([fine-tuning night](runs/finetuning-night.md)).
 
 ## History
 
 ### Validation changed on 2026-11-02
 
 Metrics from later runs are not comparable with the
-[early iterations](../ongoing/autoresearch/early-iterations.md). `fold_rows` now computes the
+[early iterations](runs/early-iterations.md). `fold_rows` (removed 2026-11-20; `role_rows` keeps the rule) computed the
 precursor error itself, keeping 53,986 more rows and all formate spectra. Validation spectra are
 drawn at the training set size instead of the first 16, and training drops exact repeats of a
 structure's top 100 peaks. `just novelty` lists the 15,473 of 268,643

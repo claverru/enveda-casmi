@@ -2,7 +2,7 @@
 
 **Status, 2026-11-08.** Overtaken. Ideas 1 (`hard-isomer`) and 2 (`hard-detach`) were dropped when
 `clean-fade2k3-knngrad-e5` removed the contrast, and the prediction that a heavier contrast lowers precision stopped
-`hardrivals-w01` at launch ([rankless night](../../ongoing/autoresearch/rankless-night.md)). Validation gained recall,
+`hardrivals-w01` at launch ([rankless night](../../validation/runs/rankless-night.md)). Validation gained recall,
 rare-bit recall and true and false token strengths instead of the metrics in idea 3.
 
 Analysis of 2026-11-06 from `outputs/training/clean-fade2k3-{e5,norank-e5,contrast2-e5,hardrivals-e5}/fold-0/metrics/metrics.csv`

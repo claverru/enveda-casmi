@@ -4,7 +4,7 @@ An independent proposal for the one change that moves class 2 most, after submis
 public .329) against the best public notebook (.488) and the top team (.540). Read-only on docs, code and saved
 tables, plus two CPU probes on saved candidate tables; nothing trained, nothing submitted. Code revision `2227ec1`
 plus working changes. Context: [gap to the top](2026-11-12-gap-to-top.md),
-[failure analysis](2026-11-12-failure-analysis.md), [ranking levers](../../ongoing/ranking-levers.md),
+[failure analysis](2026-11-12-failure-analysis.md), [ranking levers](../encoder/analogue-channel.md#two-regime-scorer-with-analogue-features-2026-11-12),
 [stage-4 ranker](../encoder/stage4-ranker.md). Tags: **[local]** measured here, **[est.]** my estimate, **[lit.]**
 literature as recorded in our docs.
 
@@ -182,7 +182,7 @@ feature (the scorer was not trained on fold 0).
 | **Ring systems:** two cuts cannot open two rings; polycyclic natural products explain few peaks (truth share .525 against .417 for others) | Gain concentrated in acyclic and glycosidic rows | Unmatched peaks stay as tokens with their neutral loss; a third cut restricted to ring bonds if the first experiment shows the pattern |
 | **Regio-isomers with identical fragment sets** (18 of 20 timsTOF-set failures are bile acid, isoflavone and anthraquinone regio-isomers) | No gain on those rows | Only intensities can separate them; this is the ceiling, shared by the forward models |
 | **Chemistry shift:** two thirds of training molecules are synthetic | Validation gain on `gnps` and `riken` rows below `enveda-180` rows | Library weighting; read natural-product rows separately |
-| **Rank-1 damage in class 1** | timsTOF set or visible test drops | Matched regime untouched; the decision rule of [ranking levers](../../ongoing/ranking-levers.md#decision-rule) |
+| **Rank-1 damage in class 1** | timsTOF set or visible test drops | Matched regime untouched; the decision rule of [ranking levers](../encoder/analogue-channel.md#two-regime-scorer-with-analogue-features-2026-11-12) |
 | **CPU cost of fragmenting** | — | Section 5; cached per structure |
 
 ## 3. Expected gain

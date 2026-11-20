@@ -1,7 +1,7 @@
 # Part 2: new cross-process optimisations, 2026-11-10
 
 Status: implemented on 2026-11-10; what was kept, rejected and measured is in
-[Training speed](../../../ongoing/training-speed.md#optimisation-pass-2026-11-10). The estimates below are the
+[Training speed](../../../engineering/training-speed.md#optimisation-pass-2026-11-10). The estimates below are the
 proposal's. Part 2 of the optimisation review covers speed changes that exist nowhere in
 the code yet and reach several processes at once. It complements [Part 1](transfers.md), which carries fixes from one
 process to the others, and uses Part 1's labels and exactness terms. Items are numbered after Part 1's and in ranked
@@ -170,7 +170,7 @@ The candidates that did not survive are [below](#not-worth-it).
 ## 18. fp16 autocast on pre-Ampere Kaggle GPUs
 
 - **Source:** the [generation audit](../../evaluation/generation-audit.md) (B6) and the
-  [tooling backlog](../../../backlog/untried-ideas.md#tooling). Prediction runs bf16 autocast
+  [closed tooling ideas](../../../backlog/closed-ideas.md#validation-and-tooling). Prediction runs bf16 autocast
   (`scripts/pipeline/predict.py:79`), and neither the T4 (sm75) nor the P100 (sm60) has bf16 tensor cores. It has not
   been measured. This item adds the other code the dtype reaches.
 - **Couplings:**

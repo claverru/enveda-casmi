@@ -1,0 +1,42 @@
+import numpy as np
+
+from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.inference.generation import (
+    Collector,
+    Generation,
+    GraphReader,
+    sample_chunks,
+    sample_graphs,
+)
+from enveda_casmi.modeling.tokens import SpectrumTokens
+from enveda_casmi.modular.formulas import FormulaList
+
+
+def sample_structures(
+    model,
+    tokens: SpectrumTokens,
+    lists: list[FormulaList],
+    samples: int,
+    config: ExperimentConfig,
+    random: np.random.Generator,
+) -> list[Generation]:
+    collectors = [Collector(item.formulas, config) for item in lists]
+    drawn = [
+        (index, item.draw(samples, random))
+        for index, item in enumerate(lists)
+        if len(item.formulas)
+    ]
+    reader = GraphReader(collectors, config.fingerprint)
+    if drawn:
+        formulas = np.concatenate([part for _, part in drawn])
+        owners = np.concatenate([np.full(len(part), index) for index, part in drawn])
+        sizes = formulas[:, 1:].sum(axis=1)
+        order = np.argsort(sizes, kind="stable")
+        for chosen in sample_chunks(sizes[order], config.generation.sample_batch):
+            chosen = order[chosen]
+            sample_graphs(
+                model, tokens, reader.recorders, owners[chosen], formulas[chosen]
+            )
+            reader.submit()
+    reader.drain()
+    return [collector.result() for collector in collectors]

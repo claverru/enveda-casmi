@@ -1,0 +1,410 @@
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+from enveda_casmi.glacier.training import ADDUCT_POSITIONS, INSTRUMENT_IDS
+
+BITS = 4096
+PACKED = BITS // 8
+TOP_BITS = 64
+ENCODER_TOKENS = 128
+ENCODER_WIDTH = 512
+RAW_SPECTRA = 4
+RAW_PEAKS_EACH = 32
+RAW_PEAKS = RAW_SPECTRA * RAW_PEAKS_EACH
+CONDITIONS = 3
+ENERGIES = (20.0, 40.0)
+PREDICTED_EACH = 16
+PREDICTED_PEAKS = PREDICTED_EACH * len(ENERGIES)
+REFERENCE_SPECTRA = len(ENERGIES)
+MEASURED_SPECTRA = 1
+GLACIER_ADDUCTS = tuple(ADDUCT_POSITIONS)
+INSTRUMENTS = tuple(INSTRUMENT_IDS)
+CONDITION_CLASSES = len(GLACIER_ADDUCTS) * len(INSTRUMENTS)
+CONDITION_FEATURES = len(GLACIER_ADDUCTS) + 1 + len(INSTRUMENTS) + 6
+MATCH_TOLERANCE = 0.01
+MATCH_PEAKS = 256
+PRIORS = (
+    "coconut",
+    "log_cid",
+    "substances",
+    "articles",
+    "chebi",
+    "pubchemlite",
+    "annotations",
+    "bank",
+)
+SCALARS = (
+    "in_spectral",
+    "spectral_score",
+    "spectral_reciprocal",
+    "fingerprint_reciprocal",
+    "in_novo",
+    "novo_share",
+    "novo_reciprocal",
+    "mass_error",
+    "formula_match",
+    "neighbour",
+)
+ABSENT_PRIORS = (0.0, 9.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+PRIOR_SCALE = np.array([1.0, 10.0, 10.0, 10.0, 1.0, 1.0, 10.0, 1.0], np.float32)
+MASS_ERROR_RANGE = 10.0
+EXACTNESS_FLOOR = 0.001
+MATCHED_SHARE = 0.3
+MATCHED_MINIMUM = 4
+STRUCTURES_DIR = Path("outputs/bundles/gate-512-b3-gated-full")
+MEMBERS = Path("data/prepared/database-members-v1/members.parquet")
+POLARITIES = 2
+WORLDS = ("class 1", "class 2", "class 3")
+BIT_WORLDS = (0, 1, 1)
+CLASS_WEIGHTS = (0.17, 0.45, 0.38)
+EXTRA_SPLIT = "multiplex"
+EXTRA_WORLD = 1
+TRAINING_SPLITS = ("train", EXTRA_SPLIT)
+GUESSES = 25
+DEPTH_LISTED = 100
+OVERFETCH = 1.5
+HARD_LIST = 64
+HARD_NEAREST = 31
+ANALOGUES = 8
+ANALOGUE_HARD = 8
+ANALOGUE_BANDS = 6
+TOP_SPECTRAL = 5
+ROLL_SIMILARITY = 0.7
+EXACT_COPY_SHARE = 0.15
+
+MOLECULES = "molecules.parquet"
+STRUCTURES = "structures.parquet"
+FINGERPRINTS = "fingerprints.npy"
+REFERENCE = "reference.npy"
+PARTNERS = "partners.npy"
+RAW_MZ = "raw_mz.npy"
+RAW_HEIGHT = "raw_height.npy"
+RAW_RANK = "raw_rank.npy"
+RAW_SLOT = "raw_slot.npy"
+RAW_CLASS = "raw_class.npy"
+MATCH_MZ = "match_mz.npy"
+MATCH_HEIGHT = "match_height.npy"
+MATCH_CLASS = "match_class.npy"
+CONDITION_SLOTS = "condition_slots.npy"
+CONDITION_VECTOR = "condition_vector.npy"
+PAIR_ROWS = "pair_rows.npy"
+PREDICTED_MZ = "predicted_mz.npy"
+PREDICTED_HEIGHT = "predicted_height.npy"
+PREDICTED_DIR = "predicted"
+FORWARD_DIRS = {"glacier": PREDICTED_DIR, "iceberg": "predicted-iceberg"}
+FORWARD_SOURCES = tuple(FORWARD_DIRS)
+PACKS = "packs"
+PEAK_TOKENS = "peaks.npy"
+PEAK_COUNTS = "peak_counts.npy"
+PROBABILITIES = "probabilities.npy"
+BIT_EMBEDDING = "bit-embedding.npz"
+TOP_FORMULAS = "top_formulas.npy"
+MEMORY_OWNERS = "memory_owners.npy"
+ANALOGUE_BITS = "analogue_bits.npy"
+ANALOGUE_NUMBERS = "analogue_numbers.npy"
+ANALOGUE_PROGRESS = "analogue_progress.npy"
+REFERENCE_DIR = "reference"
+REFERENCE_MZ = "reference_mz.npy"
+REFERENCE_HEIGHT = "reference_height.npy"
+REFERENCE_INSTRUMENT = "reference_instrument.npy"
+OWN_ROWS = "own_rows.npy"
+
+
+def candidate_file(world: int) -> str:
+    return f"candidates-class{world + 1}.parquet"
+
+
+def spectral_file(world: int) -> str:
+    return f"spectral-class{world + 1}.parquet"
+
+
+def fingerprint_file(world: int) -> str:
+    return f"fingerprint-class{world + 1}.parquet"
+
+
+def novo_file(masked: bool, split: str) -> str:
+    return f"novo-{'masked' if masked else 'class1'}-{split}.parquet"
+
+
+def novo_files(pack: Path, masked: bool) -> list[Path]:
+    return sorted(pack.glob(f"novo-{'masked' if masked else 'class1'}-*.parquet"))
+
+
+def pack_directory(root: Path, name: str) -> Path:
+    return root / PACKS / name
+
+
+def condition_class(adduct: int, instrument: int) -> int:
+    return adduct * len(INSTRUMENTS) + instrument
+
+
+def check_analogues(pack: Path, molecules: int) -> None:
+    progress = pack / ANALOGUE_PROGRESS
+    done = int(np.load(progress)) if progress.exists() else 0
+    if done != molecules:
+        raise ValueError(
+            f"{pack} analogues cover {done} of {molecules} molecules; "
+            "finish the analogues stage"
+        )
+
+
+def referenced(polarity: np.ndarray, own: np.ndarray) -> np.ndarray:
+    sides = (polarity[:, None] >> np.arange(POLARITIES)) & 1
+    return ((own >= 0) & (sides == 1)).any(axis=1)
+
+
+def unlabelled_truths(frame: pl.DataFrame, molecules: np.ndarray) -> pl.DataFrame:
+    cleared = pl.col("truth") & pl.col("molecule").is_in(molecules.tolist())
+    removed = frame.filter(cleared & (pl.col("spectral_rank") >= 0)).select(
+        "molecule", removed=pl.col("spectral_rank")
+    )
+    return (
+        frame.join(removed, on="molecule", how="left", maintain_order="left")
+        .with_columns(
+            spectral_rank=pl.when(cleared)
+            .then(-1)
+            .when(
+                (pl.col("spectral_rank") > pl.col("removed"))
+                & pl.col("removed").is_not_null()
+            )
+            .then(pl.col("spectral_rank") - 1)
+            .otherwise(pl.col("spectral_rank")),
+            spectral_score=pl.when(cleared)
+            .then(0.0)
+            .otherwise(pl.col("spectral_score")),
+            bank=pl.col("bank") & ~cleared,
+        )
+        .drop("removed")
+    )
+
+
+def unreferenced_molecules(own_rows: np.ndarray, slots: np.ndarray) -> np.ndarray:
+    valid = slots[..., 0] >= 0
+    classes = np.where(valid, slots[..., 0] * len(INSTRUMENTS) + slots[..., 1], 0)
+    own = np.take_along_axis(own_rows, classes.astype(np.int64), axis=1)
+    return np.flatnonzero(~((own >= 0) & valid).any(axis=1))
+
+
+class Lists:
+    def __init__(
+        self,
+        pack: Path,
+        world: int,
+        molecules: int,
+        depth: int,
+        analogues: bool = False,
+        margin: bool = False,
+        unreferenced: np.ndarray | None = None,
+    ):
+        frame = pl.read_parquet(pack / candidate_file(world))
+        if unreferenced is not None:
+            frame = unlabelled_truths(frame, unreferenced)
+        frame = frame.filter(
+            ((pl.col("fingerprint_rank") >= 0) & (pl.col("fingerprint_rank") < depth))
+            | (pl.col("spectral_rank") >= 0)
+            | (pl.col("novo_rank") >= 0)
+        )
+        owners = frame["molecule"].to_numpy()
+        self.starts = np.searchsorted(owners, np.arange(molecules + 1))
+        self.sids = frame["sid"].to_numpy()
+        self.truth = frame["truth"].to_numpy()
+        self.novo = frame["novo"].to_numpy()
+        special = (
+            (frame["spectral_rank"] >= 0) | (frame["novo_rank"] >= 0) | frame["truth"]
+        ).to_numpy()
+        spectral = frame["spectral_rank"].to_numpy().astype(np.float32)
+        fingerprint = frame["fingerprint_rank"].to_numpy().astype(np.float32)
+        novo_rank = frame["novo_rank"].to_numpy().astype(np.float32)
+        self.scalars = np.stack(
+            [
+                spectral >= 0,
+                frame["spectral_score"].to_numpy(),
+                np.where(spectral >= 0, 1 / np.maximum(spectral + 1, 1), 0.0),
+                np.where(
+                    (fingerprint >= 0) & (fingerprint < depth),
+                    1 / np.maximum(fingerprint + 1, 1),
+                    0.0,
+                ),
+                novo_rank >= 0,
+                frame["novo_share"].to_numpy(),
+                np.where(novo_rank >= 0, 1 / np.maximum(novo_rank + 1, 1), 0.0),
+                np.minimum(frame["mass_error"].to_numpy() / MASS_ERROR_RANGE, 1.0),
+                frame["formula_match"].to_numpy(),
+                frame["neighbour"].to_numpy(),
+            ],
+            axis=1,
+        ).astype(np.float32)
+        if margin:
+            score = np.minimum(frame["spectral_score"].to_numpy(), 1.0)
+            listed = spectral >= 0
+            exact = np.where(listed, -np.log10(1 - score + EXACTNESS_FLOOR) / 3, 0.0)
+            ranked = frame.select(
+                "molecule",
+                score=pl.when(pl.col("spectral_rank") >= 0).then(
+                    pl.col("spectral_score").clip(upper_bound=1.0)
+                ),
+            )
+            leaders = ranked.group_by("molecule").agg(
+                first=pl.col("score").max(),
+                second=pl.col("score").top_k(2).min(),
+                count=pl.col("score").count(),
+            )
+            joined = ranked.join(
+                leaders, on="molecule", how="left", maintain_order="left"
+            )
+            first = joined["first"].fill_null(0.0).to_numpy()
+            second = np.where(
+                joined["count"].fill_null(0).to_numpy() > 1,
+                joined["second"].fill_null(0.0).to_numpy(),
+                0.0,
+            )
+            other = np.where(score >= first, second, first)
+            gap = np.where(listed, score - other, 0.0)
+            self.scalars = np.concatenate(
+                [self.scalars, np.stack([exact, gap], axis=1).astype(np.float32)],
+                axis=1,
+            )
+        self.bernoulli = frame["bernoulli"].to_numpy()
+        self.bank = frame["bank"].to_numpy()
+        if analogues:
+            self.analogue = frame["analogue"].to_numpy()
+        self.masked = frame["prior_masked"].to_numpy()
+        self.special = special
+        self.special_counts = np.bincount(
+            owners, weights=special, minlength=molecules
+        ).astype(np.int64)
+
+    def span(self, molecule: int) -> slice:
+        return slice(self.starts[molecule], self.starts[molecule + 1])
+
+    def sizes(self) -> np.ndarray:
+        return np.diff(self.starts)
+
+
+class Cache:
+    def __init__(
+        self,
+        root: Path,
+        pack: Path,
+        depth: int,
+        exclude: tuple[str, ...] = (),
+        analogues: bool = False,
+        margin: bool = False,
+        own_reference: bool = False,
+        reference_peaks: bool = False,
+        forward_models: tuple[str, ...] = ("glacier",),
+    ):
+        if reference_peaks and tuple(forward_models) != ("glacier",):
+            raise ValueError("reference_peaks needs GLACIER peaks alone")
+        self.forward_models = tuple(forward_models)
+        self.root = root
+        self.analogues = analogues
+        self.own_reference = own_reference
+        self.reference_peaks = reference_peaks
+        self.pack = pack
+        self.depth = depth
+        self.exclude = tuple(exclude)
+        self.molecules = pl.read_parquet(root / MOLECULES)
+        self.size = self.molecules.height
+        if analogues or own_reference:
+            check_analogues(pack, self.size)
+        self.structures = pl.read_parquet(root / STRUCTURES)
+        self.partners = np.load(root / PARTNERS)
+        self.counts = None if "encoder" in self.exclude else np.load(pack / PEAK_COUNTS)
+        self.reference = np.load(root / REFERENCE)
+        self.slots = np.load(root / CONDITION_SLOTS)
+        self.vectors = np.load(root / CONDITION_VECTOR)
+        self.slots_valid = (self.slots[..., 0] >= 0).sum(axis=1)
+        self.structure_of = self.molecules["structure"].to_numpy()
+        self.labelled = self.structures["labelled"].to_numpy()
+        self.own_rows = np.load(root / REFERENCE_DIR / OWN_ROWS)
+        self.polarity = self.molecules["polarity"].to_numpy()
+        self.formulas = self.structures["formula"].to_numpy()
+        self.has_reference = referenced(self.polarity, np.where(self.reference, 1, -1))
+        self.priors = (
+            self.structures.select(
+                [pl.col(name).fill_null(0.0) for name in PRIORS[:-1]]
+            )
+            .to_numpy()
+            .astype(np.float32)
+        )
+        self.masses = self.structures["mass"].to_numpy()
+        self.documentation = self.priors[:, [0, 2, 3, 4, 5, 6]].sum(axis=1)
+        missing = unreferenced_molecules(self.own_rows, self.slots)
+        self.same_adduct = ~np.isin(np.arange(self.size), missing)
+        unreferenced = missing if reference_peaks else None
+        self.lists = [
+            Lists(
+                pack,
+                world,
+                self.size,
+                depth,
+                analogues,
+                margin,
+                unreferenced if world == 0 else None,
+            )
+            for world in range(len(WORLDS))
+        ]
+        self.opened = False
+
+    def open(self) -> None:
+        if not self.opened:
+            root, pack = self.root, self.pack
+            if "encoder" not in self.exclude:
+                self.peaks = np.load(pack / PEAK_TOKENS, mmap_mode="r")
+            self.probabilities = np.load(pack / PROBABILITIES, mmap_mode="r")
+            self.fingerprints = np.load(root / FINGERPRINTS, mmap_mode="r")
+            self.raw_mz = np.load(root / RAW_MZ, mmap_mode="r")
+            self.raw_height = np.load(root / RAW_HEIGHT, mmap_mode="r")
+            self.raw_rank = np.load(root / RAW_RANK, mmap_mode="r")
+            self.raw_slot = np.load(root / RAW_SLOT, mmap_mode="r")
+            self.raw_class = np.load(root / RAW_CLASS, mmap_mode="r")
+            self.match_mz = np.load(root / MATCH_MZ, mmap_mode="r")
+            self.match_height = np.load(root / MATCH_HEIGHT, mmap_mode="r")
+            self.match_class = np.load(root / MATCH_CLASS, mmap_mode="r")
+            if "predicted" not in self.exclude:
+                self.forward = [
+                    tuple(
+                        np.load(root / FORWARD_DIRS[name] / part, mmap_mode="r")
+                        for part in (PAIR_ROWS, PREDICTED_MZ, PREDICTED_HEIGHT)
+                    )
+                    for name in self.forward_models
+                ]
+                self.pair_rows, self.predicted_mz, self.predicted_height = self.forward[
+                    0
+                ]
+            if self.reference_peaks:
+                folder = root / REFERENCE_DIR
+                self.reference_rows = np.load(folder / PAIR_ROWS, mmap_mode="r")
+                self.reference_mz = np.load(folder / REFERENCE_MZ, mmap_mode="r")
+                self.reference_height = np.load(
+                    folder / REFERENCE_HEIGHT, mmap_mode="r"
+                )
+                self.reference_instrument = np.load(
+                    folder / REFERENCE_INSTRUMENT, mmap_mode="r"
+                )
+            if self.analogues or self.own_reference:
+                self.analogue_bits = np.load(pack / ANALOGUE_BITS, mmap_mode="r")
+                self.analogue_numbers = np.load(pack / ANALOGUE_NUMBERS, mmap_mode="r")
+            self.opened = True
+
+    def split(self, name: str) -> np.ndarray:
+        return np.flatnonzero((self.molecules["split"] == name).to_numpy())
+
+    def eligible(self, world: int, molecules: np.ndarray) -> np.ndarray:
+        lists = self.lists[world]
+        found = lists.sizes()[molecules] > 0
+        if world == 0:
+            found &= self.has_reference[molecules]
+        return molecules[found]
+
+    def trainable(self, world: int, molecules: np.ndarray) -> np.ndarray:
+        lists = self.lists[world]
+        if world == 0:
+            molecules = molecules[self.same_adduct[molecules]]
+        found = np.array(
+            [lists.truth[lists.span(item)].any() for item in molecules], dtype=bool
+        )
+        return molecules[found]

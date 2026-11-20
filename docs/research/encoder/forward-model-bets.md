@@ -1,18 +1,49 @@
 # Forward-model bets for one night (research, 2026-11-13)
 
 Which two or three large bets use GLACIER (and what it can be turned into) to improve the encoder and the ranking in
-about 10 hours of one RTX 3090. Read-only on docs, code, the ms-pred clone and saved tables; two CPU reads of
-`spectra.parquet` metadata columns (4 threads, nice 19); nothing trained, no GPU. Code revision `2227ec1` plus working
+about 10 hours of one RTX 3090. **Run 2026-11-13/14; all closed, outcome [below](#outcome-2026-11-14).** The plan
+was written read-only on docs, code, the ms-pred clone and saved tables. Code revision `2227ec1` plus working
 changes; ms-pred commit `e2fc3a9`. Evidence base: [forward models](forward-models.md),
-[screen convergence](screen-convergence.md), [simulated fragments](../../ongoing/simulated-fragments.md),
+[screen convergence](screen-convergence.md), [simulated fragments](../../validation/runs/simulated-fragments.md),
 [pool memory retrieval](pool-memory-retrieval.md), [failure analysis](../review/2026-11-12-failure-analysis.md),
-[fragment scorer](../../ongoing/fragment-scorer.md). The GLACIER rerank of the submission shortlist
-([GLACIER rerank](../../ongoing/glacier-rerank.md)) is assumed to exist and is not planned here.
+[fragment scorer](../../validation/runs/fragment-scorer.md). The GLACIER rerank of the submission shortlist
+([rerank](forward-models.md#rerank-of-the-submission-shortlist)) was assumed to exist and is not planned here.
 
 Tags: **[local]** measured here or in the linked doc; **[code]** read in the ms-pred source; **[est.]** my estimate;
 **[hyp.]** what the experiment tests.
 
-## Verdict
+## Outcome (2026-11-14)
+
+Only bet 1 paid; it ships through the submission rerank. Artifacts under `outputs/experiments/forward-models/`.
+
+| Bet | Outcome |
+|---|---|
+| 1. Fine-tune GLACIER on our spectra | **Go, shipped.** `scripts/adhoc/finetune_glacier.py` → `glacier-finetune-all-adducts` (72,000 steps, batch 32, LR 1e-4 cosine, 21,377 held-out structures, 1.44M capped rows a pass, about 0.10 s a step, about 2 h). Every go bar met except [M+Na]+, so sodium stays off GLACIER ([readouts](#bet-1-readouts)). Used by the [version 2 and 3 reranks](forward-models.md#version-2-fine-tuned-glacier-four-adducts): public .364 and .368 (submissions 9 and 10) |
+| 2. Learned comparator in spectrum space | **No go.** Fine-tuned GLACIER spectra. (a) validation-300 isomer RR: learned .623 against entropy .615 (+.008, bar +.03), linear .620, crossed .622; outside MassSpecGym training +.009 (novel outside, 77 molecules, +.035). (b) As the gated-scorer feature on validation-512-b3: board-like .377 against .376 with entropy and .377 with the linear five statistics (.342 without GLACIER); board class 2 paired +.005 [−.009, .019] over entropy, +.002 [−.012, .016] over linear. The five statistics in a linear fusion carry the signal. `comparator/scorer-finetuned`, `comparator/gate-finetuned-vs-*` |
+| 3. GLACIER-simulated memory rows | **No go.** 416,232 COCONUT structures, 1.66M spectra (fine-tuned GLACIER, [M+H]+ and [M-H]-, 20/40 eV) added to the frozen `encoder-screen-512-gems-3p-simulated` memory at weight 1: bit recall novel .604 → .522, relative .822 → .762, all .717 → .647; fingerprint hit@10 novel .287 → .259 (median rank 155 → 318); rare recall novel .360 → .308; memory hit@1 −.003; formula top-1 .906 → .908. The simulated rows pull the prior towards wrong neighbours. True mass came out NaN with the extra rows, and the weight-.25 variant crashed with a CUDA illegal memory access in the next validation (not rerun: at weight 1 the loss is 8 points against a +1 point bar). `simulated-memory-screen/summary.json` |
+| 1b. Isomer-contrastive GLACIER fine-tune | **No go.** Listwise over same-formula pool decoys from the bet 1 final weights ([design](#bet-1b-isomer-contrastive-glacier-fine-tune-2026-11-14); 70 min). Against the starting weights, outside MassSpecGym training: [M+H]+ isomer RR .710 against .713, novel .705 against .707; [M-H]- .470 against .572 (18 molecules); [M+Na]+ .525 against .455 (26 molecules, still below the fingerprint's .669); `enveda-180` truth entropy [M+H]+ .691 against .705, [M-H]- .495 against .530. The truth was on top of its 7 decoys for 81% of spectra by step 200 and 88% at the end: the pool decoys were easy from the start, and the ranking term traded realism for nothing on the readout's isomers. `glacier-finetune-isomer-contrast`, `finetune-reads/contrast-final` |
+| 4. GLACIER on every same-formula pool candidate | **+1.5 board-like on validation, not integrated** ([result](forward-models.md#same-formula-pool-candidates-2026-11-14)) |
+
+### Bet 1 readouts
+
+`read_glacier_finetune.py`, energies 20 and 40, validation-300 molecules outside MassSpecGym training; timsTOF rows
+from the held-out structures. Kill test passed at 30 minutes.
+
+| Read | Released | step 17,649 | step 36,080 | step 54,105 | final (72,000) |
+|---|---|---|---|---|---|
+| [M+H]+ isomer RR ↑ (fingerprint .588) | .643 | .683 | .703 | .710 | .713 |
+| [M+H]+ isomer RR, novel ↑ (fingerprint .458) | .596 | .678 | .697 | .702 | .707 |
+| [M-H]- isomer RR ↑, 18 molecules (fingerprint .376) | .423 | .468 | .515 | .491 | .572 |
+| [M+Na]+ isomer RR ↑, 26 molecules (fingerprint .669) | .375 | .538 | .420 | .459 | .455 |
+| `enveda-180` [M+H]+ truth entropy similarity ↑ | .544 | .678 | .696 | .702 | .705 |
+| `enveda-180` [M-H]- truth entropy similarity ↑ | .194 | .488 | .515 | .528 | .530 |
+
+The first run saved checkpoints on a 30-minute timer only, so its step-72,000 weights were lost (`last.ckpt` is step
+54,105). `finetune_glacier.py` now saves `final.ckpt` at the end and takes `--initial` / `--start-step`; the cosine
+tail (steps 54,105-72,000, same batch plan and schedule, fresh AdamW state) ran as
+`glacier-finetune-all-adducts-tail`, whose `final.ckpt` is the fine-tuned GLACIER every later step reads.
+
+## Plan
 
 | Rank | Bet | Classes it moves | GPU [est.] | Decisive readout |
 |---|---|---|---|---|
@@ -234,19 +265,6 @@ Tanimoto, so read (c) is an upper bound.
   in step 3. Check how the memory is refreshed before choosing the row count.
 - **Leakage.** Simulate with weights that excluded validation structures; read on the MassSpecGym split as above.
 
-## Schedule for 10 hours
-
-| From | GPU | CPU alongside |
-|---|---|---|
-| 0:00 | Bet 1 fine-tune (4.5 h), 30-minute kill test | Fix the held-out split first. Bet 3 step 0; bet 2 kill test and token code |
-| 4:30 | Bet 1 reads (20 min); bet 2 predictions (45 min) | Bet 2 token build |
-| 5:40 | Bet 2 training and reads (30 min) | |
-| 6:10 | Bet 3 steps 1-2 (1 h); step 3 if called (50 min) | Rerank refit with the per-adduct switches |
-| 8:00-10:00 | Slack; the contrastive hour of bet 1 if everything passed | |
-
-If bet 1 fails its kill test, bets 2 and 3 run on the released weights ([M+H]+ only) and the GPU hours go to bet 3
-step 3. If bet 3 fails step 0 on both (a) and (c), it stops with no GPU spent.
-
 ## Rejected for tonight
 
 | Idea | Why not |
@@ -336,10 +354,9 @@ Artifacts: `outputs/experiments/forward-models/validation-300/glacier-memory/` (
 `queries.parquet`, `summary.json`, log beside it) and `.../glacier-comparator/` (`molecules.parquet`,
 `features.parquet`).
 
-## Bet 3 steps 1-2: built, waiting for a GPU slot (2026-11-14)
+## Bet 3 steps 1-2: pool simulation and frozen read
 
-Neither step has run on the GPU. Checked on CPU only: one 24-structure shard written end to end, and the step-2
-loader encoding it with the screen's encoder.
+Result in the [outcome](#outcome-2026-11-14).
 
 ### Step 1: simulate the pool's COCONUT members
 
@@ -365,14 +382,6 @@ loader encoding it with the screen's encoder.
   `fingerprints.npy` and
   `formulas.npy` per structure, and `stats.json`. Each shard is written to a `.partial` folder and renamed when done,
   so a restart skips finished shards. `manifest.json` sums the shards at the end.
-- **GPU estimate, not measured:** about 25 minutes (20-40) for the released weights at [M+H]+, and about 40
-  minutes (30-60) for the fine-tune at [M+H]+ and [M-H]-.
-  - Prediction: 820k spectra per adduct at about 1 ms each, judged from bet 1's 0.09 s training step at batch 32
-    and the authors' 1.3 ms. That is 10-18 minutes per adduct.
-  - Featurization: .009 s a structure on 12 spawn workers, about 5 minutes. It does not overlap the GPU.
-  - Pool masses on the GPU, graph decoding and fingerprints: about 3 minutes.
-  - Disk: 0.7 GB per adduct.
-
 ### Step 2: validate the frozen screen with the simulated rows in its memory
 
 `scripts/adhoc/validate_simulated_memory.py` on `encoder-screen-512-gems-3p-simulated`, following
@@ -393,12 +402,6 @@ loader encoding it with the screen's encoder.
 - **What it covers:** the class-3 condition only. Validation truths are not simulated (step 1 excludes them), so
   hit@10 here shows what pool neighbours add to the fingerprint. It is not the class-2 bar (.273 → ≥ .40), which
   needs the truths' own simulated rows. Step 0 already showed that those rows are found (64% in the top 32).
-- **GPU estimate: about 15 minutes for the screen plus two weights.**
-  - Setup: about 3 minutes (checkpoint, data module, reading 820k simulated spectra).
-  - One bank refresh: about 40 s.
-  - Encoding the simulated rows: about 15 s.
-  - About 3 minutes per variant: validation of 2,048 molecules and the two extra readouts.
-
 | Read (decide on these) | Go | Stop |
 |---|---|---|
 | Novel bit recall, simulated against the screen variant of the same run ↑ | ≥ + .010 | ≤ 0 |
@@ -409,40 +412,11 @@ loader encoding it with the screen's encoder.
 If weight 1 lowers relative recall or memory hit@1, the weight below 1 is the per-source fix that the risk list
 anticipates.
 
-### Launch commands
+## Bet 2: comparator design
 
-Run from the repository root, one after the other, in a GPU slot:
-
-```
-.venv/bin/python -m scripts.adhoc.simulate_glacier_pool \
-  --config outputs/training/encoder-screen-512-gems-3p-simulated/config.yaml \
-  --checkpoint outputs/experiments/forward-models/weights/glacier-port/glacier-released.pt \
-  --finetuned outputs/experiments/forward-models/glacier-finetune-all-adducts/checkpoints/last.ckpt \
-  --adducts '["[M+H]+","[M-H]-"]' \
-  --output outputs/experiments/forward-models/glacier-pool-coconut-finetuned \
-  > outputs/experiments/forward-models/glacier-pool-coconut-finetuned.log 2>&1
-.venv/bin/python -m scripts.adhoc.validate_simulated_memory \
-  --run outputs/training/encoder-screen-512-gems-3p-simulated \
-  --simulated outputs/experiments/forward-models/glacier-pool-coconut-finetuned \
-  --weights '[1.0,0.25]' \
-  --output outputs/experiments/forward-models/simulated-memory-screen \
-  > outputs/experiments/forward-models/simulated-memory-screen.log 2>&1
-```
-
-Results go to `simulated-memory-screen/summary.json`, plus one validation run folder per variant.
-
-- **Released weights instead** (if bet 1 fails its reads): drop `--finetuned` and `--adducts`, and write to
-  `glacier-pool-coconut`. The script refuses other adducts without `--finetuned`.
-- **Step 2 with two adducts:** 1.64M simulated rows next to the 2.54M real ones, about 4.3 GB of bank on the GPU.
-  Encoding them takes about 30 s more; the rest of the step-2 estimate is unchanged.
-
-## Bet 2: built, waiting for a GPU slot (2026-11-14)
-
-The learned comparator in spectrum space, in four scripts. Nothing has run on the GPU yet. On CPU: the three query
-folders are built, and the prediction, token and scorer steps ran end to end on the candidates of three
-validation-300 molecules: released weights (64 structures, entropy similarity .996 on average to the port's earlier
-spectra) and the fine-tune's `step-17649.ckpt` (96 structures, every adduct covered); two optimiser steps, no
-training. The edited gate script ran once (below).
+The learned comparator in spectrum space, in four scripts (`predict_comparator_spectra.py`,
+`build_comparator_tokens.py`, `probe_spectrum_comparator.py`, `probe_fragment_scorer_gate.py`), run on the fine-tuned
+GLACIER; result in the [outcome](#outcome-2026-11-14).
 
 ### Design
 
@@ -468,49 +442,6 @@ No spectrum-blind control: the entropy and linear references are the controls th
 be memorised-quality. The same holds for labelled candidates at validation and test, so the comparator sees the
 same mix it will meet; the truths are all held out.
 
-### Launch commands
-
-From the repository root, in this order. `D=outputs/experiments/forward-models/comparator`.
-
-```
-# 1. GPU, about 40 min (30-60): 1.80M spectra (627k structures x conditions x 2 energies)
-.venv/bin/python -m scripts.adhoc.predict_comparator_spectra \
-  --queries "[\"$D/queries-training-20k\",\"$D/queries-validation-512-b3\",\"$D/queries-validation-300\"]" \
-  --released outputs/experiments/forward-models/weights/glacier-port/glacier-released.pt \
-  --finetuned outputs/experiments/forward-models/glacier-finetune-all-adducts/checkpoints/last.ckpt \
-  --output $D/spectra-finetuned > $D/spectra-finetuned.log 2>&1
-
-# 2. CPU, about 10 min in all at 4 workers
-for q in training-20k validation-512-b3 validation-300; do
-  .venv/bin/python -m scripts.adhoc.build_comparator_tokens --queries $D/queries-$q \
-    --predictions $D/spectra-finetuned --output $D/tokens-$q-finetuned --workers 4 \
-    > $D/tokens-$q-finetuned.log 2>&1
-done
-
-# 3. GPU, about 15 min (10-25): training, scores, validation-300 readout (a)
-.venv/bin/python -m scripts.adhoc.probe_spectrum_comparator \
-  --training $D/tokens-training-20k-finetuned \
-  --validation "[\"$D/tokens-validation-300-finetuned\",\"$D/tokens-validation-512-b3-finetuned\"]" \
-  --output $D/scorer-finetuned > $D/scorer-finetuned.log 2>&1
-
-# 4. CPU, about 7 min at 4 threads, readout (b): learned evidence against entropy as the gated-scorer feature
-S=$D/scorer-finetuned/tokens-validation-512-b3-finetuned
-PYTHONPATH=outputs/experiments/levers/code .venv/bin/python -m scripts.adhoc.probe_fragment_scorer_gate \
-  --tables outputs/training/probe-analogue-tables-512-b3/tables.parquet \
-  --scores $S/scores.parquet --reference $S/entropy.parquet \
-  --membership $D/queries-validation-512-b3/membership.parquet \
-  --output $D/gate-finetuned > $D/gate-finetuned.log 2>&1
-```
-
-- **Released weights instead:** drop `--finetuned` in step 1 and write `spectra-released`, `tokens-*-released`,
-  `scorer-released`. Only [M+H]+ spectra are then covered (Orbitrap input).
-- **Optional step 4b:** `--reference $S/linear.parquet` to `gate-finetuned-linear` reads the comparator against the
-  five-statistic linear as the feature.
-- **Outputs:** step 3 `report.json` (`history` with the held-out check against entropy and linear;
-  `tokens-validation-300-finetuned.isomers` with the reciprocal ranks and learned-minus-reference differences ± se);
-  step 4 `report.json` `board_class_2_paired_over_reference` (learned minus entropy), `..._reference` (entropy minus
-  none) and `board_class_2_paired` (learned minus none).
-
 ### Readout and bars
 
 | Read | Reference | Go | Stop |
@@ -526,8 +457,7 @@ rows +.025 [+.003, +.046]. The fragment scorer's +.038 on all 2,016 molecules is
 ## Bet 1b: isomer-contrastive GLACIER fine-tune (2026-11-14)
 
 The contrastive hour of bet 1: train the fine-tuned GLACIER to rank the measured spectrum's truth above same-formula
-pool decoys, the ranking the submission's shortlist rerank uses. Built and checked on CPU; nothing has run on the
-GPU yet.
+pool decoys, the ranking the submission's shortlist rerank uses. Result in the [outcome](#outcome-2026-11-14).
 
 ### Design
 
@@ -545,47 +475,6 @@ GPU yet.
 Cosine, not entropy similarity: the rerank scores by entropy, but cosine is the loss bet 1 already trains on and
 needs no new differentiable code; the two track each other on these spectra.
 
-**CPU check** (4 threads, nice 19, batch 2, 6 steps, warm-up 2, logging every step): the full data path, decoy join,
-loader, forward, loss and backward ran; 182 of 264 tensors changed, the fragment decoder none.
-
-| Step | Loss | Ranking | Anchor | Truth on top |
-|---|---|---|---|---|
-| 0 | .648 | .547 | .101 | 1 of 2 |
-| 1 | .381 | .001 | .380 | 2 of 2 |
-| 2 | 1.186 | 1.079 | .107 | 0 of 2 |
-| 3 | .434 | .287 | .147 | 2 of 2 |
-
-### Launch commands
-
-GPU estimate: bet 1's tail ran 0.092 s a step for 32 forwards; 16 × 8 = 128 forwards is about 4 times that, 0.35-0.45 s
-a step, so **12,000 steps take about 75 min (70-90)** plus 1 min of start-up. GPU memory at 4 times bet 1's batch is not
-measured; if it runs out, `--batch-size 8 --steps 24000` keeps the same spectra and time.
-
-```
-F=outputs/experiments/forward-models
-# Already run (CPU, about 8.5 min): decoys
-.venv/bin/python -m scripts.adhoc.mine_glacier_decoys --config configs/baseline.yaml \
-  --held-out $F/glacier-finetune-all-adducts-tail/held_out.parquet --readout $F/validation-300 \
-  --negatives outputs/training/probe-isomer-negatives-20k/negatives.parquet --output $F/glacier-decoys \
-  > $F/glacier-decoys.log 2>&1
-# 1. GPU, about 75 min (70-90)
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True .venv/bin/python scripts/adhoc/finetune_glacier.py \
-  --config configs/baseline.yaml --released $F/weights/glacier-msg/best.ckpt \
-  --held-out outputs/training/probe-isomer-negatives-20k/molecules.parquet \
-  --initial $F/glacier-finetune-all-adducts-tail/checkpoints/final.ckpt \
-  --decoys $F/glacier-decoys/decoys.parquet --output $F/glacier-finetune-isomer-contrast \
-  --steps 12000 --warmup 300 --batch-size 16 --per-group 1 --learning-rate 5e-5 --seed 20261114 \
-  > $F/glacier-finetune-isomer-contrast.log 2>&1
-# 2. GPU, about 1 min: readout, deltas against the starting weights
-.venv/bin/python scripts/adhoc/read_glacier_finetune.py --config configs/baseline.yaml \
-  --released $F/weights/glacier-msg/best.ckpt \
-  --checkpoint $F/glacier-finetune-isomer-contrast/checkpoints/final.ckpt \
-  --data $F/validation-300 --massspecgym $F/massspecgym/labels.parquet \
-  --held-out outputs/training/probe-isomer-negatives-20k/molecules.parquet \
-  --reference $F/finetune-reads/final/summary.json --output $F/finetune-reads/contrast-final \
-  --device cuda --threads 4 > $F/finetune-reads-contrast-final.log 2>&1
-```
-
 ### Readout
 
 Against the starting weights' read (`finetune-reads/final`): the go read is [M+H]+ isomer RR outside MassSpecGym
@@ -596,16 +485,3 @@ training (.713) and its novel row (.707) up, with the [M-H]- row (.572) not lowe
 **Leak note.** The readout's candidates and the held-out read's negatives are excluded as decoys, so those reads are
 clean. Other validation shortlist members (the rerank probe's 512-b3 lists) can be training decoys and would be pushed
 down there, which flatters the truth; read the rerank probe's gain with that in mind.
-
-## Not verified here
-
-- Bet 2: GPU throughput of the predictions and the scorer (the estimates scale bet 1's training step); token-build
-  speed at full size (11 ms a molecule of 32 candidates × 3 spectra measured, so about 3-5 min for the training
-  folder at 4 workers, plus the main process's lookups); the scorer's learning beyond two steps.
-- Bet 2: `last.ckpt` is rewritten at every checkpoint interval, so step 1 must start after the fine-tune has
-  finished.
-
-- GLACIER training throughput on the 3090, and whether the port's featurization accepts every test adduct.
-- Whether the released checkpoint had the contrastive stage.
-- How `spectra-v3` codes a missing energy (the `energy` column has no null or NaN).
-- No fused fingerprint-plus-GLACIER number; the rerank probe measures it tonight.

@@ -53,6 +53,12 @@ class ProbeOptions(BaseModel):
     checkpoint: Path = Field(
         description="Lightning checkpoint of a screen or fine-tune"
     )
+    molecules: Path | None = Field(
+        default=None,
+        description="Parquet with a metric_key column: query these structures' timsTOF "
+        "spectra against every other bank spectrum (all libraries) instead of "
+        "enveda-np-examples against the public ones",
+    )
 
 
 def spectrum_rows(config) -> pl.DataFrame:
@@ -71,17 +77,24 @@ def spectrum_rows(config) -> pl.DataFrame:
     )
 
 
-def chosen_rows(config) -> tuple[pl.DataFrame, ...]:
+def chosen_rows(config, listed: Path | None) -> tuple[pl.DataFrame, ...]:
     rows = spectrum_rows(config)
     hashes = peak_hashes(config.spectra_dir)
     rows = rows.with_columns(peaks=pl.Series(hashes[rows["row"].to_numpy()]))
-    queries = rows.filter(pl.col("ingest_lib") == QUERY_LIBRARY).unique(
-        ["structure", "peaks"], keep="first", maintain_order=True
-    )
-    public = rows.filter(
-        ~pl.col("ingest_lib").str.starts_with(PRIVATE_PREFIX),
-        ~pl.col("peaks").is_in(queries["peaks"].implode()),
-    )
+    if listed is None:
+        queries = rows.filter(pl.col("ingest_lib") == QUERY_LIBRARY)
+    else:
+        keys = pl.read_parquet(
+            config.structures_dir / STRUCTURES, columns=["structure", "metric_key"]
+        ).join(pl.read_parquet(listed).select("metric_key"), on="metric_key")
+        queries = rows.filter(
+            pl.col("structure").is_in(keys["structure"].implode()),
+            pl.col("timstof") > 0.5,
+        )
+    queries = queries.unique(["structure", "peaks"], keep="first", maintain_order=True)
+    public = rows.filter(~pl.col("peaks").is_in(queries["peaks"].implode()))
+    if listed is None:
+        public = public.filter(~pl.col("ingest_lib").str.starts_with(PRIVATE_PREFIX))
     molecules = (
         queries.group_by("structure")
         .agg(pl.col("neutral_mass").median().alias("mass"), pl.col("fold").first())
@@ -322,7 +335,7 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=False)
     resolved = config.model_dump(mode="json")
     write_run(run_dir, args.config, overrides, resolved)
-    molecules, queries, used, windows = chosen_rows(config)
+    molecules, queries, used, windows = chosen_rows(config, args.molecules)
     classic = classic_scores(queries, used, windows, config)
     module = pool_prior.load_module(
         args.checkpoint, resolved, config.validation.molecules

@@ -1,6 +1,6 @@
 # Retrieval: how to continue (research, 2026-11-11)
 
-Advice for the [retrieval-capacity study](../../ongoing/retrieval-capacity.md), read from
+Advice for the [retrieval-capacity study](retrieval-capacity.md), read from
 [today's measurements](same-molecule-and-conditions.md) and the [literature note](same-molecule-retrieval-research.md).
 No scripts were run and nothing is decided here; it proposes measurements, not a design for the contrastive or
 pooling ideas, and no thresholds.

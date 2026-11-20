@@ -1,6 +1,6 @@
 # Night artifacts audit, 2026-11-11
 
-Question: are the bad results of the [2026-11-10/11 night](../../ongoing/autoresearch/width-512-night.md) code artifacts or
+Question: are the bad results of the [2026-11-10/11 night](../../validation/runs/width-512-night.md) code artifacts or
 model effects? Scope: the code copies `qknorm`, `encrate`, `qkclip`, `sgdec` under
 `outputs/experiments/encoder-screen/`, today's refactor (`git diff HEAD -- src scripts`), the warm-start builder and
 the 512 decoder pretraining. CPU only (4 threads, a few batches); nothing was run on the GPU and no code, queue or
@@ -40,8 +40,9 @@ are corrected here.
   formula loss of exactly 0 in fp32 and under bf16 autocast (true score −3,204, the maximum; no non-finite value
   anywhere). So the infinity comes from the compiled CUDA path on a batch of one molecule (size-1 specialisation of
   `torch.compile(self.losses, dynamic=True)`). Inductor's CPU backend fails to compile this function, so it could not
-  be reproduced without the GPU. One-minute GPU check when the card is free: collate dataset index 260,534 alone and
-  compare `module.losses` with `module.compiled_losses`, printing `choice_scores[0]` and `peaks`.
+  be reproduced without the GPU. **GPU check, 2026-11-11:** on dataset index 260,534 alone, eager `losses` gives a
+  formula loss of 0.0 and `compiled_losses` gives inf; a two-molecule batch gives 0.0 both ways, and fingerprint and
+  retrieval agree. So `torch.compile(dynamic=True)` mishandles the batch-size-1 case of `chosen_nll`.
 - **Related, cosmetic:** CSV rows are written at steps ≡ 9 (mod 10) but hold the values of the last batch with
   `batch_index % 10 == 0`, up to 9 steps earlier (7 in epoch 2 at 512). Step numbers quoted from the CSV are late by
   that much.

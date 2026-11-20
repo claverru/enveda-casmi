@@ -1,0 +1,32 @@
+MIT License
+
+Copyright (c) 2023 Samuel Goldman
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+ICEBERG 2.1 from https://github.com/coleygroup/ms-pred (commit e2fc3a9), its
+inference path ported to plain torch. The ICEBERG msg_all weights in iceberg.pt
+(gen and inten_contr best.ckpt of the MassSpecGym release linked from the ms-pred
+README) were trained by the ms-pred authors on MassSpecGym (MIT licence). The
+README calls them open-source MassSpecGym-trained weights and states no separate
+terms; they are shipped under the MIT notice above.
+
+The gated graph convolution in model.py follows DGL's GatedGraphConv
+(https://github.com/dmlc/dgl), which carries this notice:
+Copyright (c) 2018-2024 DGL Team. Licensed under the Apache License, Version 2.0.

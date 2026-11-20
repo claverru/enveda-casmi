@@ -1,10 +1,11 @@
 # Light spectrum encoder: research and ranked ideas
 
 **Status, 2026-11-08.** Ideas 1 and 2 were adopted in `massprior-e5`, 4 in `massdefect-e5` and 8 in `unfold-e5`
-([Encoder night](../../ongoing/autoresearch/encoder-night.md)); the fold heads went with the rankless encoder on
+([Encoder night](../../validation/runs/encoder-night.md)); the fold heads went with the rankless encoder on
 2026-11-07. Idea 3 failed (`gate-e5`), 5 was level (`subformula-e5`) and 6 was overtaken by the trained retrieval of
-the [rankless night](../../ongoing/autoresearch/rankless-night.md). Ideas 7, 9 and 10 and the peak cap are in the
-[backlog](../../backlog/untried-ideas.md#representation).
+the [rankless night](../../validation/runs/rankless-night.md). Ideas 7 (under formula scoring), 10 and the peak cap are in the
+[backlog](../../backlog/untried-ideas.md); idea 9 is closed: GLACIER spectra in the kNN memory lowered novel bit
+recall ([closed ideas](../../backlog/closed-ideas.md#retrieval-and-ranking)).
 
 Date 2026-11-03. Scope: the light encoder (`modeling/peaks.py`, `encoder.py`, `bits.py`, `memory.py`) and its
 fingerprint and formula outputs. Measurements were made on `pretrained-e5` (`last.ckpt`) and the 503 fold-0

@@ -86,7 +86,13 @@ def head_scores(
         tokens, padding, _, precursor = encoder.backbone_tokens(batch)
         empty = torch.zeros(batch["molecules"], bits)
         heads.append(
-            encoder.predictor.logits(tokens, padding, batch["spectrum_molecule"], empty)
+            encoder.predictor.logits(
+                tokens,
+                padding,
+                batch["spectrum_molecule"],
+                empty,
+                batch["peak_tokens"],
+            )
         )
         queries.append(encoder.memory.encode(precursor))
     return torch.cat(heads).numpy(), torch.cat(queries)

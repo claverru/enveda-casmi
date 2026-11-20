@@ -64,7 +64,7 @@ are therefore hydrogens and bonds.
 - **Why it might raise p̂.** Per-atom hydrogen counts are a small summary of the graph (N values against N²), so
   they play the role of APEX's first group. They are also strongly predictive of bonds:
   - capacity-e5: true hydrogens cut the bond loss at t=10 from .0198 to .0113
-    ([corrected validation](../../ongoing/autoresearch/corrected-validation.md));
+    ([corrected validation](../../validation/runs/corrected-validation.md));
   - the generation audit: one-step recovery from t=5 rises from 75.4% to 85.1% with true hydrogens
     ([Generation audit](../evaluation/generation-audit.md)).
 
@@ -86,20 +86,20 @@ are therefore hydrogens and bonds.
     capacity-e5's over-trust setting, but here the clean hydrogens are the model's own samples at inference, not a
     head estimate.
   - p̂ follows the encoder's bits (Δp̂ ≈ .3 × Δ true mass), and every decoder-side change of the last night was level
-    ([encoder pretraining overnight summary](../../ongoing/encoder-pretraining.md#overnight-2026-1109-10-summary-for-the-morning)).
+    ([encoder pretraining overnight summary](../../validation/runs/gate-night-2026-11-09.md)).
     Even a win on the decoder benchmark may not reach p̂.
 - **Already tried?** Not as such. [Joint hydrogens](joint-hydrogens.md#alternatives-rejected) deferred
   "different schedules for bonds and hydrogens" and named hydrogens-first as a follow-up if the joint run won.
   Joint hydrogens stayed in the recipe. The only variable-wise schedule run was `scratchbf-e5` (bonds before
   3D positions), which lost; it concerned 3D, not hydrogens
-  ([Decoder pretraining at 5M](../../ongoing/autoresearch/decoder-pretraining.md)).
+  ([Decoder pretraining at 5M](../../validation/runs/decoder-pretraining-5m.md)).
 
 ### 2b. Not applicable
 
 | APEX idea | Why it does not transfer |
 |---|---|
 | Hierarchical autoencoder with prefix dropout and resolution-aware loss | We have no latent to compress, and the pair grid has fixed size N². The compute claim (15% of FLOPs) comes from fewer tokens and has no counterpart here, so it does not help the under-trained decoder |
-| Bond connectivity before bond orders (two-group split of the pair variable) | Needs a new representation, close to the absorbing-state rewrite that lost (found 4.9% against 9.9%, [decoder night](../../ongoing/autoresearch/decoder-night.md)). Given connectivity and hydrogens, the solver already fixes orders (503 of 503 rebuilt, [Generation audit](../evaluation/generation-audit.md)) |
+| Bond connectivity before bond orders (two-group split of the pair variable) | Needs a new representation, close to the absorbing-state rewrite that lost (found 4.9% against 9.9%, [decoder night](../../validation/runs/decoder-night.md)). Given connectivity and hydrogens, the solver already fixes orders (503 of 503 rebuilt, [Generation audit](../evaluation/generation-audit.md)) |
 | Ring or scaffold bonds before chain bonds | Ring membership is unknown at sampling, so the groups cannot be formed. APEX's naive-stagger row warns against unordered groups. `pretrain-short-jointh-commit30/40` shows topology is not committed early and is repaired over the low-noise steps |
 | Clock density concentrated on the first group (p_L0) | This is our focus mixture. Uniform steps were worse (`pretrain-short-jointh-uniform`), and DeFoG time distortion is already the open alternative ([Topology learning](topology-learning.md)) |
 | Per-group mean loss | Bond and hydrogen losses already have separate weights (`trainer.hydrogen_weight`) |

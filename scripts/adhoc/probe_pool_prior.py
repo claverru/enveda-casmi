@@ -156,7 +156,9 @@ def encode(model, batches, dataset, device):
                 memory.encode(precursor), batch["spectrum_structures"]
             )
             prior = memory.prior(found, scores, owners, molecules)
-            term = predictor.logits(peaks, padding, owners, torch.zeros_like(prior))
+            term = predictor.logits(
+                peaks, padding, owners, torch.zeros_like(prior), batch["peak_tokens"]
+            )
             logits = term + prior_logit(prior)
             bits, _, detection, chosen = predictor.tokens(logits, batch, spectrum)
         logit_error = max(logit_error, (logits - reference.logits).abs().max().item())

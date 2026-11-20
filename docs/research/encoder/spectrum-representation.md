@@ -1,6 +1,6 @@
 # Spectrum representation for the encoder: options, cross-domain lessons, ranked proposals
 
-**Status, 2026-11-08.** Not run. The user chose to screen the three proposals with an encoder-only fine-tune first, after `full-d512-e5`; setup and results in [Encoder-only screen](../../ongoing/encoder-screen.md).
+**Status, 2026-11-08.** Screened with an encoder-only fine-tune: mass-RoPE and early fusion rejected (worse bits, slower), ppm-aware features level and not adopted. Setup and results in [Encoder-only screen](../../validation/runs/encoder-screen.md).
 
 Read-only research, 2026-11-08. Nothing was run. Sources: `modeling/{encoder,peaks,bits,tokens,memory}.py`,
 `data/{dataset,spectra}.py`, `configs/baseline.yaml`, the autoresearch log (encoder night, rankless night, early
@@ -245,6 +245,6 @@ proteomics) are won by peak-set models. Every high-resolution MS/MS method I kno
   [HMS 3rd](https://github.com/darraghdog/kaggle-hms-3rd-place-solution),
   [Mars EGA-MS](https://blog.drivendata.org/blog/mars-challenge-winners),
   [Mars GC-MS](https://blog.drivendata.org/blog/mars-2-gcms-challenge-winners)
-- Local: `docs/ongoing/autoresearch/encoder-night.md`, `rankless-night.md`, `early-findings.md` (bundle ablation,
+- Local: `docs/validation/runs/encoder-night.md`, `rankless-night.md`, `early-iterations.md` (bundle ablation,
   fragment mass check), `outputs/tasks/encoder-research.md`, `novel-truth-rate.md`, `novel-next.md`,
   `overnight-improvement.md`

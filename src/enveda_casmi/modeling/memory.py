@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import numpy as np
@@ -18,12 +19,14 @@ from enveda_casmi.modeling.search import top_scores
 
 NEIGHBOURS = 32
 SHARPNESS = 40.0
-SEARCH_CHUNK = 256
+SEARCH_CHUNK = 1024
 FETCHED = 256
 EXCLUDED_SCORE = -2.0
 PACKED_BITS = 8
 MARGINAL_STRIDE = 5
 REFRESH_BATCH = 2048
+REFRESH_WORKERS = 6
+REFRESH_PREFETCH = 4
 TARGET_TEMPERATURE = 0.05
 MASKED_LOGIT = -1e4
 STRUCTURE_BUFFERS = ("memory.fingerprints", "memory.formulas", "memory.owners")
@@ -58,6 +61,11 @@ class EmbeddingMemory(nn.Module):
         self.register_buffer(
             "shifts",
             torch.arange(PACKED_BITS - 1, -1, -1, dtype=torch.uint8),
+            persistent=False,
+        )
+        self.register_buffer(
+            "side_fingerprints",
+            torch.zeros(0, self.bits // PACKED_BITS, dtype=torch.uint8),
             persistent=False,
         )
 
@@ -113,8 +121,30 @@ class EmbeddingMemory(nn.Module):
         keys = self.embeddings[slots].float()
         return (keys * queries.float().unsqueeze(1)).sum(dim=-1)
 
+    def load_side(self, directory: Path, spare_row: int) -> None:
+        self.side_fingerprints = torch.from_numpy(np.load(directory / FINGERPRINTS)).to(
+            self.fingerprints.device
+        )
+        if int(self.owners[spare_row]) >= 0:
+            raise ValueError(
+                f"spare row {spare_row} has an owner: side rows write it back, so it must "
+                "be a hold-out spectrum that no training batch or bank refresh writes"
+            )
+        self.spare_row = spare_row
+
+    def truth_fingerprints(self, structures: torch.Tensor) -> torch.Tensor:
+        if not len(self.side_fingerprints):
+            return self.fingerprints[structures]
+        count = len(self.fingerprints)
+        inside = (structures < count).unsqueeze(-1)
+        return torch.where(
+            inside,
+            self.fingerprints[structures.clamp(max=count - 1)],
+            self.side_fingerprints[(structures - count).clamp(min=0)],
+        )
+
     def tanimoto(self, structures: torch.Tensor, owners: torch.Tensor) -> torch.Tensor:
-        truth = self.fingerprints[structures].view(torch.int32).unsqueeze(1)
+        truth = self.truth_fingerprints(structures).view(torch.int32).unsqueeze(1)
         others = self.fingerprints[owners.clamp(min=0)].view(torch.int32)
         shared = popcount(truth & others).sum(dim=-1)
         either = popcount(truth | others).sum(dim=-1)
@@ -126,6 +156,7 @@ class EmbeddingMemory(nn.Module):
         slots: torch.Tensor,
         owners: torch.Tensor,
         structures: torch.Tensor,
+        certain: torch.Tensor | None = None,
     ) -> torch.Tensor:
         valid = owners >= 0
         with torch.no_grad():
@@ -139,6 +170,8 @@ class EmbeddingMemory(nn.Module):
         )
         log_probabilities = logits.log_softmax(dim=1).masked_fill(~valid, 0.0)
         anchors = valid.any(dim=1).float()
+        if certain is not None:
+            anchors = anchors * certain.float()
         losses = -(targets * log_probabilities).sum(dim=1)
         return (losses * anchors).sum() / anchors.sum().clamp(min=1)
 
@@ -198,6 +231,15 @@ class EmbeddingMemory(nn.Module):
     def update(
         self, rows: torch.Tensor, queries: torch.Tensor, structures: torch.Tensor
     ) -> None:
+        if len(self.side_fingerprints):
+            outside = rows >= len(self.embeddings)
+            rows = rows.masked_fill(outside, self.spare_row)
+            queries = torch.where(
+                outside[:, None], self.embeddings[rows].to(queries.dtype), queries
+            )
+            structures = torch.where(
+                outside, self.owners[rows].to(structures.dtype), structures
+            )
         self.embeddings[rows] = queries.to(self.embeddings.dtype)
         self.owners[rows] = structures.to(self.owners.dtype)
 
@@ -212,21 +254,39 @@ def popcount(values: torch.Tensor) -> torch.Tensor:
     return (values * 0x01010101) >> 24
 
 
+class RefreshBatches(torch.utils.data.Dataset):
+    def __init__(self, dataset: MoleculeDataset):
+        self.dataset = dataset
+        self.owners = np.repeat(dataset.group_structures, np.diff(dataset.offsets))
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.dataset.positions) / REFRESH_BATCH)
+
+    def __getitem__(self, index: int) -> dict:
+        start = index * REFRESH_BATCH
+        spectra = self.dataset.positions[start : start + REFRESH_BATCH]
+        rows = self.dataset.row_positions[spectra]
+        batch = spectrum_tensors(self.dataset.arrays, spectra, rows)
+        batch["rows"] = torch.from_numpy(rows.astype(np.int64))
+        batch["structures"] = torch.from_numpy(
+            self.owners[start : start + REFRESH_BATCH].astype(np.int64)
+        )
+        return batch
+
+
 @torch.inference_mode()
 def refresh_memory(encoder: nn.Module, dataset: MoleculeDataset) -> None:
     device = encoder.memory.embeddings.device
-    owners = np.repeat(dataset.group_structures, np.diff(dataset.offsets))
-    for start in range(0, len(dataset.positions), REFRESH_BATCH):
-        spectra = dataset.positions[start : start + REFRESH_BATCH]
-        rows = dataset.row_positions[spectra]
-        batch = spectrum_tensors(dataset.arrays, spectra, rows)
+    loader = torch.utils.data.DataLoader(
+        RefreshBatches(dataset),
+        batch_size=None,
+        num_workers=REFRESH_WORKERS,
+        pin_memory=device.type == "cuda",
+        prefetch_factor=REFRESH_PREFETCH,
+    )
+    for batch in loader:
         batch = batch_to(batch, device)
         with torch.autocast(device.type, dtype=torch.bfloat16):
             _, _, _, precursor = encoder.backbone_tokens(batch)
             queries = encoder.memory.encode(precursor)
-        structures = torch.from_numpy(
-            owners[start : start + REFRESH_BATCH].astype(np.int64)
-        ).to(device)
-        encoder.memory.update(
-            torch.from_numpy(rows.astype(np.int64)).to(device), queries, structures
-        )
+        encoder.memory.update(batch["rows"], queries, batch["structures"])

@@ -2,7 +2,7 @@
 
 **Status, 2026-11-08.** Proposal B ran as `clean-fade2k3-rare-cal-e5`: the best overall p̂ of the night (.0373,
 relatives .0553), but novel p̂ .0135 against .0190, so not adopted, as section 5 expected ([rankless
-night](../../ongoing/autoresearch/rankless-night.md)). Proposals A and C were not run.
+night](../../validation/runs/rankless-night.md)). Proposals A and C were not run.
 
 Analysis of 2026-11-07, without GPU or model loading. Sources:
 - Per-molecule validation rows, `outputs/training/<run>/fold-0/validation/epoch-{0..4}.parquet` of

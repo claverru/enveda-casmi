@@ -1,10 +1,10 @@
 # Bit conditioning with noisy predicted fingerprints
 
 **Status, 2026-11-08.** Every proposal was run on the [fine-tuning
-night](../../ongoing/autoresearch/finetuning-night.md) and none was adopted: 40 tokens (`bits40-e5`, encoder blow-up,
+night](../../validation/runs/finetuning-night.md) and none was adopted: 40 tokens (`bits40-e5`, encoder blow-up,
 not rerun), the log-weight (`logbias2-e5`, level), binary bits (`binarybits-e5`, behind) and sampled sets
 (`sampledbits-e5`, level on the epochs 3-4 average). Proposal 5 became the simulated-encoder pretraining ([Bit
-pretraining](../../ongoing/autoresearch/bit-pretraining.md)); the champion pretrains on clean bits and fades a teacher
+pretraining](../../validation/runs/bit-pretraining.md)); the champion pretrains on clean bits and fades a teacher
 over two epochs.
 
 Research for the fine-tuning night, 2026-11-05.

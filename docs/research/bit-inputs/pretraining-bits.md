@@ -2,10 +2,10 @@
 
 **Status, 2026-11-08.** Design 1 was built as `pretrain-5m-simencoder`. It passed the benchmark gate (true found 60.0%
 against 51.1%), but its fine-tunes ended level with the faded clean-bit decoder, and the champion adopted clean bits
-in pretraining ([Bit pretraining](../../ongoing/autoresearch/bit-pretraining.md)). Designs 2-5 were not run.
+in pretraining ([Bit pretraining](../../validation/runs/bit-pretraining.md)). Designs 2-5 were not run.
 
 Research of 2026-11-06 from the pretraining and encoder code, `scripts/adhoc/benchmark_decoder.py`, the runs from
-pretrain-5m-rewire to the [fine-tuning night](../../ongoing/autoresearch/finetuning-night.md), and the
+pretrain-5m-rewire to the [fine-tuning night](../../validation/runs/finetuning-night.md), and the
 [bit conditioning](bit-conditioning.md) and [sampled bit sets](sampled-bits.md) notes.
 
 ## The mismatch

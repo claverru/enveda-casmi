@@ -3,6 +3,7 @@ from pydantic import Field
 
 from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
+from enveda_casmi.data.dataset import SIDE_STRUCTURES
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.training.lightning import MoleculeDataModule, MoleculeModule
 
@@ -25,8 +26,11 @@ def main() -> None:
     module = MoleculeModule(checkpoint["hyper_parameters"]["config"])
     module.load_state_dict(checkpoint["state_dict"])
     module.to(torch.device("cuda")).eval()
-    data = MoleculeDataModule(config, 0)
+    data = MoleculeDataModule(config)
     data.setup("fit")
+    module.model.encoder.memory.load_side(
+        config.multiplex_dir / SIDE_STRUCTURES, data.spare_row
+    )
     refresh_memory(module.model.encoder, data.train_set)
     state = module.state_dict()
     checkpoint["state_dict"] = {key: value.cpu() for key, value in state.items()}

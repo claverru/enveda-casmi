@@ -1,7 +1,7 @@
 # Pool memory with a learned retrieval query
 
 **Status, 2026-11-10.** Design note. Nothing here is built or queued yet. It follows the
-[pool-prior probe](../../ongoing/encoder-pretraining.md) (`outputs/training/pool-prior/summary.md`). That probe found
+[pool-prior probe](../../validation/runs/encoder-pretraining.md) (`outputs/training/pool-prior/summary.md`). That probe found
 a large oracle ceiling and a small gain from a fingerprint lookup.
 
 The note uses three tags:

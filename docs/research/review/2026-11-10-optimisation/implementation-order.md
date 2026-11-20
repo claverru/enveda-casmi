@@ -1,7 +1,7 @@
 # Optimisation implementation order, 2026-11-10
 
 Status: implemented on 2026-11-10; what was kept, rejected and measured is in
-[Training speed](../../../ongoing/training-speed.md#optimisation-pass-2026-11-10). The estimates below are the
+[Training speed](../../../engineering/training-speed.md#optimisation-pass-2026-11-10). The estimates below are the
 proposal's. One order for the items of [Part 1](transfers.md) (#1-14) and
 [Part 2](new-optimisations.md) (#15-21). Exact and cheap changes come first, then those that need GPU measurement, then
 the statistically equivalent ones and #18; #19 is dropped for now. Each step lands only after its check passes; the check is in

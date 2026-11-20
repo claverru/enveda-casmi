@@ -27,7 +27,7 @@ from enveda_casmi.glacier.training import (
     load_finetuned,
     prepared,
 )
-from enveda_casmi.training.lightning import fold_rows
+from enveda_casmi.training.lightning import role_rows
 
 MISSING_ENERGY = -1.0
 BAND_WIDTH = 10.0
@@ -38,12 +38,13 @@ CHUNK_BATCHES = 64
 class FinetuneCLI(CLISettings):
     model_config = describe(
         "Fine-tunes the released GLACIER weights on our labelled spectra through the "
-        "project port: fold-0 training rows of the spectra cache with a test adduct, "
+        "project port: the role table's training rows of the spectra cache with a test adduct, "
         "every library, both polarities, timsTOF rows as QTOF, at most "
         "--per-group spectra per structure x adduct x 10 eV energy band per pass "
-        "(a missing energy, coded -1, is its own band and enters as NaN); the fold-0 "
-        "validation structures and the --held-out molecules are excluded by "
-        "structure, metric key and raw InChIKey first block. End-to-end cosine "
+        "(a missing energy, coded -1, is its own band and enters as NaN); the "
+        "role table keeps the hold-out out by structure, metric key and raw InChIKey "
+        "first block. "
+        "End-to-end cosine "
         "intensity loss only (breakpoints under no_grad, fragment decoder in eval), "
         "AdamW, linear warm-up then cosine to zero over --steps, bf16 autocast. "
         "With --decoys (mine_glacier_decoys.py), the isomer-contrastive mode: only "
@@ -58,9 +59,6 @@ class FinetuneCLI(CLISettings):
 
     config: Path = Field(description="Experiment YAML file")
     released: Path = Field(description="Released GLACIER best.ckpt")
-    held_out: Path = Field(
-        description="molecules.parquet of probe-isomer-negatives-20k to exclude"
-    )
     output: Path = Field(description="Run directory to write")
     steps: int = Field(default=72000, description="Optimizer steps")
     batch_size: int = Field(default=32, description="Spectra per step")
@@ -100,29 +98,16 @@ class FinetuneCLI(CLISettings):
         run(self)
 
 
-def held_out_set(config, held_path: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
-    train, _, validation = fold_rows(config, 0)
-    structures = pl.read_parquet(
-        config.structures_dir / "structures.parquet",
-        columns=["structure", "metric_key"],
-    ).with_columns(pl.col("structure").cast(pl.Int64))
-    held = pl.concat(
-        [
-            validation.select(
-                pl.col("structure").cast(pl.Int64), source=pl.lit("validation")
-            ).unique("structure"),
-            pl.read_parquet(held_path).select(
-                pl.col("structure").cast(pl.Int64),
-                source=pl.lit("probe-isomer-negatives-20k"),
-            ),
-        ]
-    ).unique("structure", keep="first")
-    held = held.join(structures, on="structure", how="left")
+def held_out_set(config) -> tuple[pl.DataFrame, pl.DataFrame]:
+    train, _, held = role_rows(config)
+    held = held.select(
+        pl.col("structure").cast(pl.Int64), "metric_key", source=pl.lit("hold-out")
+    )
     return train, held
 
 
 def training_rows(cli: FinetuneCLI, config) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
-    train, held = held_out_set(config, cli.held_out)
+    train, held = held_out_set(config)
     raw = pl.read_parquet(
         config.raw_dir / "train.parquet", columns=["inchikey14", "instrument_type"]
     )
@@ -133,9 +118,6 @@ def training_rows(cli: FinetuneCLI, config) -> tuple[pl.DataFrame, pl.DataFrame,
     keys = pl.Series(raw["inchikey14"].gather(rows["row"]))
     instruments = raw["instrument_type"].gather(rows["row"]).to_list()
     rows = rows.with_columns(raw_key=keys)
-    held_keys = set(held["metric_key"].drop_nulls().to_list())
-    held_rows = labelled_rows_of(config, held["structure"])
-    held_raw = set(raw["inchikey14"].gather(held_rows).drop_nulls().to_list())
     rows = rows.with_columns(
         instrument=pl.Series(
             [
@@ -143,11 +125,6 @@ def training_rows(cli: FinetuneCLI, config) -> tuple[pl.DataFrame, pl.DataFrame,
                 for text, flag in zip(instruments, rows["timstof"].to_list())
             ]
         )
-    )
-    rows = rows.filter(
-        ~pl.col("structure").is_in(held["structure"].implode()),
-        ~pl.col("metric_key").is_in(list(held_keys)),
-        ~pl.col("raw_key").is_in(list(held_raw)),
     )
     unique = rows.select("structure", "normalized_smiles").unique("structure")
     with multiprocessing.get_context("fork").Pool(cli.workers) as pool:

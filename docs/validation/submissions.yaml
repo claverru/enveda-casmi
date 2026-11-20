@@ -1,0 +1,347 @@
+- number: 34
+  submitted: 2026-11-20 05:14:05
+  run_minutes: 16
+  score_minutes: 103
+  kind: main
+  parent: 29
+  title: ICEBERG gen ten adducts, five statistics, no lock
+  adds: "Submission 29's notebook (fast base, z-form rule 6, top 25, open regime) with the generator-plus-intensity fine-tuned ICEBERG (casmi-iceberg-finetuned v3) on its own query list of all ten test adducts (GLACIER stays on its four); molecules without GLACIER spectra use ICEBERG's own spread; setup 3: ICEBERG's five match statistics reduced by GLACIER's fitted weights, sd of GLACIER's five-statistic part, share .3, no rank-1 lock (iceberg_confident 1.01)"
+  detail: "Commit run about 16 min (joint 417 s, predict 481 s, RAM peak 17.2 GiB), visible .998 (ICEBERG reached no visible molecule). No Kaggle stand-in check (GPU quota rule); local CPU check of the channel. Main's read: five-statistic part at parity with entropy (.670 vs .664 [M+H]+). Public .444: .005 below setup 2 (33, .449), +.002 over sub 29 (.442), +.006 over setup 1 (32, .438). Scoring 103 min."
+  docs: docs/research/review/2026-11-20-iceberg-submission-setups.md
+- number: 33
+  submitted: 2026-11-20 04:59:36
+  run_minutes: 18
+  score_minutes: 107
+  kind: main
+  parent: 29
+  title: ICEBERG gen ten adducts, share .5
+  adds: "Submission 29's notebook (fast base, z-form rule 6, top 25, open regime) with the generator-plus-intensity fine-tuned ICEBERG (casmi-iceberg-finetuned v3) on its own query list of all ten test adducts (GLACIER stays on its four); molecules without GLACIER spectra use ICEBERG's own spread; setup 2: iceberg_share .5, rank-1 lock .5 kept"
+  detail: "Commit run about 18 min (joint 433 s, predict 498 s, RAM peak 17.2 GiB), visible .998 (ICEBERG reached no visible molecule). No Kaggle stand-in check (GPU quota rule); local CPU check of the channel. Public .449, the best: +.007 over sub 29 (.442), +.011 over setup 1 (32, .438). Scoring 107 min."
+  docs: docs/research/review/2026-11-20-iceberg-submission-setups.md
+- number: 32
+  submitted: 2026-11-20 04:57:36
+  run_minutes: 17
+  score_minutes: 99
+  kind: main
+  parent: 29
+  title: ICEBERG gen ten adducts, sub 29 recipe
+  adds: "Submission 29's notebook (fast base, z-form rule 6, top 25, open regime) with the generator-plus-intensity fine-tuned ICEBERG (casmi-iceberg-finetuned v3) on its own query list of all ten test adducts (GLACIER stays on its four); molecules without GLACIER spectra use ICEBERG's own spread; setup 1: share .3, rank-1 lock .5 (sub 29's settings)"
+  detail: "Commit run about 17 min (joint 426 s, predict 497 s, RAM peak 16.8 GiB), visible .998 (ICEBERG reached no visible molecule). No Kaggle stand-in check (GPU quota rule); local CPU check: on [M+H]+ alone the new channel gives sub 29's lists exactly; ten adducts, the no-GLACIER path and the warm-up run. Public .438: .004 below sub 29 (.442), +.007 over the fast base (19, .431). Scoring 99 min."
+  docs: docs/research/review/2026-11-20-iceberg-submission-setups.md
+- number: 31
+  submitted: 2026-11-19 18:44:38
+  run_minutes: 18
+  score_minutes: 37
+  kind: main
+  parent: 27
+  title: One-model ranker referenced-class1-e4
+  adds: "The one-model ranker run referenced-class1-e4 (trained on root tier-a-own-timstof) through predict_ranker.py with pre-ranker 100 lists and all-peak match arrays; the measured-peak store is passed (--references) but not read by this model; code bundle from make_code.sh with no argument (MEASURED_SPECTRA 1)"
+  detail: "Commit run about 18 min (joint 522 s, predict_ranker 548 s, RAM peak 17.0 GiB), visible .957. pseudo-hidden-400 .452 (tims .895, e180 .162) against the fast base's .462 (.956, .139) and Main's CPU replay tims .889. Pushed after the weekly GPU quota (30 h) ran out and Colab Pro raised it to 45 h; Quick Save versions were rejected for lacking submission.csv output. Public .412: +.056 over full-e4 (27, .356), .019 below the fast base (19, .431), .030 below the best (29, .442). Scoring 37 min."
+  docs: docs/data/registry.md
+- number: 30
+  submitted: 2026-11-19 09:45:47
+  run_minutes: 16
+  score_minutes: 100
+  kind: main
+  parent: 19
+  title: ICEBERG z-form, rank 1 frozen
+  adds: "Submission 19 on the fast base plus the fine-tuned ICEBERG (intensity network on our spectra) as rule 6: open-regime molecules with an [M+H]+ spectrum, top 25 of the final order, term (w/(1-w)) x GLACIER entropy weight x sd_G x z_ICEBERG with w = .3; rank 1 never moves (iceberg_confident 0)"
+  detail: Commit run about 16 min (joint 411 s, predict 467 s, RAM peak 17.0 GiB), visible .998 (ICEBERG reached no visible molecule). Submitted before the stand-in check on the user's order. Public .434, +.003 over 19 (.431), level with agreement. Scored within 100 min.
+  docs: docs/validation/submissions/iceberg-submissions.md
+- number: 29
+  submitted: 2026-11-19 09:33:36
+  run_minutes: 16
+  score_minutes: 112
+  kind: main
+  parent: 19
+  title: ICEBERG z-form, rank 1 by confidence
+  adds: "Submission 19 on the fast base plus the fine-tuned ICEBERG (intensity network on our spectra) as rule 6: open-regime molecules with an [M+H]+ spectrum, top 25 of the final order, term (w/(1-w)) x GLACIER entropy weight x sd_G x z_ICEBERG with w = .3; rank 1 stays when its softmax probability is at least .5 (rule 6's guard)"
+  detail: 'Commit run about 16 min (joint 458 s, predict 463 s, RAM peak 16.6 GiB), visible .998 (ICEBERG reached no visible molecule). Submitted before the stand-in check on the user''s order. Public .442, +.011 over 19 (.431), the best: letting ICEBERG move rank 1 under the .5 confidence guard pays. Scored within 112 min.'
+  docs: docs/validation/submissions/iceberg-submissions.md
+- number: 28
+  submitted: 2026-11-19 09:33:25
+  run_minutes: 16
+  score_minutes: 112
+  kind: main
+  parent: 19
+  title: ICEBERG z-form, rank 1 by agreement
+  adds: "Submission 19 on the fast base plus the fine-tuned ICEBERG (intensity network on our spectra) as rule 6: open-regime molecules with an [M+H]+ spectrum, top 25 of the final order, term (w/(1-w)) x GLACIER entropy weight x sd_G x z_ICEBERG with w = .3; confidence guard, and a new leader only when it is also GLACIER entropy's first"
+  detail: 'Commit run about 16 min (joint 437 s, predict 500 s, RAM peak 16.6 GiB), visible .998 (ICEBERG reached no visible molecule). Submitted before the stand-in check on the user''s order. Public .434, +.003 over 19, level with frozen: the GLACIER-agreement rule blocks the rank-1 moves that pay in confidence. Scored within 112 min.'
+  docs: docs/validation/submissions/iceberg-submissions.md
+- number: 27
+  submitted: 2026-11-19 03:21:51
+  run_minutes: 22
+  score_minutes: 43
+  kind: main
+  parent: 19
+  title: One-model ranker full-e4
+  adds: "The one-model cross-encoder ranker (runs/full-e4, 4 epochs) replaces predict.py after the joint v4 de novo step (64 samples): predict_ranker.py rebuilds the training caches' stages on the test set (set, encode, pool, candidates, GLACIER predicted peaks) and the ranker orders the class-2 world lists"
+  detail: 'Commit run about 22 min (joint 8.1 min, predict_ranker 12.9 min, RAM peak 17.5 GiB). Visible .793 (exact library matches lose to same-formula isomers; submitted without a visible gate on the user''s order). pseudo-hidden-400 .429 (tims .840, e180 .161) against the fast base''s .462 (.956, .139). Public .356, .075 below 19 (.431): the ranker alone loses on the board, by more than its pseudo-hidden gap (−.033). Scoring 43 min.'
+  docs: docs/ongoing/one-model-ranker.md
+- number: 26
+  submitted: 2026-11-18 20:22:12
+  run_minutes: 118
+  score_minutes: 169
+  kind: main
+  parent: 19
+  title: Fast base + GLACIER list
+  adds: Submission 19 on the fast base plus a GLACIER list, up to 25 structures of the 10 ppm window (3,000 closest kept) ranked by GLACIER match statistics alone, with the statistics cached for the rerank and union, passed through the shipped v14 ranker unrefitted
+  detail: 'Commit run about 118 min, visible .998, predict 6,648 s against the fast base''s 514 s (the window predictions cost about 102 min), RAM peak 20.0 GiB. List checks skipped at the user''s request. Public .400, .031 below 19 and .017 below 25: whole-window GLACIER candidates under the unrefitted ranker hurt more than the analogue list. Scoring 169 min.'
+  docs: docs/research/evaluation/candidate-entry-routes.md
+- number: 25
+  submitted: 2026-11-18 17:59:48
+  run_minutes: 21
+  score_minutes: 89
+  kind: main
+  parent: 19
+  title: Fast base + analogue list
+  adds: Submission 19 on the fast base (sub 17's speed-ups and stored member names, output-identical) plus an analogue list, up to 25 structures of the 10 ppm window ranked by the strong-foreign analogue score (Tanimoto × similarity³) and passed through the shipped v14 ranker unrefitted
+  detail: 'Commit run about 21 min, visible .998, predict 719 s (fast base 514 s, sub 19 920 s), RAM peak 17.5 GiB. Visible and stand-in list checks skipped at the user''s request. Public .417, .014 below 19: adding analogue candidates without a refit hurts the board. Scoring 89 min against 19''s 116, the fast base''s speed-ups at work.'
+  docs: docs/research/evaluation/candidate-entry-routes.md
+- number: 24
+  submitted: 2026-11-18 13:50:40
+  run_minutes: 24
+  kind: main
+  parent: 21
+  title: Learned fusion joint
+  adds: Submission 21's kernel (v10 ranker unrefitted) with the joint model swapped to the fusion joint (casmi-joint-novo-fusion, v4 recipe), whose learned fusion of encoder bits, MIST and the kNN prior, conditioned on adduct, neighbour cosine and bit frequency, replaces the fixed .5 blend and feeds both de novo and retrieval
+  detail: 'Commit run 24 min, visible .992. Local reads against v4 found@16 .329 vs .300 on 480 molecules and de novo found .398 vs .388 on 2,016 × 64; retrieval R-precision level, but over-confident (novel BCE .0282 vs .0268). Public .422, .009 below 21 (.431): the learned fusion loses on the board.'
+  docs: docs/validation/runs/overnight-2026-11-17.md
+- number: 23
+  submitted: 2026-11-17 23:22:33
+  run_minutes: 26
+  score_minutes: 140
+  kind: main
+  parent: 19
+  title: Joint v6 + refit
+  adds: Submission 19 with the joint model swapped to v6 (merged-64 recipe started from the carrier-aware MIST), candidate scorer and union refitted on v6 tables (GLACIER v15)
+  detail: Commit run about 26 min, visible .992. Local refit validation board-like .428. The fallback (v6 with sub 19's v14 ranker, visible .992) was not submitted. Public .423, .008 below 19.
+  docs: docs/data/registry.md
+- number: 18
+  submitted: 2026-11-16 23:45:20
+  run_minutes: 26
+  score_minutes: 120
+  kind: main
+  parent: 16
+  title: Simulated-encoder joint retrieval
+  adds: Joint model v5 (simulated-fragment encoder), retrieval from its encoder and bank with the .5 bits + MIST blend, refitted pre-ranker, v8 scorer and union refitted on validation rows only
+  detail: The board fell .036. The union was fitted on tables whose features did not match the kernel (old-encoder blend_cosine, a different old arm); the v5 encoder also retrieves natural products worse.
+  docs: docs/validation/submissions/sub18-diagnosis.md
+- number: 19
+  submitted: 2026-11-17 16:35:10
+  run_minutes: 23
+  score_minutes: 116
+  kind: main
+  parent: 16
+  title: Joint v4 encoder retrieval + refit
+  adds: Retrieval from the joint v4 encoder (.5 bits + MIST blend), candidate scorer and union refitted on that encoder's tables (GLACIER v14, all rows), fixed plausibility.py overlaid
+  detail: .431, +.022 over 16, the best. Local reads said level or worse; only the 332 held-out timsTOF set had it ahead, and those reads were of the judged-fit twin kernel, not the shipped one.
+  docs: docs/validation/submissions/sub18-diagnosis.md
+- number: 20
+  submitted: 2026-11-17 18:50:31
+  run_minutes: 24
+  kind: diagnostic
+  parent: 16
+  title: MIST-only retrieval
+  adds: "Diagnostic: retrieval from the joint v4 MIST fingerprint alone, v10 ranker"
+  detail: .428, level with 19 (.431) and 21; MIST alone as the retrieval fingerprint neither helps nor hurts on the board.
+  docs: docs/validation/submissions/sub18-diagnosis.md
+- number: 21
+  submitted: 2026-11-17 18:51:05
+  run_minutes: 24
+  kind: diagnostic
+  parent: 19
+  title: 19 without the refit
+  adds: "Diagnostic: joint v4 encoder retrieval (.5 blend) with the v10 ranker unrefitted"
+  detail: .431 at three decimals, ranked below 19 on the sorted board, so the ranker refit added under .001; retrieval from the joint encoder is the whole +.022 over 16.
+  docs: docs/validation/submissions/sub18-diagnosis.md
+- number: 22
+  submitted: 2026-11-17 19:01:21
+  run_minutes: 24
+  kind: diagnostic
+  parent: 16
+  title: v5 de novo only
+  adds: "Diagnostic: submission 16 with only the joint model switched to casmi-joint-novo-v5"
+  detail: .395, .014 below 16; the v5 de novo model hurts on its own, so most of sub 18's −.036 was v5 and the mismatched ranker added little.
+  docs: docs/validation/submissions/sub18-diagnosis.md
+- number: 1
+  submitted: 2026-11-11 22:39:14
+  run_minutes: 17.2
+  score_minutes: 51
+  kind: main
+  title: Retrieval baseline
+  adds: Spectral retrieval plus the decoder's de novo list, ranked by the gate scorer, with a refreshed kNN bank
+  detail: Bundle gate-scorer7-full. Local simulated weighted MRR@25 was .44-.48, so the .293 exposed the gap between our validation and the hidden test; the visible test scored .995, so the Kaggle pipeline itself was sound. This led to the board-like metric.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 2
+  submitted: 2026-11-12 12:50:31
+  run_minutes: 21.0
+  score_minutes: 47
+  kind: main
+  parent: 1
+  title: Graphless retrieval rows
+  adds: Structures v2 with graphless retrieval rows, the new bank rule, refitted pre-ranker and scorer
+  detail: Bundle gate-a2-full. +.002 is inside board noise; board-like predicted +.012 and the timsTOF set +.048.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 3
+  submitted: 2026-11-12 16:33:43
+  run_minutes: 21.7
+  score_minutes: 46
+  kind: main
+  parent: 2
+  title: Width 512 model
+  adds: 512-wide encoder and decoder (ft-512-a2)
+  detail: Bundle gate-512-full.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 4
+  submitted: 2026-11-12 17:02:45
+  run_minutes: 21.2
+  score_minutes: 46
+  kind: main
+  parent: 3
+  title: Board-weighted scorer
+  adds: Scorer fitted with board weighting and seven gap-to-best features
+  detail: Same model, bank and pre-ranker as 3; the +.020 is the scorer alone, as the board-like metric predicted (.291 to .319).
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 5
+  submitted: 2026-11-12 20:05:22
+  run_minutes: 18.8
+  score_minutes: 59
+  kind: diagnostic
+  parent: 4
+  title: Spectral list only
+  adds: "Diagnostic: rank the spectral-retrieval list alone"
+  detail: .156, about half of 4's .320, so the de novo list and the scorer carry half the score.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 6
+  submitted: 2026-11-12 20:05:25
+  run_minutes: 18.7
+  score_minutes: 59
+  kind: diagnostic
+  parent: 4
+  title: COCONUT first
+  adds: "Diagnostic: COCONUT and labelled candidates ranked above other PubChem"
+  detail: .306, .014 below the scorer's own order, so a hard database prior hurts.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 7
+  submitted: 2026-11-13 08:05:16
+  run_minutes: 25.7
+  score_minutes: 52
+  kind: main
+  parent: 4
+  title: Two-regime scorer
+  adds: ft-512-b3 model and a gated scorer (linear when the spectral match is strong, MLP when open) with analogue references
+  detail: Bundle gate-512-b3-gated-full. The board moved about a sixth of the board-like gain (.318 to .372).
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 8
+  submitted: 2026-11-14 02:26:19
+  run_minutes: 32.1
+  score_minutes: 59
+  kind: main
+  parent: 7
+  title: GLACIER rerank
+  adds: GLACIER forward model (MassSpecGym weights) reranks the top 25 with five match statistics
+  detail: Validation predicted +.022 board-like; the board fell .006 and the visible test dropped to .969 (top-1 changed on 22 of 400), so the rerank cost class-1 molecules.
+  docs: docs/research/encoder/forward-model-bets.md
+- number: 9
+  submitted: 2026-11-14 04:00:22
+  run_minutes: 32.0
+  score_minutes: 58
+  kind: main
+  parent: 7
+  title: Fine-tuned GLACIER
+  adds: GLACIER fine-tuned on our spectra for [M+H]+, [M-H]-, formate and Cl adducts, refitted fusion weights
+  detail: The largest single gain so far. Visible test stayed at .992.
+  docs: docs/research/encoder/forward-model-bets.md
+- number: 10
+  submitted: 2026-11-14 05:26:19
+  run_minutes: 24.7
+  score_minutes: 58
+  kind: main
+  parent: 9
+  title: Keep strong matches
+  adds: Molecules with a best spectral cosine of .90 or more keep the scorer's order (no rerank)
+  detail: Inside board noise; protects class 1.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 11
+  submitted: 2026-11-14 18:06:39
+  run_minutes: 24.2
+  score_minutes: 180
+  score_bound: true
+  kind: main
+  parent: 10
+  title: Formula union + MIST
+  adds: Same-formula pool union, fine-tuned MIST cosines and ChEBI / PubChemLite membership features in the open regime (GLACIER v5)
+  detail: Validation board-like .402 against v4's .391; the board moved .001.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 12
+  submitted: 2026-11-15 01:36:56
+  run_minutes: 149.5
+  score_minutes: 161
+  score_bound: true
+  kind: main
+  parent: 11
+  title: Joint de novo list
+  adds: The joint encoder-MIST-decoder model's de novo list (64 samples) replaces the decoder list; scorer and union refitted on it (GLACIER v6)
+  detail: Validation board-like .415. Commit run 149.5 min, of which 124 min rebuilding the bank memory.
+  docs: docs/research/encoder/joint-pipeline-next.md
+- number: 13
+  submitted: 2026-11-15 09:56:30
+  run_minutes: 46
+  score_minutes: 166
+  kind: main
+  parent: 12
+  title: 256 joint samples
+  adds: 256 joint samples in count order over T4 x 2, union weights refitted on the 256-sample lists (GLACIER v8)
+  detail: Local board-like predicted +.009; the board fell .003. More samples did not help.
+  docs: docs/research/evaluation/timstof-eval-set.md
+- number: 14
+  submitted: 2026-11-15 22:35:58
+  run_minutes: 36
+  score_minutes: 141
+  kind: main
+  parent: 12
+  title: ICEBERG term
+  adds: ICEBERG entropy term on the open-regime [M+H]+ top 25 and the precomputed bank memory
+  detail: The board fell .004; ICEBERG was dropped from later submissions.
+  docs: docs/validation/submissions/submission-iceberg.md
+- number: 15
+  submitted: 2026-11-16 04:33:46
+  run_minutes: 13.4
+  score_minutes: 16
+  kind: failed
+  parent: 12
+  title: Merged MIST (overlap)
+  adds: Version 1 of 15, with predict overlapped with the joint step
+  detail: Failed the hidden rerun; the overlap peaks GPU 0 at 14.5 GiB and leaves 6.2 GB RAM on 50 molecules, the likely cause. Resubmitted as 15 v2 with predict after the joint step.
+  docs: docs/data/registry.md
+- number: 15
+  submitted: 2026-11-16 05:17:44
+  run_minutes: 23
+  score_minutes: 135
+  kind: main
+  parent: 12
+  title: Merged MIST + class-2 refit
+  adds: Merged-20 joint model (merged MIST fine-tune) and the class-2 COCONUT refit of union weights and gated scorer (GLACIER v10), no ICEBERG
+  detail: Commit run 23 min, joint step 8.2 min.
+  docs: docs/validation/runs/class2-ranking/class2-coconut-refit.md
+- number: 16
+  submitted: 2026-11-16 09:52:54
+  run_minutes: 31.5
+  score_minutes: 138
+  kind: main
+  parent: 15
+  title: Merged-64 joint
+  adds: Merged-64 joint model (joint-novo-v4) in place of merged-20, faster GLACIER featurization (identical tensors)
+  detail: Commit run 31.5 min, visible 1.000, top-1 identical to 15 on the visible test.
+  docs: docs/validation/runs/overnight-2026-11-15.md
+- number: 17
+  submitted: 2026-11-16 11:33:37
+  run_minutes: 20.8
+  score_minutes: 127
+  kind: main
+  parent: 16
+  title: GBDT class-2 scorer
+  adds: LightGBM open-regime scorer fitted on pool-row class-2 truths with its union refit (GLACIER v12), plus four score-preserving speed-ups
+  detail: Expected class 2 +9 to +10 points on pool-row truths; the board fell .011, so hidden class-2 truths behave like library-prior molecules, not undocumented pool rows. Commit run 20.8 min, top-1 identical to 16 on the visible test.
+  docs: docs/research/review/2026-11-16-class2-board-gap.md

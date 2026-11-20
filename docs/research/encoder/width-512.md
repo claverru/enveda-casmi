@@ -2,7 +2,7 @@
 
 A 512-wide spectrum encoder (3 peak layers, 8 heads of 64) raises p̂ over the 256-wide one once three things are
 in place: QK-normalised peak attention, two GeMS-A passes and a stage-3 peak learning rate of 2e-4. Evidence from
-the night of 2026-11-10/11 ([night log](../../ongoing/autoresearch/width-512-night.md)); every number below is from
+the night of 2026-11-10/11 ([run log](../../validation/runs/width-512-night.md)); every number below is from
 that log unless linked otherwise.
 
 ## Result
@@ -18,7 +18,7 @@ and 256), both fine-tunes at a 2e-4 peak, re-validated at 2,008 × 32:
 p̂ levels: .0474 (512), .0422 and .0404 (256). The gain is width, not pretraining length: at 256 a second GeMS pass
 is level (stage 2: `encoder-screen-pre-wsd-cool2`; stage 3: the second row) and the rate makes no difference
 (`ft-wsd-5m-lr2-h` − `ft-wsd-5m-h`, 4e-4: p̂ +.0002 ± .0025). Unlike depth (6 layers, level on p̂,
-[encoder pretraining](../../ongoing/encoder-pretraining.md)), the true-mass gain reaches p̂, mostly on relatives.
+[encoder pretraining](../../validation/runs/encoder-pretraining.md)), the true-mass gain reaches p̂, mostly on relatives.
 
 ## Recipe
 
@@ -55,7 +55,9 @@ is level (stage 2: `encoder-screen-pre-wsd-cool2`; stage 3: the second row) and 
 - **The decoder at token width 512** learns the same as at 256 in pretraining (5M losses equal), so the stage-3 gain
   is the encoder's.
 - **Not yet tried:** QK norm on the mixing layer and detector (`qkmix`), stop-gradient from the decoder into the
-  spectrum tokens (`sgdec`, built, unrun), a full-cache decoder at token width 512 (planned for the weekend of
-  2026-11-14, [full-cache pretraining](../../ongoing/full-pretraining.md)).
+  spectrum tokens (`sgdec`, built, unrun). The full-cache decoder at token width 512 is built
+  (`pretrain-full-t512-cool`, [full-cache pretraining](../../validation/runs/full-cache-pretraining.md#pretrain-full-t512-and-cooldown-token-width-512))
+  and is the 512 line's decoder.
+- **Stop rule** for a 512 fine-tune: [width-512 night](../../validation/runs/width-512-night.md#stop-rule-for-a-512-fine-tune).
 - **Prediction:** `predict.py` runs fp16; an unnormalised 512 encoder (logits in the millions) would overflow there,
   the QK-norm one does not ([night artifacts](../review/2026-11-11-night-artifacts.md)).

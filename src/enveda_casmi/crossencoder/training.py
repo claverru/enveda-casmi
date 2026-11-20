@@ -1,0 +1,392 @@
+import math
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from enveda_casmi.crossencoder.batches import (
+    NOVO_SCALARS,
+    ListBatches,
+    evaluation_plan,
+    mixed_plan,
+    training_plan,
+)
+from enveda_casmi.crossencoder.metrics import (
+    MISSING_RANK,
+    listwise_loss,
+    reciprocal,
+    truth_ranks,
+)
+from enveda_casmi.crossencoder.model import FAMILIES, Ranker
+from enveda_casmi.crossencoder.store import (
+    BIT_EMBEDDING,
+    CLASS_WEIGHTS,
+    FORWARD_SOURCES,
+    MATCHED_SHARE,
+    WORLDS,
+    Cache,
+)
+from enveda_casmi.training.runs import ClippedModule, configure_compiler
+
+PEAK_DROP = 0.3
+FAMILY_DROP = 0.1
+EXCLUDABLE = (*FAMILIES, "novo", "match")
+WARMUP = 0.03
+DECAY = 0.01
+BETAS = (0.9, 0.98)
+HELD_OUT = "heldout"
+MONITOR = "class2/novel_mrr25"
+PREFETCH = 2
+
+
+def training_loss(
+    model: Ranker,
+    batch: dict,
+    peak_drop: float,
+    reader_loss: bool,
+    world_weight: float = 0.0,
+    world_pos_weight: float = 1.0,
+    world_target: str = "world",
+) -> torch.Tensor:
+    scores, reader, world = model.world_parts(batch, peak_drop)
+    if "masked" in batch:
+        scores = scores.masked_fill(batch["masked"], -torch.inf)
+        reader = reader.masked_fill(batch["masked"], -torch.inf)
+    loss = listwise_loss(scores, batch["truth"])
+    if reader_loss:
+        loss = loss + listwise_loss(reader, batch["truth"])
+    if world is not None:
+        if world_target == "leader":
+            truth = batch["truth"]
+            rows = torch.arange(len(truth), device=truth.device)
+            leading = batch["scalars"][rows, truth.clamp(min=0), 2] >= 1 - 1e-6
+            target = leading & (truth >= 0)
+        else:
+            target = batch["worlds"] == 0
+        loss = loss + world_weight * F.binary_cross_entropy_with_logits(
+            world,
+            target.to(world.dtype),
+            pos_weight=world.new_tensor(world_pos_weight),
+        )
+    return loss
+
+
+def step_loss(compiled: bool):
+    if not compiled:
+        return training_loss
+    configure_compiler()
+    return torch.compile(training_loss, dynamic=True)
+
+
+def attach_inputs(model: Ranker, cache: Cache) -> None:
+    model.load_bit_embedding(cache.pack / BIT_EMBEDDING)
+
+
+def excluded(batch: dict, names) -> dict:
+    for name in names:
+        if name == "novo":
+            batch["scalars"][..., NOVO_SCALARS] = 0.0
+        else:
+            batch["drops"][:, FAMILIES.index(name)] = True
+    return batch
+
+
+def mean_of(frame: pl.DataFrame, column: str) -> float:
+    return float(frame[column].mean()) if frame.height else float("nan")
+
+
+class RankerModule(ClippedModule):
+    def __init__(self, options: dict, cache: Cache | None = None):
+        super().__init__()
+        self.save_hyperparameters("options")
+        self.options = options
+        self.model = Ranker(
+            tuple(options["exclude"]),
+            options.get("prior_tower", False),
+            options.get("peak_frequency", False),
+            options.get("analogues", False),
+            options.get("spectral_margin", False),
+            options.get("discriminative_bits", False),
+            options.get("spectral_additive", False),
+            options.get("world_head", False),
+            options.get("world_leader", False),
+            options.get("own_reference", False),
+            options.get("reference_peaks", False),
+            tuple(
+                FORWARD_SOURCES.index(name)
+                for name in options.get("forward_models", ["glacier"])
+            ),
+        )
+        self.loss = training_loss
+        self.cache = cache
+        self.rows = [[] for _ in WORLDS]
+        self.world_hits = [[] for _ in WORLDS]
+
+    def setup(self, stage: str) -> None:
+        if self.cache is None:
+            self.cache = Cache(
+                Path(self.options["root"]),
+                Path(self.options["pack"]),
+                self.options["depth"],
+                tuple(self.options["exclude"]),
+                self.options.get("analogues", False),
+                self.options.get("spectral_margin", False),
+                self.options.get("own_reference", False),
+                self.options.get("reference_peaks", False),
+                tuple(self.options.get("forward_models", ["glacier"])),
+            )
+        attach_inputs(self.model, self.cache)
+        self.loss = step_loss(self.options["compile"])
+
+    def training_step(self, batch: dict, _: int) -> torch.Tensor:
+        if self.options["bit_noise"] > 0:
+            batch = self.model.with_noise(batch, self.options["bit_noise"])
+        loss = self.loss(
+            self.model,
+            batch,
+            self.options["peak_drop"],
+            self.options.get("reader_loss", False),
+            *(
+                (
+                    self.options.get("world_weight", 0.1),
+                    self.options.get("world_pos_weight", 1.0),
+                    self.options.get("world_target", "world"),
+                )
+                if self.model.world_head
+                else ()
+            ),
+        )
+        self.log("train/loss", loss, batch_size=len(batch["truth"]))
+        return loss
+
+    def validation_step(self, batch: dict, _: int, dataloader_idx: int = 0) -> None:
+        truth = batch["truth"]
+        scores, reader, world = self.model.world_parts(batch)
+        if world is not None:
+            self.world_hits[dataloader_idx].append(
+                ((world > 0) == (dataloader_idx == 0)).float().cpu()
+            )
+        rolled = self.model(batch, rolled=True) if dataloader_idx == 1 else None
+        self.record(dataloader_idx, batch, scores, truth, rolled, reader)
+
+    def record(self, world, batch, scores, truth, rolled, reader) -> None:
+        slot = truth.clamp(min=0).unsqueeze(1)
+        same = batch["formulas"] == batch["formulas"].gather(1, slot)
+        frame = {
+            "molecule": batch["molecules"].cpu().numpy(),
+            "rank": truth_ranks(scores, truth).cpu().numpy(),
+            "reader": truth_ranks(reader, truth).cpu().numpy(),
+            "same": truth_ranks(scores, truth, same).cpu().numpy(),
+            "novo": truth_ranks(scores, truth, batch["novo"]).cpu().numpy(),
+            "in_novo": (batch["novo"].gather(1, slot).squeeze(1) & (truth >= 0))
+            .cpu()
+            .numpy(),
+            "loss": [float(listwise_loss(scores, truth))] * len(truth),
+        }
+        if rolled is not None:
+            frame["rolled"] = truth_ranks(rolled, truth).cpu().numpy()
+        self.rows[world].append(pl.DataFrame(frame))
+
+    def on_validation_epoch_end(self) -> None:
+        molecules = self.cache.molecules.with_row_index("molecule").with_columns(
+            pl.col("molecule").cast(pl.Int64)
+        )
+        logged = {}
+        for world, parts in enumerate(self.rows):
+            if not parts:
+                continue
+            frame = pl.concat(parts).join(molecules, on="molecule")
+            frame = frame.with_columns(
+                mrr=pl.Series(reciprocal(frame["rank"].to_numpy())),
+                first=(pl.col("rank") == 1).cast(pl.Float64),
+                same_first=(pl.col("same") == 1).cast(pl.Float64),
+                listed=(pl.col("rank") < MISSING_RANK).cast(pl.Float64),
+            )
+            name = f"class{world + 1}"
+            novel = frame.filter("novel")
+            logged |= {
+                f"{name}/listed": mean_of(frame, "listed"),
+                f"{name}/first": mean_of(frame, "first"),
+                f"{name}/mrr25": mean_of(frame, "mrr"),
+                f"{name}/reader_mrr25": float(
+                    reciprocal(frame["reader"].to_numpy()).mean()
+                ),
+                f"{name}/novel_first": mean_of(novel, "first"),
+                f"{name}/novel_mrr25": mean_of(novel, "mrr"),
+                f"{name}/coconut_mrr25": mean_of(frame.filter("coconut"), "mrr"),
+                f"{name}/other_mrr25": mean_of(frame.filter(~pl.col("coconut")), "mrr"),
+                f"{name}/same_formula_first": mean_of(frame, "same_first"),
+                f"{name}/loss": mean_of(frame, "loss"),
+            }
+            if world == 1:
+                novel = novel.with_columns(
+                    rolled_mrr=pl.Series(reciprocal(novel["rolled"].to_numpy()))
+                )
+                logged |= {
+                    f"{name}/novel_rolled_mrr25": mean_of(novel, "rolled_mrr"),
+                    f"{name}/novel_spectrum_gain": mean_of(novel, "mrr")
+                    - mean_of(novel, "rolled_mrr"),
+                }
+            if world == 0:
+                copy = frame.filter("exact_copy")
+                other = frame.filter(~pl.col("exact_copy"))
+                logged |= {
+                    "class1/first_exact_copy": mean_of(copy, "first"),
+                    "class1/first_no_copy": mean_of(other, "first"),
+                }
+            if world == 2:
+                inside = frame.filter("in_novo").with_columns(
+                    novo_mrr=pl.Series(
+                        reciprocal(frame.filter("in_novo")["novo"].to_numpy())
+                    )
+                )
+                logged["class3/novo_mrr"] = mean_of(inside, "novo_mrr")
+        self.rows = [[] for _ in WORLDS]
+        for world, hits in enumerate(self.world_hits):
+            if hits:
+                logged[f"class{world + 1}/world_accuracy"] = float(
+                    torch.cat(hits).mean()
+                )
+        self.world_hits = [[] for _ in WORLDS]
+        logged |= {
+            f"train/share_{name.replace(' ', '')}_epoch{epoch + 1}": float(value)
+            for epoch, shares in enumerate(self.options["shares"])
+            for name, value in zip(WORLDS, shares, strict=True)
+        }
+        self.log_dict(logged, sync_dist=False)
+
+    def configure_optimizers(self):
+        optimiser = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.options["learning_rate"],
+            betas=BETAS,
+            weight_decay=DECAY,
+            fused=True,
+        )
+        total = self.options["steps"]
+        warmup = max(1, int(WARMUP * total))
+
+        def factor(step: int) -> float:
+            if step < warmup:
+                return (step + 1) / warmup
+            progress = (step - warmup) / max(1, total - warmup)
+            return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+
+        schedule = torch.optim.lr_scheduler.LambdaLR(optimiser, factor)
+        return {
+            "optimizer": optimiser,
+            "lr_scheduler": {"scheduler": schedule, "interval": "step"},
+        }
+
+
+def loader(dataset: ListBatches, workers: int) -> DataLoader:
+    return DataLoader(
+        dataset,
+        batch_size=None,
+        shuffle=False,
+        num_workers=workers,
+        persistent_workers=workers > 0,
+        prefetch_factor=PREFETCH if workers else None,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+
+def training_set(
+    cache: Cache,
+    tokens: int,
+    epochs: int,
+    seed: int,
+    prior_drop: float,
+    hard: bool,
+    dropped_libraries: tuple[str, ...] = (),
+    extra: Cache | None = None,
+    extra_share: float = 0.0,
+    weights: tuple[float, ...] = CLASS_WEIGHTS,
+) -> tuple[Dataset, np.ndarray]:
+    if extra is None:
+        molecules, worlds, shares = training_plan(
+            cache, tokens, epochs, seed, hard, dropped_libraries, weights
+        )
+        return (
+            ListBatches(
+                cache,
+                molecules,
+                worlds,
+                seed,
+                True,
+                False,
+                hard,
+                FAMILY_DROP,
+                prior_drop,
+                MATCHED_SHARE,
+            ),
+            shares,
+        )
+    chosen, worlds, order, shares = mixed_plan(
+        cache,
+        extra,
+        tokens,
+        epochs,
+        seed,
+        hard,
+        extra_share,
+        dropped_libraries,
+        weights,
+    )
+    main = ListBatches(
+        cache,
+        chosen[0],
+        worlds[0],
+        seed,
+        True,
+        False,
+        hard,
+        FAMILY_DROP,
+        prior_drop,
+        MATCHED_SHARE,
+    )
+    added = ListBatches(
+        extra,
+        chosen[1],
+        worlds[1],
+        seed + 1,
+        True,
+        False,
+        hard,
+        FAMILY_DROP,
+        prior_drop,
+        0.0,
+        True,
+    )
+    return Mixed([main, added], order), shares
+
+
+def evaluation_sets(cache: Cache, tokens: int, seed: int) -> list[ListBatches]:
+    held = cache.split(HELD_OUT)
+    sets = []
+    for world in range(len(WORLDS)):
+        molecules, worlds = evaluation_plan(
+            cache, cache.eligible(world, held), world, tokens
+        )
+        sets.append(
+            ListBatches(
+                cache, molecules, worlds, seed, False, world == 1, False, 0.0, 0.0, 0.0
+            )
+        )
+    return sets
+
+
+class Mixed(Dataset):
+    def __init__(self, parts: list[ListBatches], order: np.ndarray):
+        self.parts = parts
+        self.order = order
+
+    def __len__(self) -> int:
+        return len(self.order)
+
+    def __getitem__(self, index: int) -> dict:
+        part, item = self.order[index]
+        return self.parts[part][int(item)]

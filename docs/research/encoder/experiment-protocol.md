@@ -1,6 +1,8 @@
 # Experiment protocol for pretraining changes (research, 2026-11-13)
 
-How to judge a change to the [simulated-fragment stage](../../ongoing/simulated-fragments.md) faster and with a
+**Sets superseded (2026-11-20):** the fold-0 validation rows of `fold_rows` used here are replaced by the read fold of [data splits](../../ongoing/data-splits.md).
+
+How to judge a change to the [simulated-fragment stage](../../validation/runs/simulated-fragments.md) faster and with a
 decision that holds: the noise floor between screens, which epoch and metric decide, whether a probe can replace the
 screen, where the pipeline's time goes, and the next experiments ranked by effect per GPU hour. Read-only on run
 outputs (60 screens, their per-epoch validation rows and logs); CPU probes on saved stage weights (4 threads, nice
@@ -190,7 +192,7 @@ the per-peak random draws under .3 s; neither is worth touching.
 - **GPU-bound.** One worker collates a 128-structure batch in 102 ms, 93 ms of it the formula candidates [probe]; 12
   workers supply about 118 batches a second against 15 steps. The loader needs nothing.
 - **The step is eager.** 66 ms for 256 spectra; the screen's compiled step is 88 ms with a 2.5M-row kNN search and
-  the detector on top. Compiling the fine-tune's losses gave +39% ([training speed](../../ongoing/training-speed.md)).
+  the detector on top. Compiling the fine-tune's losses gave +39% ([training speed](../../engineering/training-speed.md)).
   Expected here 26 → 19-21 min less 1-3 min of compilation [est.]; measure with a 3-minute profile when the GPU is
   free before adopting.
 - **Padding in the head.** Every batch is 100 peaks wide and spectra hold 57-61 peaks, so 40% of the 256 × 100 ×
@@ -206,7 +208,7 @@ the per-peak random draws under .3 s; neither is worth touching.
 | Per-peak targets, 3 passes | .0510 | .0400 | .0390 | .0379 |
 
 - The stage ran at a peak rate of 2e-4 (the YAML's `trainer.learning_rate`), not the 4e-4 the
-  [setup table](../../ongoing/simulated-fragments.md#setup) states.
+  [setup table](../../validation/runs/simulated-fragments.md#setup) states.
 - The per-worker formula cache grows with distinct formulas (253,513 in 1M structures, about 4.5 kB each): about
   .5 GB per worker over three passes of 1M, under 1 GB per worker for 4M in one pass [est.]. Not a risk at 39 GB.
 

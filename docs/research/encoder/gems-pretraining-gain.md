@@ -1,9 +1,12 @@
 # What GeMS-A ELECTRA pretraining changes, and why it has not reached novel p̂
 
-**Status, 2026-11-09.** Analysis only. No source, config or queue changes, no GPU. It covers the final epoch (4) of
+**Status, 2026-11-10.** E1 ran: on the clean unseen rows stage 1 lifts p̂ +.0091 ± .0026 (novel +.0069 ± .0033) and
+stage 2 is kept ([staged fine-tunes](../../validation/runs/staged-fine-tunes.md#re-validation-at-2048--32)); E2's P0 probe was level, so the decoder ELECTRA
+detector was not built ([P0](../../validation/runs/staged-fine-tunes.md#p0-strength-recalibration-from-the-pool-p0-ft-clean-p0-ft-nopair)). The analysis below
+is of 2026-11-09: analysis only. No source, config or queue changes, no GPU. It covers the final epoch (4) of
 `ft-clean`, `ft-nopair` and `ft-nopair-warm`, the encoder-only screens and their `metrics.csv` files, and spectrum
 features for the 2,008 screen molecules. `ft-clean-warm` had not finished when this was written. Setup and the
-stage test are in [Encoder pretraining on GeMS](../../ongoing/encoder-pretraining.md).
+stage test are in [Encoder pretraining on GeMS](../../validation/runs/encoder-pretraining.md).
 
 Tags: [local] measured here; [est.] estimate; [memory] literature recalled, not re-fetched.
 
@@ -316,7 +319,7 @@ The decoder needs those two to convert a near-threshold molecule.
 | More GeMS-A passes | 976 steps gave +.003 novel true mass; a full pass (82k steps) gave +.022. Even another +.01 would add rare bits to dead-zone molecules that miss 17 rare and 2.4 common bits. It is also an epoch-count run |
 | Higher fake rate, harder fakes | `graded` (exact-mass fakes) was level with `clean`, and G (`samerun`) was harder yet taught less. Detection is at .96-.97 and the formula signal is already taken |
 | Pretraining the context and adduct path | GeMS-A has no adduct, energy or instrument labels, so there is nothing to learn. The timsTOF and adduct slices show no distinct gain |
-| ELECTRA as an auxiliary loss in fine-tuning, layer-wise learning rates, freezing early layers | The pretrained margin erodes only partly: the screen holds +.017 from epoch 3; the fine-tune falls from +.019 to +.015 between epochs 3 and 4. Protecting it might keep about +.005 of bits, which would land on the same far molecules. Freezing also removes the graph-loss gradient that trains the encoder in the champion recipe ([Encoder-only screen](../../ongoing/encoder-screen.md#why-a-screen)) |
+| ELECTRA as an auxiliary loss in fine-tuning, layer-wise learning rates, freezing early layers | The pretrained margin erodes only partly: the screen holds +.017 from epoch 3; the fine-tune falls from +.019 to +.015 between epochs 3 and 4. Protecting it might keep about +.005 of bits, which would land on the same far molecules. Freezing also removes the graph-loss gradient that trains the encoder in the champion recipe ([Encoder-only screen](../../validation/runs/encoder-screen.md#why-a-screen)) |
 | Precursor-balanced GeMS sampling for small molecules | GeMS-A is already .57 under m/z 250. The small-molecule gap is not a data gap |
 | Combining ELECTRA with intensity fakes | `mixed` closed: level on bits, diluted the m/z signal |
 

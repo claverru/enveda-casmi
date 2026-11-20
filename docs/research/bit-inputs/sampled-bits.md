@@ -1,7 +1,7 @@
 # Sampled bit sets: why they help and what to try next
 
 **Status, 2026-11-08.** Follow-up 1 ran as `sampledinfer-e5` and was behind at 16 samples ([fine-tuning
-night](../../ongoing/autoresearch/finetuning-night.md)); follow-up 4 became [Pretraining bit
+night](../../validation/runs/finetuning-night.md)); follow-up 4 became [Pretraining bit
 inputs](pretraining-bits.md). Follow-ups 2 and 3 were not run, and sampled training sets were not adopted.
 
 Research of 2026-11-06 from the two runs' `metrics.csv` files.

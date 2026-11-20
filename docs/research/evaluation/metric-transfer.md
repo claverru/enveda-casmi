@@ -1,8 +1,8 @@
 # Which metrics transfer across training stages
 
 **Status, 2026-11-09.** Analysis only; nothing adopted. Recommends the decision criteria for the encoder-only screen
-([Encoder-only screen](../../ongoing/encoder-screen.md)) and the stage 1 pretraining screens
-([Encoder pretraining](../../ongoing/encoder-pretraining.md)), and when a fine-tune needs the 2,008-molecule
+([Encoder-only screen](../../validation/runs/encoder-screen.md)) and the stage 1 pretraining screens
+([Encoder pretraining](../../validation/runs/encoder-pretraining.md)), and when a fine-tune needs the 2,008-molecule
 re-validation. Why GeMS-A pretraining helps novel molecules is in
 [GeMS pretraining gain](../encoder/gems-pretraining-gain.md); false strength against size is in
 [False strength](../encoder/false-strength.md).
@@ -129,7 +129,7 @@ Bootstrap SE: recall, rare recall and true mass .015-.023; precision, gap and fa
   with atoms. Within exact atom counts its correlation with novel truth rate falls from −.31 to −.01/−.07 (novel S
   −.12/−.19). Relatives S keep −.36/−.42. This matches [False strength](../encoder/false-strength.md). Per-molecule
   prediction does not say whether lowering false strength helps: the dose-response probe in
-  [Encoder pretraining](../../ongoing/encoder-pretraining.md) shows silencing false tokens raises p̂ causally.
+  [Encoder pretraining](../../validation/runs/encoder-pretraining.md) shows silencing false tokens raises p̂ causally.
 - **Precision is size-masked, not empty.** Raw, it is anti-predictive (AUC .39), since precision × 64 / recall is the
   on-bit count and grows with size (correlation with atoms .53 novel, .66 relatives). With size held fixed it
   predicts (AUC .76 novel), but recall carries all of it.

@@ -55,3 +55,6 @@ score *args:
 
 submissions:
     uv run --locked kaggle competitions submissions enveda-CASMI26-molecule-id-mass-spectra -v
+
+dashboard *args:
+    {{python}} scripts.tools.serve_dashboard "$@"

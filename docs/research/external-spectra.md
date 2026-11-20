@@ -1,9 +1,10 @@
 # External spectra
 
 **Status, 2026-11-11.** TIMS-Bench's library parquet read on 2026-11-11. Sources surveyed and checked against our training data on 2026-11-06. The GNPS ion-mobility
-spectra already in `train.parquet` were re-flagged as timsTOF ([timsTOF flag fix](../ongoing/autoresearch/bit-pretraining.md));
-the Multiplex Synthesis Library and GeMS are untried ideas in the [backlog](../backlog/untried-ideas.md#representation).
-Nothing here has been added to training.
+spectra already in `train.parquet` were re-flagged as timsTOF ([timsTOF flag fix](../validation/runs/bit-pretraining.md));
+GeMS-A became the stage-1 encoder pretraining corpus ([run log](../validation/runs/encoder-pretraining.md)); the
+Multiplex Synthesis Library is an untried bank-reference idea in the [backlog](../backlog/untried-ideas.md#retrieval).
+Nothing else here has been added to training.
 
 Survey from byte-range peeks (a few kB) at GNPS MGF headers and the ReDU metadata dump; counts marked "est." come
 from spectra per kB in sampled ranges times the file size. The overlap check downloaded only MGF header lines.
@@ -65,13 +66,27 @@ parse. GNPS files: `https://external.gnps2.org/gnpslibrary/<LIBRARY>.mgf` (Multi
   joined by ester or amide bonds. The 77,177 new passing structures equal 28% of our train keys, all Orbitrap
   positive mode.
 
+### MassBank 2026.03 and Multiplex against our labelled structures (2026-11-14)
+
+`scripts/adhoc/probe_external_banks.py`, output `outputs/experiments/database-members/banks/`, by metric key against
+the labelled structures:
+
+- **MassBank 2026.03**: 137,882 spectra of 18,190 structures. Of these, 15,924 spectra (8,042 structures, 1,370 absent
+  from the pool) have no labelled structure, but only 2,880 are on test adducts: most are EI-B (8,770, GC-MS, mostly
+  `Fac_Eng_Univ_Tokyo`). Negligible as bank references.
+- **Multiplex FILTERED**: 270,901 spectra of 83,049 structures; 217,854 spectra of 80,262 structures are new (72,140
+  absent from the pool), 203,175 on test adducts, all positive Orbitrap. Validation cannot measure the effect of
+  adding it to the bank, because every validation truth is labelled. Adding it also needs an encoder pass over the
+  spectra (GPU), and with noisy positional labels it risks strong wrong matches that send molecules to the matched
+  regime.
+
 ### GNPS ion-mobility libraries are timsTOF spectra already in `gnps`
 
 - All 7,293 and 5,356 keys are ours. Train `gnps` has 26,534 spectra with `instrument_type == "ToF"`, and 24,619 of
   them sit on the ion-mobility keys; GNPS writes these libraries as `LC-ESI-ToF`. REFRAME-CCS (7,219 spectra) is the
   same set as TIMS-Bench's `reframe_ms2s_with_ccs.parquet`, so these are timsTOF spectra.
 - Our timsTOF flag required "tims" in `instrument_type`, so they were flagged as other instruments. Fixed on
-  2026-11-06 ([timsTOF flag fix](../ongoing/autoresearch/bit-pretraining.md)).
+  2026-11-06 ([timsTOF flag fix](../validation/runs/bit-pretraining.md)).
 
 ### TIMS-Bench (Zenodo 20816379)
 

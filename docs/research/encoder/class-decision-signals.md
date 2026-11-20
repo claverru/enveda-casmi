@@ -1,6 +1,6 @@
 # Class 2 against class 3: confidence signals (research, 2026-11-11)
 
-Research note for the [retrieval-capacity study](../../ongoing/retrieval-capacity.md): which signals tell "the truth
+Research note for the [retrieval-capacity study](retrieval-capacity.md): which signals tell "the truth
 is in the candidate database" (class 2) from "it is not" (class 3), and which no-training probes on saved data would
 measure them. No scripts were run. Local numbers come from
 [same-molecule and conditions](same-molecule-and-conditions.md) and the `summary.md` of the runs named below.
@@ -150,7 +150,7 @@ new substances (few references, high IDs).
   out correct database ones, so a common score is not a class decision [local, .148 class 3 against .316 class 1].
 - **MS2Mol** (Enveda): its confidence scorer's top 10% reach 63% close-match [verified, abstract via search].
   Kaggle participants keep a protected database list above generated candidates (.464 against .456, unverified,
-  [backlog](../../backlog/untried-ideas.md)).
+  [backlog](../../backlog/untried-ideas.md#retrieval)).
 
 No CASMI entry published a "do not trust retrieval" rule; COSMIC's FDR cut-off is the nearest thing.
 

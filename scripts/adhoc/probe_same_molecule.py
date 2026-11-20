@@ -36,6 +36,8 @@ PAIRINGS = {
     "other_adduct_energy": "different adduct and energy",
 }
 
+TIMSTOF_OFF = False
+
 
 class ProbeOptions(BaseModel):
     model_config = ConfigDict(
@@ -61,6 +63,11 @@ class ProbeOptions(BaseModel):
         default=None,
         description="Lightning checkpoint of an encoder-only screen or a fine-tune; "
         "exclusive with --encoder-weights",
+    )
+    timstof_off: bool = Field(
+        default=False,
+        description="Set every query's timsTOF input to 0 (prior, bits, formula and "
+        "query embedding); the bank keeps its own flags",
     )
     encoder_weights: Path | None = Field(
         default=None,
@@ -187,6 +194,8 @@ def encode_spectra(encoder, dataset, frame: pl.DataFrame, fingerprints: bool):
         chosen = spectra[start : start + SPECTRUM_BATCH]
         batch = spectrum_tensors(dataset.arrays, chosen, dataset.row_positions[chosen])
         batch = batch_to(batch, device)
+        if TIMSTOF_OFF:
+            batch["timstof"] = torch.zeros_like(batch["timstof"])
         owners = torch.arange(len(chosen), device=device)
         own = structures[start : start + SPECTRUM_BATCH].to(device)
         with torch.autocast(device.type, dtype=torch.bfloat16):
@@ -195,7 +204,11 @@ def encode_spectra(encoder, dataset, frame: pl.DataFrame, fingerprints: bool):
                 found, scores, _, _ = memory.search(query, own)
                 prior = memory.prior(found, scores, owners, len(chosen))
                 logit = encoder.predictor.logits(
-                    peaks, padding, owners, pool_prior.prior_logit(prior)
+                    peaks,
+                    padding,
+                    owners,
+                    pool_prior.prior_logit(prior),
+                    batch["peak_tokens"],
                 )
                 logits.append(logit.float())
         queries.append(query.float())
@@ -211,6 +224,8 @@ def encode_molecules(encoder, loader, dataset, nearest: dict, device):
     logits, groups = [], []
     for batch in tqdm(loader, desc="molecules"):
         batch = batch_to(batch, device)
+        if TIMSTOF_OFF:
+            batch["timstof"] = torch.zeros_like(batch["timstof"])
         with torch.autocast(device.type, dtype=torch.bfloat16):
             logits.append(encoder(batch).logits.float())
         groups += batch["groups"].tolist()
@@ -468,7 +483,22 @@ def retrieval_rows(frame, memory, banks: dict, found: dict) -> pl.DataFrame:
 
 
 def fingerprint_rows(frame: pl.DataFrame, memory, logits) -> pl.DataFrame:
-    ranked = rank_fingerprints(memory, logits, frame["structure"].to_numpy())
+    structures = frame["structure"].to_numpy()
+    ranked = rank_fingerprints(memory, logits, structures)
+    truth = torch.cat(
+        [
+            memory.unpack(
+                torch.from_numpy(
+                    structures[start : start + STRUCTURE_CHUNK].astype(np.int64)
+                ).to(logits.device)
+            )
+            for start in range(0, len(structures), STRUCTURE_CHUNK)
+        ]
+    ).bool()
+    predicted = logits > 0
+    hits = (predicted & truth).sum(dim=1).float()
+    ranked["bit_recall"] = (hits / truth.sum(dim=1).clamp(min=1)).cpu().numpy()
+    ranked["bit_precision"] = (hits / predicted.sum(dim=1).clamp(min=1)).cpu().numpy()
     return frame.with_columns(
         **{name: pl.Series(values) for name, values in ranked.items()}
     )
@@ -557,6 +587,8 @@ def main() -> None:
     args, overrides = parse_experiment_arguments(ProbeOptions)
     if (args.checkpoint is None) == (args.encoder_weights is None):
         raise ValueError("give exactly one of --checkpoint and --encoder-weights")
+    global TIMSTOF_OFF
+    TIMSTOF_OFF = args.timstof_off
     config = load_config(args.config, overrides=overrides)
     run_dir = config.paths.output_root / args.run_id
     run_dir.mkdir(parents=True, exist_ok=False)

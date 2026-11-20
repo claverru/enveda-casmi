@@ -159,8 +159,8 @@ Recall of true bits by heteroatom in the bit's environment (novel S):
   - The weight learns per bit what the post-hoc γ could not: the relatives' complete share fell .05 at γ .25.
 - **Counter-evidence.**
   - `subformula-e5` carried the composition implicitly and was level on novel precision (.324 against .324,
-    [encoder night](../../ongoing/autoresearch/encoder-night.md)).
-  - `formula-bits-e5` predates the kNN prior ([early iterations](../../ongoing/autoresearch/early-iterations.md)).
+    [encoder night](../../validation/runs/encoder-night.md)).
+  - `formula-bits-e5` predates the kNN prior ([early iterations](../../validation/runs/early-iterations.md)).
   - The expected size is small: about +.006 novel S precision and about +.002-.004 over all novel molecules [est.].
     That sits within the novel-wide noise, so read it on novel S rare recall and on S/P/halogen bits.
 
