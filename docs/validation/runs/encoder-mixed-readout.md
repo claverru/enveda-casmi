@@ -1,6 +1,6 @@
 # Encoder bits read from the mixed tokens (queued 2026-11-15)
 
-Merged multi-spectrum input lifted MIST's isomer rank .705 → .740 ([MIST fine-tune](mist-finetune.md#merged-multi-spectrum-input-queued-2026-11-15)).
+Merged multi-spectrum input lifted MIST's isomer rank .705 → .740 ([MIST fine-tune](mist-finetune/simulated-and-merged.md#merged-multi-spectrum-input-queued-2026-11-15)).
 Our encoder's bits come from the per-spectrum backbone tokens: each peak scores every bit, log-mean-exp within a
 spectrum, mean across the molecule's spectra, plus the kNN prior. The cross-spectrum `mixing` layer feeds only the
 decoder tokens and the bit detector. The 11-08 fusion screen that read bits across spectra lost bits through its

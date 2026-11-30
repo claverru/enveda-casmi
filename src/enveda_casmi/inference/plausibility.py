@@ -23,10 +23,7 @@ SMALL_TRIPLE_RING = 8
 
 
 def smallest_ring(info: Chem.RingInfo, bond: Chem.Bond) -> int:
-    return min(
-        (size for size in range(3, 32) if info.IsBondInRingOfSize(bond.GetIdx(), size)),
-        default=0,
-    )
+    return info.MinBondRingSize(bond.GetIdx())
 
 
 def strained_rings(molecule: Chem.Mol) -> bool:

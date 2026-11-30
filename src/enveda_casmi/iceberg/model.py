@@ -119,10 +119,15 @@ FIXED = {
 
 def root_graph(smiles: str) -> tuple[Graphs, np.ndarray] | None:
     molecule = Chem.MolFromSmiles(smiles)
-    if molecule is None:
+    if molecule is None or molecule.GetNumAtoms() == 0:
         return None
-    formula = dense_formula(CHARGE.findall(CalcMolFormula(molecule))[0])
-    Chem.Kekulize(molecule, clearAromaticFlags=True)
+    if any(atom.GetSymbol() not in ELEMENT_GROUPS for atom in molecule.GetAtoms()):
+        return None
+    try:
+        formula = dense_formula(CHARGE.findall(CalcMolFormula(molecule))[0])
+        Chem.Kekulize(molecule, clearAromaticFlags=True)
+    except (ValueError, Chem.KekulizeException):
+        return None
     atoms = list(molecule.GetAtoms())
     hydrogens = [atom.GetNumImplicitHs() + atom.GetNumExplicitHs() for atom in atoms]
     if max(hydrogens) >= MAX_HYDROGENS:
@@ -431,7 +436,9 @@ class FragGnn(Conditioned):
             unique = torch.zeros_like(new_prob, dtype=torch.bool)
             unique[torch.div(first, total, rounding_mode="floor"), first % total] = True
             new_prob[~unique & (new_prob > 0)] = -1
-            new_kept = torch.argsort(new_prob, dim=1, descending=True)[:, :MAX_NODES]
+            new_kept = torch.argsort(new_prob, dim=1, descending=True, stable=True)[
+                :, :MAX_NODES
+            ]
             all_prob = torch.gather(new_prob, 1, new_kept)
             rows_index = (
                 torch.arange(batch, device=device).unsqueeze(1).expand(-1, MAX_NODES)
@@ -441,6 +448,11 @@ class FragGnn(Conditioned):
                 (all_broken, padded_rows(broken_orders, counts, 0)), dim=1
             )
             all_broken = torch.gather(new_broken, 1, new_kept)
+            old = new_kept < MAX_NODES
+            old_mol, _ = old.nonzero(as_tuple=True)
+            all_mass[old] = all_mass[old_mol, new_kept[old]]
+            all_forms[old] = all_forms[old_mol, new_kept[old]]
+            all_hash[old] = all_hash[old_mol, new_kept[old]]
             fresh = (new_kept >= MAX_NODES) & (all_prob > 0)
             fresh_mol, fresh_pos = fresh.nonzero(as_tuple=True)
             flat = (
@@ -458,13 +470,8 @@ class FragGnn(Conditioned):
             broken_nums = broken_orders[flat]
             accu_prob = info["sel_prob"][flat]
             frag_forms = fragment_formulas(frag_batch)
-            old = new_kept < MAX_NODES
-            old_mol, _ = old.nonzero(as_tuple=True)
-            all_mass[old] = all_mass[old_mol, new_kept[old]]
             all_mass[fresh_mol, fresh_pos] = formula_mass(frag_forms)
-            all_forms[old] = all_forms[old_mol, new_kept[old]]
             all_forms[fresh_mol, fresh_pos] = frag_forms
-            all_hash[old] = all_hash[old_mol, new_kept[old]]
             all_hash[fresh_mol, fresh_pos] = new_hash[flat]
         return {
             "frags": all_frags,
@@ -539,6 +546,7 @@ class IntenGnn(Conditioned):
         )
         valid = valid & ~padding[:, :, None]
         valid = valid[:, :, None, :].expand(batch, max_frags, 2, SHIFTS)
+        valid = valid & (masses > 0)
         output = self.output_map(hidden).reshape(batch, max_frags, 2, SHIFTS)
         weights = self.isomer_attn_out(hidden).reshape(batch, max_frags, 2, SHIFTS)
         weights = weights.masked_fill(~valid, -99999)
@@ -602,7 +610,7 @@ def fragment_formulas(graph: Graphs) -> torch.Tensor:
         dim=1,
         keepdim=True,
     )
-    forms[:, HYDROGEN] = segment_sum(graph, hydrogens).squeeze(1)
+    forms[:, HYDROGEN] += segment_sum(graph, hydrogens).squeeze(1)
     return forms
 
 

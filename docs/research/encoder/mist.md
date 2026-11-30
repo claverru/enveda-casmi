@@ -137,7 +137,7 @@ position, since it is in PubChem.
 
 ## Fine-tune
 
-Plan, profile, commands and readouts in [MIST fine-tune](../../validation/runs/mist-finetune.md).
+Plan, profile, commands and readouts in [MIST fine-tune](../../validation/runs/mist-finetune/INDEX.md).
 
 ## Public FPNet on the same isomers (2026-11-15)
 
@@ -224,7 +224,7 @@ neither model's loss uses today.
 ### Command
 
 About 5 minutes on CPU; new MIST checkpoints go in `--finetuned`. As run on `validation-300`; new reads use the read fold of
-[data splits](../../ongoing/data-splits.md):
+[data splits](../../data/data-splits.md):
 
 ```
 CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=4 POLARS_MAX_THREADS=4 nice -n 19 .venv/bin/python scripts/adhoc/probe_mist_isomers.py \

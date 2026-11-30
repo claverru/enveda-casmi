@@ -2,8 +2,12 @@
 
 **Status, 2026-11-16 09:30: the cross-fitted MIST raised found@16 and lowered p̂, a trade-off settled at the shipping condition (64 samples, submitted ranking), not rejected; the bit-noise job is queued after the merged-64 evaluation.**
 
+**Update (2026-11-24 audit):** the job (`93f`) started 2026-11-16 09:28 and crashed in its profile a minute later
+(`torch.compile` pattern error on `noised_bits`; [overnight 2026-11-15](overnight-2026-11-15.md)); fixing and running it
+is an open idea in [untried ideas](../../backlog/untried-ideas.md).
+
 The false-bit lever for the decoder. Padding out the false top-64 tokens lifts found@16 from .287 to .442 ([oracle
-ladder](modular-pipeline.md#0-oracle-ladder-and-sample-curve-on-joint-finetune-2329-2357-missing-bits-dominate)), yet
+ladder](modular-pipeline/overnight-frozen-encoder.md#0-oracle-ladder-and-sample-curve-on-joint-finetune-2329-2357-missing-bits-dominate)), yet
 during the joint fine-tune the decoder conditions on near-clean bits. The first attempt gave the decoder held-out MIST
 bits through two fold MISTs. This one corrupts the training bits directly, with one MIST and in training only.
 
@@ -16,7 +20,7 @@ output beside each.
 
 ## Evidence
 
-The oracle ladder ([modular pipeline (0)](modular-pipeline.md#0-oracle-ladder-and-sample-curve-on-joint-finetune-2329-2357-missing-bits-dominate)):
+The oracle ladder ([modular pipeline (0)](modular-pipeline/overnight-frozen-encoder.md#0-oracle-ladder-and-sample-curve-on-joint-finetune-2329-2357-missing-bits-dominate)):
 padding out the false top-64 tokens lifts found@16 from .287 to .442.
 
 **How the decoder is conditioned.** It reads the top 64 bits of mean(encoder, mixed MIST) as tokens, each

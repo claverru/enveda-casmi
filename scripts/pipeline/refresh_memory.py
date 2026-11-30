@@ -28,10 +28,11 @@ def main() -> None:
     module.to(torch.device("cuda")).eval()
     data = MoleculeDataModule(config)
     data.setup("fit")
+    module.model.encoder.memory.reset()
     module.model.encoder.memory.load_side(
         config.multiplex_dir / SIDE_STRUCTURES, data.spare_row
     )
-    refresh_memory(module.model.encoder, data.train_set)
+    refresh_memory(module.model.encoder, data.bank_set)
     state = module.state_dict()
     checkpoint["state_dict"] = {key: value.cpu() for key, value in state.items()}
     torch.save(checkpoint, args.output)

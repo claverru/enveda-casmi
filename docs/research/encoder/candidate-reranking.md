@@ -120,5 +120,5 @@ minute), runs `probe-decision-value-*` and `probe-candidate-posterior-*` on the 
 ## Candidate scorer in the inference
 
 The probes led to one candidate scorer over all lists, now in `predict.py`; results and design in
-[timsTOF evaluation set](../evaluation/timstof-eval-set.md#retrieval-stage-of-the-inference): cross-validated .391
+[timsTOF evaluation set](../evaluation/timstof-eval-set/set-and-results.md#retrieval-stage-of-the-inference): cross-validated .391
 weighted against .323 for the list ordering, timsTOF set .768 against .607.

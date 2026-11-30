@@ -1,6 +1,6 @@
 # ICEBERG submission setups for the generator fine-tune (review, 2026-11-20)
 
-Three approved submissions use the new ICEBERG ([generator fine-tune](../../ongoing/iceberg-generator-finetune.md)),
+Three approved submissions use the new ICEBERG ([generator fine-tune](../../validation/runs/iceberg-generator-finetune.md)),
 all on the ten test adducts. Setup 1 is fixed: submission 29's recipe ([ICEBERG
 submissions](../../validation/submissions/iceberg-submissions.md)). This note gives the smallest change that runs
 setup 1 on ten adducts, and proposes setups 2 and 3. CPU reads on saved files only (4 threads); nothing was run on

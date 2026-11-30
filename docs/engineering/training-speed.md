@@ -1,8 +1,9 @@
 # Training speed
 
 What was profiled and fixed in decoder pretraining, fine-tuning, encoder-only screens and GeMS-A encoder
-pretraining, what was rejected and why, and the profilers. Numbers are steady state after compilation on the RTX
-3090; the 2026-11-05 pretraining and fine-tuning numbers are for the joint-hydrogen rewiring recipe.
+pretraining, and what was rejected and why. Numbers are steady state after compilation on the RTX
+3090; the 2026-11-05 pretraining and fine-tuning numbers are for the joint-hydrogen rewiring recipe. The
+cross-component catalogue, profiling checklist and profilers are in the [optimisation reference](optimization-reference.md).
 
 ## Pretraining: what was fixed
 
@@ -179,7 +180,7 @@ bitwise or numerically equivalent (differences at bf16 rounding); none changes s
 - **Prediction** (`scripts/pipeline/predict.py`): compiled denoiser (`compile_denoiser`, shared with training), all
   molecules encoded first and sampled in one size-sorted stream, fp16 autocast with an fp16 bank. Overlap with the
   bf16, per-16-molecule original equals the overlap of two runs of the same code (top-1 the same for .777-.792 of
-  molecules, Jaccard .17-.18). It has run on the Kaggle T4 in every submission since ([submissions](../research/evaluation/timstof-eval-set.md)).
+  molecules, Jaccard .17-.18). It has run on the Kaggle T4 in every submission since ([submissions](../research/evaluation/timstof-eval-set/INDEX.md)).
 - **Pair-capped sample batches** (`sample_chunks`): 512 samples up to 60 heavy atoms, fewer above, so sampling
   memory is bounded on a 16 GB T4.
 - **Launch environment:** `runner.sh`, `queue.sh`, the `justfile` and the Kaggle notebook all set
@@ -225,10 +226,3 @@ bitwise or numerically equivalent (differences at bf16 rounding); none changes s
 compiled runs; Lightning's atomic checkpoint save also writes a temporary copy (about 620 MB) under `TMPDIR`, so a full
 `/tmp` kills runs at their first checkpoint. Set `TORCHINDUCTOR_CACHE_DIR` and `TMPDIR` to a directory on disk for
 long sessions.
-
-## Tools
-
-- `scripts/adhoc/profile_pretraining_step.py`: steady-state step time on preloaded batches, eager or compiled, with
-  an optional kernel table.
-- `scripts/adhoc/profile_pretraining_loop.py`: the real Lightning loop for a set number of steps, timed over the
-  last 1,000, with peak memory.

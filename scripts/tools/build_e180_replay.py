@@ -87,6 +87,7 @@ class ReplayCLI(CLISettings):
             SPECTRUM_KEY, keep="first", maintain_order=True
         )
         structures = structure_table(records["smiles"].unique(), config.fingerprint)
+        structures = structures.filter(~pl.col("metric_key").is_in(labelled.implode()))
         frame = spectra(records.join(structures, on="smiles"))
         frame = (
             frame.with_columns(
@@ -126,7 +127,7 @@ class ReplayCLI(CLISettings):
                 "retrieval": config.retrieval_dir.name,
             },
             [str(SOURCE / f"zenodo-{release}" / RELEASE_FILE) for release in RELEASES],
-            rule_version=1,
+            rule_version=2,
         )
         report(frame, molecules)
 

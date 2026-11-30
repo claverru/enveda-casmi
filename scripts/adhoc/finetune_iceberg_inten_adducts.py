@@ -313,16 +313,17 @@ def training_loaders(cli: FinetuneCLI, hparams: dict) -> dict:
         part = entries.filter(pl.col("fold") == fold)
         if fold == "train" and cli.limit is not None:
             part = part.sample(cli.limit, seed=cli.seed)
+        workers = cli.workers if fold == "train" else min(cli.workers, max(1, cli.workers // 4))
         found[fold] = DataLoader(
             Graphs(paths, part, processor_of(hparams)),
-            num_workers=cli.workers if fold == "train" else max(1, cli.workers // 4),
+            num_workers=workers,
             collate_fn=collate,
             shuffle=fold == "train",
             batch_size=cli.batch_size,
             persistent_workers=False,
             pin_memory=True,
-            multiprocessing_context="fork",
-            prefetch_factor=4,
+            multiprocessing_context="spawn" if workers else None,
+            prefetch_factor=4 if workers else None,
         )
     return found
 
@@ -355,7 +356,7 @@ class IsomerRead:
             num_workers=self.workers,
             collate_fn=dag_data.IntenDataset.get_collate_fn(),
             batch_size=self.batch_size,
-            multiprocessing_context="fork",
+            multiprocessing_context="spawn" if self.workers else None,
         )
         found = {}
         for batch in loader:
@@ -426,13 +427,13 @@ def patch_model() -> None:
     model.configure_gradient_clipping = clip_by_value
 
 
-def setup() -> None:
+def setup(cli: FinetuneCLI) -> None:
     import pytorch_lightning as L
 
     torch.multiprocessing.set_sharing_strategy("file_system")
     logging.basicConfig(level=logging.INFO)
     patch_model()
-    L.seed_everything(1)
+    L.seed_everything(cli.seed, workers=True)
 
 
 def load(cli: FinetuneCLI, path: Path):
@@ -450,7 +451,7 @@ def load(cli: FinetuneCLI, path: Path):
 def train(cli: FinetuneCLI) -> None:
     from pytorch_lightning.callbacks import EarlyStopping
 
-    setup()
+    setup(cli)
     model = load(cli, cli.intensity)
     found = training_loaders(cli, dict(model.hparams))
     model.isomer_read = IsomerRead(cli, dict(model.hparams))
@@ -492,7 +493,7 @@ def train(cli: FinetuneCLI) -> None:
 
 
 def read(cli: FinetuneCLI) -> None:
-    setup()
+    setup(cli)
     path = cli.checkpoint or cli.intensity
     model = load(cli, path).cuda().eval()
     started = time.time()
@@ -513,12 +514,12 @@ def read(cli: FinetuneCLI) -> None:
 
 
 def cooldown(cli: FinetuneCLI) -> None:
-    setup()
+    setup(cli)
     saved = torch.load(cli.checkpoint, map_location="cpu", weights_only=False)
     model = load(cli, cli.checkpoint)
     found = training_loaders(cli, dict(model.hparams))
     model.isomer_read = IsomerRead(cli, dict(model.hparams))
-    steps = cli.cooldown_steps or len(found["train"]) // 10
+    steps = cli.cooldown_steps or max(1, len(found["train"]) // 10)
     model.cooldown = (steps, saved["optimizer_states"][0])
     folder = cli.output / "cooldown" / cli.checkpoint.stem
     fit = trainer(cli, folder, len(found["train"]), max_steps=steps)

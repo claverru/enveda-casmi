@@ -56,6 +56,11 @@ ADDUCTS = {
     "[M+CH2O2-H]-": ("[M+CHO2]-", 44.998203),
     "[M-H2O-H]-": ("[M-H2O-H]-", -19.017841),
 }
+POSITIVE_ADDUCTS = [name for name in ADDUCTS if name.endswith("+")]
+NEGATIVE_ADDUCTS = [name for name in ADDUCTS if name.endswith("-")]
+ELECTRON_MASS = 0.000548579909
+POSITIVE_UNCORRECTED = ("enveda-180", "enveda-np-examples")
+NEGATIVE_UNCORRECTED = ("mona", "msdial", "pluskal_ms2", "riken", "spectraverse")
 INSTRUMENTS = {
     "QTOF": "QTOF",
     "Orbitrap": "Orbitrap",
@@ -63,6 +68,7 @@ INSTRUMENTS = {
     "Unknown": "Orbitrap",
 }
 COLUMNS = [
+    "ingest_lib",
     "normalized_smiles",
     "molecular_formula",
     "inchikey",
@@ -312,10 +318,25 @@ def read_rows(source: Path, keep):
 def prepared(rows):
     import polars as pl
 
+    positive = pl.col("ingest_lib").is_in(POSITIVE_UNCORRECTED) & pl.col(
+        "adduct"
+    ).is_in(POSITIVE_ADDUCTS)
+    negative = pl.col("ingest_lib").is_in(NEGATIVE_UNCORRECTED) & pl.col(
+        "adduct"
+    ).is_in(NEGATIVE_ADDUCTS)
+    rows = rows.with_columns(
+        peak_shift=pl.when(positive)
+        .then(-ELECTRON_MASS)
+        .when(negative)
+        .then(ELECTRON_MASS)
+        .otherwise(0.0),
+        precursor_shift=pl.when(positive).then(-ELECTRON_MASS).otherwise(0.0),
+    )
     peaks = (
         rows.select(
             "row",
             "precursor_mz",
+            "peak_shift",
             mz=pl.col("ms2_mzs"),
             intensity=pl.col("ms2_normalized_intensities"),
         )
@@ -329,7 +350,7 @@ def prepared(rows):
         .filter(pl.col("position") < MAX_PEAKS)
         .group_by("row", maintain_order=True)
         .agg(
-            mzs=pl.col("mz").cast(pl.Float32).cast(pl.Float64),
+            mzs=(pl.col("mz") + pl.col("peak_shift")).cast(pl.Float32).cast(pl.Float64),
             intensities=pl.col("intensity").cast(pl.Float32).cast(pl.Float64),
         )
     )
@@ -357,7 +378,7 @@ def prepared(rows):
         .cast(pl.Int32)
     )
     return (
-        rows.drop("ms2_mzs", "ms2_normalized_intensities")
+        rows.drop("ms2_mzs", "ms2_normalized_intensities", "peak_shift")
         .with_columns(
             spec=pl.format("casmi{}", pl.col("row")),
             ionization=pl.col("adduct").replace_strict(
@@ -367,8 +388,11 @@ def prepared(rows):
             ce=pl.when(energy.is_null())
             .then(pl.lit("nan"))
             .otherwise(energy.cast(pl.String)),
-            precursor=pl.col("precursor_mz").cast(pl.Float32).cast(pl.Float64),
+            precursor=(pl.col("precursor_mz") + pl.col("precursor_shift"))
+            .cast(pl.Float32)
+            .cast(pl.Float64),
         )
+        .drop("precursor_shift")
         .join(peaks, on="row", how="left")
         .with_columns(count=pl.col("mzs").list.len().fill_null(0))
     )

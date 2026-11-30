@@ -2,6 +2,7 @@ import copy
 import math
 import multiprocessing
 import queue
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -14,6 +15,7 @@ from torch import nn
 from tqdm import tqdm
 
 from enveda_casmi.glacier.features import (
+    DEGREES,
     ELEMENTS,
     MASSES,
     canonical_smiles,
@@ -33,8 +35,9 @@ FLOOR = 1e-3
 WORD_BITS = 56
 BYTE_WEIGHTS = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8)
 BYTE_SHIFTS = torch.tensor([48, 40, 32, 24, 16, 8, 0])
+ON_DEVICE = {}
 PREFETCH = 2
-REPLICAS = {}
+REPLICAS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class Embedder(nn.Module):
@@ -45,11 +48,11 @@ class Embedder(nn.Module):
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         extra = values >= COUNTS
-        indices = values.long().clamp(max=COUNTS - 1)
+        indices = values.long().clamp(0, COUNTS - 1)
         found = torch.where(
             extra.unsqueeze(-1),
             self._extra_embeddings[0],
-            self.int_to_feat_matrix[indices],
+            F.embedding(indices, self.int_to_feat_matrix),
         )
         return found.reshape(*values.shape[:-1], -1)
 
@@ -66,9 +69,10 @@ class SlotDecoder(nn.Module):
     def forward(self, tokens, nodes, padding) -> torch.Tensor:
         slots = self.slots.unsqueeze(0).expand(nodes.shape[0], -1, -1)
         memory = torch.cat([tokens, nodes], dim=1)
-        for layer in self.decoder_layers:
-            slots = layer(tgt=slots, memory=memory, memory_key_padding_mask=padding)
-        return slots
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=nodes.is_cuda):
+            for layer in self.decoder_layers:
+                slots = layer(tgt=slots, memory=memory, memory_key_padding_mask=padding)
+        return slots.float()
 
 
 def padded(
@@ -90,9 +94,12 @@ def linsat_sum(logits: torch.Tensor, total: float, tau: float) -> torch.Tensor:
     if total > count:
         raise ValueError("fewer atoms than breakpoints")
     shift = 1e-7 if total == 0 or count == total else 0.0
-    targets = torch.tensor(
-        [[total + shift, count - total + shift]], device=logits.device
-    )
+    targets = torch.stack(
+        [
+            torch.full((), total + shift, device=logits.device),
+            torch.full((), count - total + shift, device=logits.device),
+        ]
+    ).view(1, 2)
     log_targets = torch.log(targets / targets.sum(-1, keepdim=True))
     log_weights = torch.log(torch.ones(1, count, device=logits.device) / count)
     log_x = torch.cat(
@@ -129,20 +136,28 @@ def reachability(adjacency, mask, num_nodes) -> torch.Tensor:
     )
 
 
+def on_device(table: torch.Tensor, device: torch.device) -> torch.Tensor:
+    key = (id(table), device)
+    if key not in ON_DEVICE:
+        ON_DEVICE[key] = table.to(device)
+    return ON_DEVICE[key]
+
+
 def row_keys(owners: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     count, size = rows.shape
     width = math.ceil(size / WORD_BITS)
     bits = F.pad(rows, (0, width * WORD_BITS - size)).view(count, -1, 8)
-    bytes_ = (bits.to(torch.uint8) * BYTE_WEIGHTS.to(rows.device)).sum(
+    bytes_ = (bits.to(torch.uint8) * on_device(BYTE_WEIGHTS, rows.device)).sum(
         -1, dtype=torch.uint8
     )
     words = (
-        bytes_.view(count, width, WORD_BITS // 8).long() << BYTE_SHIFTS.to(rows.device)
+        bytes_.view(count, width, WORD_BITS // 8).long()
+        << on_device(BYTE_SHIFTS, rows.device)
     ).sum(-1)
     return torch.cat([owners[:, None], words], dim=1)
 
 
-def patterns(mask, adjacency, num_nodes) -> tuple[torch.Tensor, torch.Tensor]:
+def patterns(mask, adjacency, num_nodes) -> tuple[torch.Tensor, torch.Tensor, int]:
     batch, slots, size = mask.shape
     device = mask.device
     expanded = adjacency.unsqueeze(1).expand(-1, slots, -1, -1).reshape(-1, size, size)
@@ -165,8 +180,11 @@ def patterns(mask, adjacency, num_nodes) -> tuple[torch.Tensor, torch.Tensor]:
     rows = torch.cat([rows, lonely])
     owners = torch.cat([owners, torch.arange(batch, device=device)])
     keep = torch.cat([keep, counts == 0])
+    counts = counts.clamp(min=1)
+    total, slots = torch.stack([counts.sum(), counts.max()]).tolist()
     order = torch.sort(owners, stable=True).indices
-    return rows[order[keep[order]]], counts.clamp(min=1)
+    chosen = order[torch.sort(~keep[order], stable=True).indices[:total]]
+    return rows[chosen], counts, slots
 
 
 class Glacier(nn.Module):
@@ -190,7 +208,7 @@ class Glacier(nn.Module):
             num_atom_features=shapes[
                 "root_module.graph_node_feature.atom_encoder.weight"
             ][1],
-            num_degree=8,
+            num_degree=DEGREES,
             num_edge_features=hyper["edge_feats"],
             num_spatial=1025,
             num_edge_dis=hyper["num_edge_dis"],
@@ -302,14 +320,13 @@ class Glacier(nn.Module):
         return found.view(size, -1, count)
 
     def intensities(
-        self, root, nodes, fragments, counts, batch
+        self, root, nodes, fragments, counts, slots, batch
     ) -> tuple[torch.Tensor, torch.Tensor]:
         size = root.shape[0]
         device = fragments.device
         num_atoms = batch["num_atoms"]
         atom_forms = padded(batch["atom_form_vecs"], num_atoms, 0, nodes.shape[1])
         total = len(fragments)
-        slots = int(counts.max())
         owners = torch.arange(size, device=device).repeat_interleave(
             counts, output_size=total
         )
@@ -367,14 +384,16 @@ class Glacier(nn.Module):
             + shifts[None, None, None, :]
             + batch["adduct_mass_shifts"][:, None, :, None]
         )
-        masses = torch.where(masses > 0, masses, torch.zeros_like(masses))
+        physical = masses > 0
+        masses = torch.where(physical, masses, torch.zeros_like(masses))
         centre = (self.output_size - 1) / 2
         positions = torch.arange(self.output_size, device=device)[None, None, :]
         valid = (positions <= (max_add + centre)[:, :, None]) & (
             positions >= (-max_remove + centre)[:, :, None]
         )
         valid = (valid & ~frag_mask[:, :, None]).unsqueeze(-2)
-        valid = valid.expand(size, slots, 2, self.output_size).reshape(size, slots, -1)
+        valid = valid.expand(size, slots, 2, self.output_size) & physical
+        valid = valid.reshape(size, slots, -1)
         values = torch.sigmoid(self.output_map(hidden)).masked_fill(~valid, 0)
         return masses.reshape(size, -1), values.reshape(size, -1)
 
@@ -382,11 +401,13 @@ class Glacier(nn.Module):
     def predict(self, batch: dict, peaks: int = SPARSE_PEAKS) -> tuple[np.ndarray, ...]:
         root, nodes = self.embedding(batch)
         breakpoints = self.breakpoints(root, nodes, batch)
-        fragments, counts = patterns(
+        fragments, counts, slots = patterns(
             breakpoints, batch["adj_matrices"], batch["num_atoms"]
         )
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=root.is_cuda):
-            masses, values = self.intensities(root, nodes, fragments, counts, batch)
+            masses, values = self.intensities(
+                root, nodes, fragments, counts, slots, batch
+            )
         values = values.float()
         rows = counts * 2 * self.output_size
         valid = torch.arange(values.shape[1], device=values.device).unsqueeze(
@@ -399,11 +420,10 @@ class Glacier(nn.Module):
         heights = torch.where(
             torch.isfinite(heights), heights, torch.zeros_like(heights)
         )
-        return (
-            torch.gather(masses, 1, indices).cpu().numpy(),
-            heights.cpu().numpy(),
-            torch.clamp(rows, max=top).cpu().numpy(),
+        mzs, values = packed_rows(
+            torch.gather(masses, 1, indices), heights, torch.clamp(rows, max=top)
         )
+        return mzs.cpu().numpy(), values.cpu().numpy()
 
 
 def batch_to(batch: dict, device: torch.device) -> dict:
@@ -422,6 +442,8 @@ def batch_to(batch: dict, device: torch.device) -> dict:
 def packed(masses: np.ndarray, heights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mzs = np.zeros(MAX_PEAKS, dtype=np.float32)
     values = np.zeros(MAX_PEAKS, dtype=np.float32)
+    physical = masses > 0
+    masses, heights = masses[physical], heights[physical]
     keys, inverse = np.unique(np.round(masses, DECIMALS), return_inverse=True)
     summed = np.bincount(inverse, weights=np.clip(heights, 0, None))
     if not len(keys) or summed.max() <= 0:
@@ -432,6 +454,38 @@ def packed(masses: np.ndarray, heights: np.ndarray) -> tuple[np.ndarray, np.ndar
     mzs[: len(order)] = keys[order]
     values[: len(order)] = summed[order]
     return mzs, values
+
+
+def packed_rows(
+    masses: torch.Tensor, heights: torch.Tensor, counts: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    width = masses.shape[1]
+    valid = (torch.arange(width, device=masses.device)[None, :] < counts[:, None]) & (
+        masses > 0
+    )
+    keys = torch.where(
+        valid, torch.round(masses, decimals=DECIMALS), torch.full_like(masses, math.inf)
+    )
+    keys, order = torch.sort(keys, dim=1)
+    weights = torch.gather(
+        torch.where(valid, heights.clamp(min=0), 0).double(), 1, order
+    )
+    fresh = torch.ones_like(keys, dtype=torch.bool)
+    fresh[:, 1:] = keys[:, 1:] != keys[:, :-1]
+    slot = torch.cumsum(fresh, dim=1) - 1
+    summed = torch.zeros_like(weights).scatter_add_(1, slot, weights)
+    unique = torch.full_like(keys, math.inf).scatter_(1, slot, keys)
+    top = summed.max(dim=1, keepdim=True).values
+    scaled = summed / torch.where(top > 0, top, 1.0)
+    found = min(MAX_PEAKS, width)
+    values, picks = torch.topk(scaled, k=found, dim=1)
+    kept = (values >= FLOOR) & (top > 0)
+    mzs = torch.where(kept, torch.gather(unique, 1, picks), 0).float()
+    values = torch.where(kept, values, 0).float()
+    return (
+        F.pad(mzs, (0, MAX_PEAKS - found)),
+        F.pad(values, (0, MAX_PEAKS - found)),
+    )
 
 
 def single_thread(*_) -> None:
@@ -479,7 +533,7 @@ class FeatureBatches(torch.utils.data.Dataset):
 def atom_counts(texts: list[str], workers: int) -> list[int]:
     if not workers:
         return [heavy_atoms(text) for text in texts]
-    with multiprocessing.get_context("fork").Pool(workers) as pool:
+    with multiprocessing.get_context("spawn").Pool(workers) as pool:
         return pool.map(heavy_atoms, texts, chunksize=512)
 
 
@@ -494,10 +548,23 @@ def replicas(
         for index in range(torch.cuda.device_count())
         if index != first.index
     ]
-    cached = REPLICAS.setdefault(id(model), {})
+    cached = REPLICAS.setdefault(model, {})
     for other in others:
         if other not in cached:
-            cached[other] = copy.deepcopy(model).to(other)
+            cached[other] = copy.deepcopy(model).to(other).requires_grad_(False)
+        else:
+            replica = cached[other]
+            with torch.no_grad():
+                for target, source in zip(
+                    replica.parameters(), model.parameters(), strict=True
+                ):
+                    target.copy_(source)
+                for target, source in zip(
+                    replica.buffers(), model.buffers(), strict=True
+                ):
+                    target.copy_(source)
+            for target, source in zip(replica.modules(), model.modules(), strict=True):
+                target.training = source.training
     return [(model, first), *((cached[other], other) for other in others)]
 
 
@@ -532,7 +599,7 @@ def predicted_batches(
         pin_memory=device.type == "cuda",
         prefetch_factor=PREFETCH if workers else None,
         worker_init_fn=single_thread if workers else None,
-        multiprocessing_context="fork" if workers else None,
+        multiprocessing_context="spawn" if workers else None,
     )
     mzs = np.zeros((len(smiles), MAX_PEAKS), dtype=np.float32)
     heights = np.zeros((len(smiles), MAX_PEAKS), dtype=np.float32)
@@ -542,13 +609,11 @@ def predicted_batches(
         while (item := inbox.get()) is not None:
             kept, inputs = item
             try:
-                masses, values, counts = replica.predict(batch_to(inputs, target))
+                found_mzs, found_heights = replica.predict(batch_to(inputs, target))
             except ValueError:
                 continue
-            for row, index in enumerate(kept):
-                mzs[index], heights[index] = packed(
-                    masses[row, : counts[row]], values[row, : counts[row]]
-                )
+            mzs[kept] = found_mzs
+            heights[kept] = found_heights
 
     inboxes = [queue.Queue(maxsize=PREFETCH) for _ in targets]
     with ThreadPoolExecutor(len(targets)) as threads:
@@ -571,6 +636,10 @@ def predicted_batches(
         for future in futures:
             future.result()
     return mzs, heights
+
+
+def energy_collate(energies: list[float], instrument: str, items: list, rows: list[int]):
+    return collate(items, [energies[row] for row in rows], instrument)
 
 
 def predict_spectra(
@@ -596,7 +665,7 @@ def predict_spectra(
         model,
         smiles,
         order,
-        lambda items, rows: collate(items, [energies[row] for row in rows], instrument),
+        partial(energy_collate, energies, instrument),
         batch,
         device,
         workers,

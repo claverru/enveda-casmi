@@ -2,7 +2,7 @@
 
 Written 2026-11-17 20:30 CET, read-only: every number is quoted from docs, JSON reports and logs; nothing was run.
 Tags: **[board]** public leaderboard, **[local]** our reports, **[inferred]** my arithmetic or reasoning, not a
-recorded number. Sources: [submissions](timstof-eval-set.md#submissions),
+recorded number. Sources: [submissions](timstof-eval-set/kaggle-readiness.md#submissions),
 [submissions.yaml](../../validation/submissions.yaml) (stops at 17), [board-like metric](board-like-metric.md),
 [natural-product replay](np-replay.md), [sub 18 diagnosis](../../validation/submissions/sub18-diagnosis.md),
 [sub 18 audit](../../validation/submissions/submission-18-audit.md),
@@ -91,7 +91,7 @@ below 16 and 15) [inferred; it mixes the 59 set for 15-18 with the 60 slice for 
 ### Subs 1-14, from the recorded table
 
 Taken from [cross-encoder validation](cross-encoder-validation.md#which-local-read-predicted-the-board) and the
-[submissions table](timstof-eval-set.md#submissions); not rebuilt.
+[submissions table](timstof-eval-set/kaggle-readiness.md#submissions); not rebuilt.
 
 | Pair | Kind | Clean | Board ↑ | Board-like ↑ | Other read ↑ |
 |---|---|---|---|---|---|

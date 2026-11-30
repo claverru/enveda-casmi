@@ -17,7 +17,15 @@ from enveda_casmi.inference.retrieval import LABELLED_PRIORS, POOL_PRIORS, ROWS
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "docs" / "data" / "registry.md"
 LISTED_ROOTS = ("data/external", "data/prepared", "outputs/bundles", "outputs/kaggle")
-CACHE_PREFIXES = ("structures-", "described-", "spectra-", "pretraining-", "retrieval-")
+CACHE_PREFIXES = (
+    "structures-",
+    "described-",
+    "spectra-",
+    "pretraining-",
+    "retrieval-",
+    "roles-",
+    "multiplex-",
+)
 
 
 class Report:
@@ -62,6 +70,8 @@ class CheckCLI(CLISettings):
             "spectra": config.spectra_dir,
             "pretraining": config.pretraining_dir,
             "retrieval": config.retrieval_dir,
+            "roles": config.roles_dir,
+            "multiplex": config.multiplex_dir,
         }
         found = {}
         for kind, directory in current.items():
@@ -90,7 +100,10 @@ class CheckCLI(CLISettings):
                     and values[section] != getattr(config, section).model_dump()
                 ):
                     report.say("FAIL", f"{kind}: {section} settings differ")
-            if "spectra" in values and values["spectra"] != config.spectra.model_dump():
+            if (
+                isinstance(values.get("spectra"), dict)
+                and values["spectra"] != config.spectra.model_dump()
+            ):
                 report.say("FAIL", f"{kind}: spectra settings differ")
             if not values.get("git_revision"):
                 report.say("WARN", f"{kind}: {directory.name} has no git revision")

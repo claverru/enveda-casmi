@@ -2,7 +2,7 @@
 
 Version 4 of the GLACIER rerank: version 3 (matched regime in scorer order) plus the same-formula pool candidates
 (bet 4) and the fine-tuned MIST fingerprint as features of one open-regime conditional logit. Results:
-[forward models](../../research/encoder/forward-models.md#version-4-same-formula-pool-and-mist-2026-11-14).
+[forward models](../../research/encoder/forward-models/glacier-rerank.md#version-4-same-formula-pool-and-mist-2026-11-14).
 
 | Step | State |
 |---|---|
@@ -78,7 +78,7 @@ the T4 in the scaled commit run: 577 and 582 s (9.6 min) on the two GPUs, agains
 `joint_novo.py` ships in `claverru/casmi-glacier-v7` `joint-code/`, so `claverru/casmi-joint-novo` stays at v1.
 
 Since 2026-11-15 the kernel no longer rebuilds the memory: `scripts/pipeline/export_joint.py` ships the bank
-embeddings ([shipped bank memory](../../engineering/kaggle-inference-speed.md#shipped-bank-memory)).
+embeddings ([shipped bank memory](../../engineering/kaggle-inference-speed/measurements.md#shipped-bank-memory)).
 
 ### Refits on other de novo lists
 

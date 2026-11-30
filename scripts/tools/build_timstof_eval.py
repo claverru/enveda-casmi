@@ -115,7 +115,12 @@ def exact_masses(smiles: pl.Series) -> pl.Series:
 
 def inferred_adducts(frame: pl.DataFrame) -> pl.DataFrame:
     names = list(ADDUCT_SHIFTS)
-    shifts = np.array([ADDUCT_SHIFTS[name] for name in names])
+    shifts = np.array(
+        [
+            ADDUCT_SHIFTS[name] + (ELECTRON_MASS if name.endswith("+") else 0.0)
+            for name in names
+        ]
+    )
     expected = frame["mass"].to_numpy()[:, None] + shifts[None]
     error = (
         np.abs(frame["precursor_mz"].to_numpy()[:, None] - expected) / expected * 1e6
@@ -190,7 +195,7 @@ def natural_products(config) -> pl.DataFrame:
         .collect()
         .join(held, on="normalized_smiles")
         .select(
-            source=pl.lit(f"{NATURAL}, fold 0"),
+            source=pl.lit(f"{NATURAL}, fold {config.validation.fold}"),
             group=pl.lit("held out of the fold's training"),
             inchikey14="inchikey14",
             normalized_smiles="normalized_smiles",

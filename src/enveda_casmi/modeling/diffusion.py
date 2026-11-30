@@ -122,3 +122,66 @@ class BondDiffusion(nn.Module):
             min=MINIMUM_DENSITY
         )
         return self.sample_hydrogens(probabilities, mask)
+
+    def _step_previous_tensors(
+        self,
+        bonds: torch.Tensor,
+        clean: torch.Tensor,
+        hydrogens: torch.Tensor,
+        hydrogen_logits: torch.Tensor,
+        atoms: torch.Tensor,
+        mask: torch.Tensor,
+        alpha: torch.Tensor,
+        alpha_bar: torch.Tensor,
+        earlier_bar: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        single = self.transition(alpha)
+        cumulative = self.transition(alpha_bar)
+        earlier = self.transition(earlier_bar)
+        joint = earlier * single[:, bonds].movedim(0, -1).unsqueeze(-2)
+        weights = clean / cumulative[:, bonds].movedim(0, -1).clamp(min=MINIMUM_DENSITY)
+        probabilities = (weights.unsqueeze(-1) * joint).sum(dim=-2)
+        c0 = probabilities[..., 0]
+        c1 = c0 + probabilities[..., 1]
+        c2 = c1 + probabilities[..., 2]
+        total = c2 + probabilities[..., 3]
+        draws = torch.rand_like(total) * total
+        upper = (
+            (draws >= c0).to(torch.int64)
+            + (draws >= c1).to(torch.int64)
+            + (draws >= c2).to(torch.int64)
+        ).triu(1)
+        next_bonds = (upper + upper.transpose(1, 2)) * self.pair_mask(mask)
+        marginals = self.hydrogen_marginals[atoms]
+        index = hydrogens.unsqueeze(-1).unsqueeze(-1).expand(*marginals.shape, 1)
+        h_single = self.hydrogen_transition(alpha, marginals)
+        h_cumulative = self.hydrogen_transition(alpha_bar, marginals)
+        h_earlier = self.hydrogen_transition(earlier_bar, marginals)
+        forward = h_single.gather(-1, index)[..., 0]
+        reached = h_cumulative.gather(-1, index)[..., 0].clamp(min=MINIMUM_DENSITY)
+        h_weights = (hydrogen_logits.float().softmax(-1) / reached).unsqueeze(-1)
+        h_probabilities = forward * (h_weights * h_earlier).sum(dim=-2)
+        next_hydrogens = self.sample_hydrogens(h_probabilities, mask)
+        return next_bonds, next_hydrogens
+
+    def step_previous(
+        self,
+        bonds: torch.Tensor,
+        clean: torch.Tensor,
+        hydrogens: torch.Tensor,
+        hydrogen_logits: torch.Tensor,
+        atoms: torch.Tensor,
+        step: int,
+        mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._step_previous_tensors(
+            bonds,
+            clean,
+            hydrogens,
+            hydrogen_logits,
+            atoms,
+            mask,
+            self.alphas[step],
+            self.alpha_bars[step],
+            self.alpha_bars[step - 1],
+        )

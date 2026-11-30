@@ -246,7 +246,6 @@ MATCH_FEATURES = (
     "options",
     "adduct_carrier",
 )
-TRAITS = 8
 
 
 def bond_traits(bond) -> tuple[int, ...]:

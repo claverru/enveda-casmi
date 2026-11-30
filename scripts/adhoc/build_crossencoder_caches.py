@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -7,27 +8,20 @@ from pydantic import BaseModel, Field
 from pydantic_settings import CliApp, CliSubCommand
 from tqdm import tqdm
 
-import scripts.adhoc.mine_coconut_class2 as mine
 from enveda_casmi.cli import CLISettings, command, describe
 from enveda_casmi.config import load_config
 from enveda_casmi.crossencoder import references
-from enveda_casmi.crossencoder.candidates import (
-    NamedPool,
-    Registry,
-    class_three,
-    finished,
-    formula_hash,
-    load_members,
-    parsed_novo,
-    world_frame,
-)
-from enveda_casmi.crossencoder.lists import (
-    pool_frame,
-    pool_shards,
-    spectral_frame,
+from enveda_casmi.crossencoder.analogue_match import write_analogue_match
+from enveda_casmi.crossencoder.derivatives import write_derivatives
+from enveda_casmi.crossencoder.library_match import (
+    build_bank_peaks,
+    build_extra_bank_peaks,
+    write_library_match,
 )
 from enveda_casmi.crossencoder.peaks import (
+    STORES,
     assemble,
+    check_store,
     glacier_predictor,
     iceberg_predictor,
     predict_missing,
@@ -35,12 +29,8 @@ from enveda_casmi.crossencoder.peaks import (
     query_arrays,
     wanted_pairs,
 )
-from enveda_casmi.crossencoder.queries import (
-    bit_embedding,
-    blended_bits,
-    joint_config,
-    load_joint,
-)
+from enveda_casmi.crossencoder.priors import write_set_priors
+from enveda_casmi.crossencoder.queries import joint_config
 from enveda_casmi.crossencoder.references import (
     bank_spectra,
     build_store,
@@ -48,29 +38,37 @@ from enveda_casmi.crossencoder.references import (
     separation_summary,
 )
 from enveda_casmi.crossencoder.sets import LOCAL_CONFIG
+from enveda_casmi.crossencoder.stages import (
+    OWN_REFERENCE,
+    POOL_MASSES,
+    POOL_NAMES,
+    Candidates,
+    Common,
+    Encode,
+    Packed,
+    Pool,
+    drawn,
+)
 from enveda_casmi.crossencoder.store import (
     ANALOGUE_BITS,
     ANALOGUE_NUMBERS,
     ANALOGUE_PROGRESS,
     ANALOGUES,
     BIT_EMBEDDING,
-    BIT_WORLDS,
     BITS,
     CONDITION_CLASSES,
     CONDITION_SLOTS,
     CONDITION_VECTOR,
     DEPTH_LISTED,
-    ENCODER_TOKENS,
-    ENCODER_WIDTH,
     FINGERPRINTS,
     INSTRUMENTS,
+    MATCH_BAND_HEIGHT,
+    MATCH_BAND_MZ,
     MATCH_CLASS,
     MATCH_HEIGHT,
     MATCH_MZ,
-    MEMBERS,
     MEMORY_OWNERS,
     MOLECULES,
-    OVERFETCH,
     OWN_ROWS,
     PACKED,
     PARTNERS,
@@ -86,12 +84,10 @@ from enveda_casmi.crossencoder.store import (
     REFERENCE_DIR,
     REFERENCE_SPECTRA,
     STRUCTURES,
-    STRUCTURES_DIR,
     TOP_FORMULAS,
     WORLDS,
     Cache,
     candidate_file,
-    check_analogues,
     fingerprint_file,
     novo_files,
     pack_directory,
@@ -100,7 +96,6 @@ from enveda_casmi.crossencoder.store import (
 )
 from enveda_casmi.crossencoder.worlds import (
     BANNED,
-    Exclusion,
     banked_spectra,
     load_banned,
     own_references,
@@ -111,28 +106,17 @@ from enveda_casmi.data.dataset import FINGERPRINTS as LABELLED_FINGERPRINTS
 from enveda_casmi.data.dataset import MAX_SPECTRA
 from enveda_casmi.data.spectra import spectrum_arrays
 from enveda_casmi.glacier.training import load_finetuned
-from enveda_casmi.inference import retrieval
 from enveda_casmi.inference.analogues import (
     AnalogueIndex,
     analogue_worlds,
     query_spectra,
 )
-from enveda_casmi.inference.ranking import StructureSources
-from enveda_casmi.inference.retrieval import (
-    PRERANKER,
-    PoolIndex,
-    Preranker,
-    RetrievalPool,
-    formula_masses,
-)
+from enveda_casmi.inference.retrieval import formula_masses
+from enveda_casmi.provenance import MANIFEST
 from enveda_casmi.training.runs import configure_process
 
 SEED = 20261116
-POOL_MASSES = "pool_masses.npy"
-POOL_SHARDS = "pool-shards"
-POOL_NAMES = "pool-names"
 ANALOGUE_CHUNK = 256
-OWN_REFERENCE = "own_reference"
 ROOT_ARRAYS = (
     RAW_MZ,
     RAW_HEIGHT,
@@ -146,30 +130,9 @@ ROOT_ARRAYS = (
     CONDITION_VECTOR,
     REFERENCE,
 )
+OPTIONAL_ROOT_ARRAYS = (MATCH_BAND_MZ, MATCH_BAND_HEIGHT)
 PACK_ARRAYS = (PROBABILITIES, PEAK_TOKENS, PEAK_COUNTS, TOP_FORMULAS)
 LINKED_ROOT = (POOL_MASSES, STRUCTURES, FINGERPRINTS)
-
-
-class Common(BaseModel):
-    output: Path = Field(
-        description="Set directory built by build_crossencoder_lists.py"
-    )
-    config: Path = Field(
-        default=LOCAL_CONFIG, description="Resolved config with local data paths"
-    )
-    threads: int = Field(default=4, description="Torch threads")
-
-
-class Packed(Common):
-    pack: str = Field(
-        description="Joint pack name: the folder <output>/packs/<pack> holds everything "
-        "that depends on the joint model"
-    )
-
-    def folder(self) -> Path:
-        folder = pack_directory(self.output, self.pack)
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder
 
 
 class SetCaches(Common):
@@ -229,172 +192,6 @@ class SetCaches(Common):
             .agg(pl.len().alias("molecules"), pl.col("class_one").sum()),
             flush=True,
         )
-
-
-class Encode(Packed):
-    model_config = describe(
-        "Joint-model query caches of a pack (GPU): the blended merged-64 "
-        "probabilities (encoder bits and MIST at .5) over the 4,096 bits per molecule "
-        "and world (class 1 with the banned rows out of the kNN prior, class 2 with "
-        "the own structure masked; class 3 reads class 2), the encoder's mixed peak "
-        "tokens (at most 128 of width 512), the predictor's bit embedding, each "
-        "world's top predicted formula (hash) and the spectral lists (class 1 with "
-        "the banned rows out, class 2 with the truth out, top 25). Writes "
-        "probabilities.npy, peaks.npy, peak_counts.npy, bit-embedding.npz, "
-        "top_formulas.npy and spectral-class{1,2}.parquet to the pack"
-    )
-
-    joint: Path = Field(description="Folder of scripts.pipeline.export_joint")
-    device: str = Field(default="cuda", description="Torch device")
-
-    def cli_cmd(self) -> None:
-        configure_process(self.threads)
-        device = torch.device(self.device)
-        folder = self.folder()
-        joint, config = load_joint(self.joint, device)
-        molecules, spectra = query_frame(self.output)
-        arrays = spectrum_arrays(spectra, config.spectra)
-        size = molecules.height
-        peaks = np.lib.format.open_memmap(
-            folder / PEAK_TOKENS,
-            mode="w+",
-            dtype=np.float16,
-            shape=(size, ENCODER_TOKENS, ENCODER_WIDTH),
-        )
-        counts = np.zeros(size, np.int16)
-        tolerance = config.generation.mass_tolerance_ppm
-        banned = load_banned(self.output / BANNED)
-        exclusion = Exclusion(banned, device)
-        ids = molecules["molecule_id"].to_list()
-        structures = molecules["structure"].to_numpy().astype(np.int64)
-        first = blended_bits(
-            joint,
-            spectra,
-            arrays,
-            ids,
-            exclusion.ids(),
-            exclusion,
-            device,
-            tolerance,
-            peaks,
-            counts,
-            True,
-        )
-        second = blended_bits(
-            joint,
-            spectra,
-            arrays,
-            ids,
-            structures,
-            None,
-            device,
-            tolerance,
-            None,
-            None,
-            False,
-        )
-        probabilities = np.lib.format.open_memmap(
-            folder / PROBABILITIES,
-            mode="w+",
-            dtype=np.float16,
-            shape=(size, 2, BITS),
-        )
-        probabilities[:, 0] = first.bits.float().cpu().numpy()
-        probabilities[:, 1] = second.bits.float().cpu().numpy()
-        probabilities.flush()
-        peaks.flush()
-        np.save(folder / PEAK_COUNTS, counts)
-        np.savez(folder / BIT_EMBEDDING, **bit_embedding(joint))
-        top = np.array(
-            [
-                [
-                    formula_hash(item.formulas[0]) if len(item.formulas) else 0
-                    for item in found.lists
-                ]
-                for found in (first, second)
-            ]
-        ).T
-        np.save(folder / TOP_FORMULAS, top)
-        memory = joint.model.encoder.memory
-        for world, lost in ((0, banned), (1, None)):
-            spectral_frame(
-                memory,
-                tolerance,
-                first.queries,
-                first.owners,
-                first.masses,
-                ids,
-                structures,
-                lost,
-            ).write_parquet(folder / spectral_file(world))
-
-
-class Pool(Packed):
-    model_config = describe(
-        "Fingerprint lists of a pack (GPU scoring, CPU decoding): the pool and labelled structures within the "
-        "mass tolerance of each molecule, cut by the fast base's pre-ranker (preranker.json "
-        "of --structures: cosine, Bernoulli log-likelihood of the fused fingerprint, mass "
-        "error and the four priors) to 1.5 x --depth, with the "
-        "score kept in order (candidates removes duplicate structures and keeps --depth "
-        "of them, so a structure that is both a labelled and a pool row takes one "
-        "slot). Both worlds are scored in one pass over molecules in mass order, "
-        "so a candidate is decoded once; every 256 molecules is a shard in "
-        "pool-shards/ that a restart skips. Writes pool-shards/ and "
-        "fingerprint-class{1,2}.parquet to the pack"
-    )
-
-    depth: int = Field(
-        default=DEPTH_LISTED, description="Distinct candidates kept per molecule"
-    )
-    workers: int = Field(default=3, description="Pool decoding processes")
-    pool: Path = Field(
-        default=Path("data/prepared/pretraining-v1.1-da70167cce11"),
-        description="Structure pool",
-    )
-    retrieval_dir: Path = Field(
-        default=Path("data/prepared/retrieval-v1-62af54aa18f0"),
-        description="Retrieval cache",
-    )
-    structures: Path = Field(
-        default=STRUCTURES_DIR,
-        description="Folder with the labelled structure keys and prior arrays",
-    )
-    device: str = Field(default="cuda", description="Torch device for the scoring")
-
-    def cli_cmd(self) -> None:
-        configure_process(self.threads)
-        device = torch.device(self.device)
-        retrieval.DECODE_WORKERS = self.workers
-        folder = self.folder()
-        local = load_config(self.config)
-        molecules = pl.read_parquet(self.output / MOLECULES)
-        saved = np.load(folder / PROBABILITIES, mmap_mode="r")
-        masses = molecules["mass"].to_numpy().astype(np.float64)
-        path = self.output / POOL_MASSES
-        if path.exists():
-            retrieval.pool_masses = lambda directory, device: np.load(path)
-        pool = RetrievalPool(
-            self.pool, self.retrieval_dir, local.fingerprint.bits, device
-        )
-        if not path.exists():
-            np.save(path, pool.masses[: pool.size])
-        holder = mine.structure_holder(local, local.fingerprint.bits)
-        holder.fingerprints, holder.formulas, holder.shifts = (
-            item.to(device)
-            for item in (holder.fingerprints, holder.formulas, holder.shifts)
-        )
-        index = PoolIndex(
-            pool,
-            local.generation.mass_tolerance_ppm,
-            Preranker.load(self.structures / PRERANKER, device),
-            self.structures,
-        )
-        ids = molecules["molecule_id"].to_list()
-        fetched = round(OVERFETCH * self.depth)
-        shards = folder / f"{POOL_SHARDS}-{fetched}"
-        pool_shards(index, holder, saved, masses, ids, fetched, shards, device)
-        for world in range(2):
-            pool_frame(shards, world).write_parquet(folder / fingerprint_file(world))
 
 
 def nearest_analogues(
@@ -551,180 +348,6 @@ class Analogues(Packed):
         print(f"analogues for {size} molecules", flush=True)
 
 
-def drawn(folder: Path, masked: bool) -> pl.DataFrame | None:
-    files = novo_files(folder, masked)
-    if not files:
-        return None
-    return pl.concat([pl.read_parquet(path) for path in files]).unique(
-        "molecule_id", keep="first", maintain_order=True
-    )
-
-
-class Candidates(Packed):
-    model_config = describe(
-        "Candidate tables of a pack's three worlds over the set's structure registry "
-        "(CPU): per molecule the spectral, fingerprint-cut and de novo candidates "
-        "merged by structure key (whole lists, training lists without the truth "
-        "dropped; a structure that is both a labelled and a pool row takes one "
-        "fingerprint rank, ranks are dense over distinct structures and cut at 250; "
-        "the de novo draws are read from every novo-<world>-<split>.parquet of the "
-        "pack), the truth flagged; class 3 is class 2 with the truth removed "
-        "unless the masked de novo draw found it, then with no priors and no bank "
-        "flag. Every row gets its Bernoulli base score under its world's "
-        "probabilities, the largest Tanimoto to the top five spectral candidates, "
-        "the mass error and whether its formula is the top predicted one. The "
-        "registry (structures.parquet, fingerprints.npy) is loaded and extended, so "
-        "structure ids survive a joint swap. Writes candidates-class{1,2,3}.parquet "
-        "to the pack and the registry to the set; when the pack has the `analogues` stage's "
-        "files, a column `analogue` too (the largest sim^3 x Tanimoto to the query's "
-        "8 analogues, identical structures zeroed)"
-    )
-
-    structures: Path = Field(
-        default=STRUCTURES_DIR,
-        description="Folder with the labelled structure keys and prior arrays",
-    )
-    pool: Path = Field(
-        default=Path("data/prepared/pretraining-v1.1-da70167cce11"),
-        description="Structure pool",
-    )
-    retrieval_dir: Path = Field(
-        default=Path("data/prepared/retrieval-v1-62af54aa18f0"),
-        description="Retrieval cache",
-    )
-    workers: int = Field(
-        default=12, description="Pool decoding and de novo parsing processes"
-    )
-    members: Path = Field(
-        default=MEMBERS, description="Database members parquet (ChEBI, PubChemLite)"
-    )
-    depth: int = Field(
-        default=DEPTH_LISTED,
-        description="Distinct fingerprint candidates kept per molecule (the pool stage "
-        "must have fetched 1.5 x this)",
-    )
-    member_names: Path | None = Field(
-        default=None,
-        description="Stored member names (build_member_names.py) read in place of "
-        "decoding the pool rows",
-    )
-    own_rows: str = Field(
-        default="class1",
-        description="Worlds the own-reference rows of a merged set join: class1 "
-        "(class-1 lists only) or class23 (class-2 and class-3 lists only)",
-    )
-
-    def prepared(self):
-        configure_process(self.threads)
-        retrieval.DECODE_WORKERS = self.workers
-        folder = self.folder()
-        local = load_config(self.config)
-        molecules = pl.read_parquet(self.output / MOLECULES)
-        path = self.output / POOL_MASSES
-        retrieval.pool_masses = lambda directory, device: np.load(path)
-        pool = NamedPool(self.pool, self.retrieval_dir, local.fingerprint.bits, "cpu")
-        reference = np.load(self.output / REFERENCE)
-        owners_with = molecules.filter(
-            pl.Series(
-                referenced(molecules["polarity"].to_numpy(), np.where(reference, 1, -1))
-            )
-        )["molecule_id"]
-        lists = []
-        for world in range(2):
-            found = pl.read_parquet(folder / spectral_file(world)).join(
-                pl.read_parquet(folder / fingerprint_file(world)), on="molecule_id"
-            )
-            own = (
-                molecules.filter(OWN_REFERENCE)["molecule_id"].implode()
-                if OWN_REFERENCE in molecules.columns
-                else pl.Series([], dtype=pl.String).implode()
-            )
-            if world == 0:
-                found = found.filter(pl.col("molecule_id").is_in(owners_with.implode()))
-                if self.own_rows == "class23":
-                    found = found.filter(~pl.col("molecule_id").is_in(own))
-            elif self.own_rows == "class1":
-                found = found.filter(~pl.col("molecule_id").is_in(own))
-            lists.append(found)
-        merged = np.concatenate(
-            [
-                found["fingerprint_ids"].explode().drop_nulls().to_numpy()
-                for found in lists
-            ]
-        )
-        pool.remember(
-            self.output
-            / f"{POOL_NAMES}-{self.pool.name}-{self.retrieval_dir.name}.parquet",
-            -1 - merged[merged < 0],
-            self.member_names,
-        )
-        return folder, local, molecules, pool, lists
-
-    def cli_cmd(self) -> None:
-        folder, local, molecules, pool, lists = self.prepared()
-        draws = [drawn(folder, masked) for masked in (False, True)]
-        parsed = parsed_novo(draws, local, self.workers)
-        keys = pl.read_parquet(self.structures / "structures.parquet")
-        sources = StructureSources(
-            mine.structure_holder(local, local.fingerprint.bits),
-            keys["metric_key"].to_list(),
-            keys["smiles"].to_list(),
-            self.structures,
-            pool,
-        )
-        registry = Registry.load(self.output)
-        members = load_members(self.members)
-        frames = [
-            world_frame(
-                molecules,
-                found,
-                draws[world],
-                sources,
-                registry,
-                parsed,
-                world,
-                self.depth,
-            )
-            for world, found in enumerate(lists)
-        ]
-        frames.append(class_three(frames[1]))
-        saved = np.load(folder / PROBABILITIES, mmap_mode="r")
-        top = np.load(folder / TOP_FORMULAS)
-        masses = molecules["mass"].to_numpy().astype(np.float64)
-        registry.save(self.output, members)
-        analogue_bits = analogue_numbers = None
-        if (folder / ANALOGUE_NUMBERS).exists():
-            check_analogues(folder, molecules.height)
-            analogue_bits = np.load(folder / ANALOGUE_BITS, mmap_mode="r")
-            analogue_numbers = np.load(folder / ANALOGUE_NUMBERS, mmap_mode="r")
-        for world, frame in enumerate(frames):
-            kind = BIT_WORLDS[world]
-            finished(
-                frame,
-                registry,
-                np.asarray(saved[:, kind]),
-                masses,
-                top[:, kind],
-                None
-                if analogue_bits is None
-                else (
-                    np.asarray(analogue_bits[:, kind]),
-                    analogue_numbers[:, kind, :, 0],
-                ),
-            ).write_parquet(folder / f"{candidate_file(world)}.partial")
-            (folder / f"{candidate_file(world)}.partial").rename(
-                folder / candidate_file(world)
-            )
-        print(
-            {
-                name: frame["molecule"].n_unique()
-                for name, frame in zip(WORLDS, frames, strict=True)
-            },
-            len(registry.keys),
-            flush=True,
-        )
-
-
 class PoolNames(Candidates):
     model_config = describe(
         "The pool-name step of `candidates` alone (CPU): decodes the SMILES and keys of "
@@ -737,6 +360,36 @@ class PoolNames(Candidates):
         self.prepared()
 
 
+def listed_rows(path: Path, max_depth: int | None) -> pl.DataFrame:
+    columns = ["molecule", "sid"]
+    if max_depth is None:
+        return pl.read_parquet(path, columns=columns)
+    keep = (
+        ((pl.col("fingerprint_rank") >= 0) & (pl.col("fingerprint_rank") < max_depth))
+        | (pl.col("spectral_rank") >= 0)
+        | (pl.col("novo_rank") >= 0)
+        | pl.col("truth")
+    )
+    ranks = ["fingerprint_rank", "spectral_rank", "novo_rank", "truth"]
+    if "deriv_rank" in pl.read_parquet_schema(path):
+        keep = keep | (pl.col("deriv_rank") >= 0)
+        ranks.append("deriv_rank")
+    return pl.read_parquet(path, columns=columns + ranks).filter(keep).select(columns)
+
+
+def store_keys(
+    output: Path, packs: tuple[str, ...], max_depth: int | None = None
+) -> tuple[pl.DataFrame, np.ndarray]:
+    table = pl.read_parquet(output / STRUCTURES, columns=["key", "smiles"])
+    candidates = [
+        listed_rows(pack_directory(output, name) / candidate_file(world), max_depth)
+        for name in packs
+        for world in range(len(WORLDS))
+    ]
+    slots = np.load(output / CONDITION_SLOTS)
+    return table, wanted_pairs(candidates, slots)
+
+
 class Predicted(Common):
     model_config = describe(
         "GLACIER predicted peaks for the set's registry (GPU): for every candidate of "
@@ -744,14 +397,26 @@ class Predicted(Common):
         "three of the query's (adduct, instrument class) pairs, GLACIER's ten "
         "adducts), the 16 strongest peaks at 20 and 40 eV of the fine-tuned "
         "ten-adduct weights, m/z as float32 and intensity relative to the maximum. "
-        "Only pairs missing from earlier chunks are predicted (chunks of 100,000 "
-        "pairs, restartable), then predicted/pair_rows.npy, predicted_mz.npy and "
-        "predicted_height.npy are assembled"
+        "Predictions live in --store, shared by every set and keyed by structure key "
+        "(the registry's metric key) x condition class, so a set predicts only the "
+        "pairs no set predicted before (chunks of 100,000 pairs, restartable; the "
+        "store's model.json records the weights and refuses others); then the set's "
+        "pairs are copied from the store into predicted/pair_rows.npy, "
+        "predicted_mz.npy and predicted_height.npy, keyed by the set's registry"
     )
 
     packs: tuple[str, ...] = Field(description="Pack names whose candidates are read")
+    max_depth: int | None = Field(
+        default=None,
+        description="Predict only the rows a list of this depth reads (fingerprint "
+        "rank below it, every spectral, de novo, derivative and truth row); all rows "
+        "when unset",
+    )
     released: Path = Field(description="Released GLACIER best.ckpt")
     checkpoint: Path = Field(description="Fine-tuned GLACIER checkpoint")
+    store: Path = Field(
+        default=STORES / "glacier", description="Shared GLACIER predicted-peak store"
+    )
     batch: int = Field(default=256, description="GLACIER batch")
     workers: int = Field(default=8, description="Featurization processes")
     device: str = Field(default="cuda", description="Torch device")
@@ -759,31 +424,28 @@ class Predicted(Common):
     shards: int = Field(
         default=1,
         gt=0,
-        description="Processes splitting the pairs by structure (two on one 3090 run "
-        "1.4x one, GLACIER being bound by its host side); with more than one, run "
+        description="Processes splitting the pairs by structure key (two on one 3090 "
+        "run 1.4x one, GLACIER being bound by its host side); with more than one, run "
         "once more with --shards 1 to assemble",
     )
 
     def cli_cmd(self) -> None:
         configure_process(self.threads)
         device = torch.device(self.device)
-        table = pl.read_parquet(self.output / "structures.parquet", columns=["smiles"])
-        candidates = [
-            pl.read_parquet(
-                pack_directory(self.output, name) / candidate_file(world),
-                columns=["molecule", "sid"],
-            )
-            for name in self.packs
-            for world in range(len(WORLDS))
-        ]
-        slots = np.load(self.output / "condition_slots.npy")
-        pairs = wanted_pairs(candidates, slots, table.height)
-        folder = predicted_folder(self.output)
+        check_store(
+            self.store,
+            {
+                "model": "glacier",
+                "released": str(self.released.resolve()),
+                "checkpoint": str(self.checkpoint.resolve()),
+            },
+        )
+        table, pairs = store_keys(self.output, self.packs, self.max_depth)
         model = load_finetuned(self.checkpoint, self.released, device)
         added = predict_missing(
-            folder,
+            self.store,
+            table,
             pairs,
-            table["smiles"].to_list(),
             glacier_predictor(model, self.batch, self.workers, device),
             "glacier",
             self.shard,
@@ -792,8 +454,11 @@ class Predicted(Common):
         if self.shards > 1:
             print(f"shard {self.shard}: {added} predicted", flush=True)
             return
-        assemble(folder, table.height)
-        print(f"{len(pairs)} pairs wanted, {added} predicted", flush=True)
+        kept = assemble(self.store, predicted_folder(self.output), table["key"])
+        print(
+            f"{len(pairs)} pairs wanted, {added} predicted, {kept} in the set",
+            flush=True,
+        )
 
 
 class IcebergPredicted(Common):
@@ -801,12 +466,17 @@ class IcebergPredicted(Common):
         "ICEBERG predicted peaks for the set's registry (GPU), in the GLACIER store's "
         "layout and pairs (every candidate of the --packs tables x its molecule's "
         "condition classes, the 16 strongest peaks at 20 and 40 eV) through the "
-        "plain-torch port and --weights, into predicted-iceberg/; chunks of 100,000 "
-        "pairs, restartable, then assembled"
+        "plain-torch port and --weights, into the shared --store (keyed by structure "
+        "key x condition class, only missing pairs predicted, chunks of 100,000 "
+        "pairs, restartable, model.json checked), then copied into the set's "
+        "predicted-iceberg/"
     )
 
     packs: tuple[str, ...] = Field(description="Pack names whose candidates are read")
     weights: Path = Field(description="iceberg.pt of the port")
+    store: Path = Field(
+        default=STORES / "iceberg", description="Shared ICEBERG predicted-peak store"
+    )
     batch: int = Field(default=32, description="Structures per ICEBERG forward pass")
     device: str = Field(default="cuda", description="Torch device")
 
@@ -814,28 +484,25 @@ class IcebergPredicted(Common):
         from enveda_casmi.iceberg.model import Iceberg
 
         configure_process(self.threads)
-        table = pl.read_parquet(self.output / "structures.parquet", columns=["smiles"])
-        candidates = [
-            pl.read_parquet(
-                pack_directory(self.output, name) / candidate_file(world),
-                columns=["molecule", "sid"],
-            )
-            for name in self.packs
-            for world in range(len(WORLDS))
-        ]
-        slots = np.load(self.output / "condition_slots.npy")
-        pairs = wanted_pairs(candidates, slots, table.height)
-        folder = predicted_folder(self.output, "iceberg")
+        check_store(
+            self.store, {"model": "iceberg", "weights": str(self.weights.resolve())}
+        )
+        table, pairs = store_keys(self.output, self.packs)
         model = Iceberg.load(self.weights, torch.device(self.device))
         added = predict_missing(
-            folder,
+            self.store,
+            table,
             pairs,
-            table["smiles"].to_list(),
             iceberg_predictor(model, self.batch),
             "iceberg",
         )
-        assemble(folder, table.height)
-        print(f"{len(pairs)} pairs wanted, {added} predicted", flush=True)
+        kept = assemble(
+            self.store, predicted_folder(self.output, "iceberg"), table["key"]
+        )
+        print(
+            f"{len(pairs)} pairs wanted, {added} predicted, {kept} in the set",
+            flush=True,
+        )
 
 
 class References(Common):
@@ -859,9 +526,7 @@ class References(Common):
 
     def cli_cmd(self) -> None:
         local = load_config(self.config)
-        table = pl.read_parquet(
-            self.output / "structures.parquet", columns=["labelled"]
-        )
+        table = pl.read_parquet(self.output / STRUCTURES, columns=["labelled"])
         candidates = [
             pl.read_parquet(
                 pack_directory(self.output, name) / candidate_file(world),
@@ -870,8 +535,8 @@ class References(Common):
             for name in self.packs
             for world in range(len(WORLDS))
         ]
-        slots = np.load(self.output / "condition_slots.npy")
-        wanted = wanted_pairs(candidates, slots, table.height)
+        slots = np.load(self.output / CONDITION_SLOTS)
+        wanted = wanted_pairs(candidates, slots)
         molecules = pl.read_parquet(self.output / MOLECULES)
         structures = len(
             np.load(local.structures_dir / LABELLED_FINGERPRINTS, mmap_mode="r")
@@ -887,18 +552,27 @@ class References(Common):
             slots,
             load_banned(self.output / BANNED),
         )
-        cache = Cache(
-            self.output,
-            pack_directory(self.output, self.packs[0]),
-            DEPTH_LISTED,
-            reference_peaks=True,
+        split = next(
+            (
+                name
+                for name in ("heldout", "multiplex", "validation")
+                if (molecules["split"] == name).any()
+            ),
+            str(molecules["split"][0]) if molecules.height else None,
         )
-        split = "heldout" if (molecules["split"] == "heldout").any() else "validation"
-        frame = separation(cache, split)
-        frame.write_parquet(self.output / REFERENCE_DIR / "separation.parquet")
-        with pl.Config(tbl_cols=-1, tbl_width_chars=300):
-            print(f"R4-1 on {split}", flush=True)
-            print(separation_summary(frame), flush=True)
+        if split is not None:
+            cache = Cache(
+                self.output,
+                pack_directory(self.output, self.packs[0]),
+                DEPTH_LISTED,
+                reference_peaks=True,
+            )
+            if any(len(cache.eligible(world, cache.split(split))) for world in (0, 1)):
+                frame = separation(cache, split)
+                frame.write_parquet(self.output / REFERENCE_DIR / "separation.parquet")
+                with pl.Config(tbl_cols=-1, tbl_width_chars=300):
+                    print(f"R4-1 on {split}", flush=True)
+                    print(separation_summary(frame), flush=True)
 
 
 class BankReferences(BaseModel):
@@ -977,9 +651,10 @@ class Merge(BaseModel):
         "partners offset (the source keeps its own), list and de novo parquets "
         "stacked (the rows' class-1 draws beside the source's; the masked draws are "
         "the source's, since `candidates` leaves the rows out of classes 2 and 3), "
-        "and the registry, pool names, pool masses and predicted chunks hard-linked so "
-        "`candidates` keeps the source's structure ids and `predicted` only adds "
-        "missing pairs. Then run candidates, predicted and references on the output"
+        "and the registry, pool names and pool masses hard-linked so `candidates` keeps "
+        "the source's structure ids (`predicted` reads the shared store, so only "
+        "missing pairs are predicted). Then run candidates, predicted and references "
+        "on the output"
     )
 
     source: Path = Field(description="Source set directory (tier A)")
@@ -1008,6 +683,10 @@ class Merge(BaseModel):
         )
         for name in ROOT_ARRAYS:
             concatenated(self.output / name, [self.source / name, self.rows / name])
+        for name in OPTIONAL_ROOT_ARRAYS:
+            parts = [self.source / name, self.rows / name]
+            if all(path.exists() for path in parts):
+                concatenated(self.output / name, parts)
         np.save(
             self.output / PARTNERS,
             np.concatenate(
@@ -1021,9 +700,6 @@ class Merge(BaseModel):
             linked(self.source / name, self.output / name)
         for path in self.source.glob(f"{POOL_NAMES}-*.parquet"):
             linked(path, self.output / path.name)
-        linked(
-            self.source / "predicted" / "chunks", self.output / "predicted" / "chunks"
-        )
         source = pack_directory(self.source, self.pack)
         rows = pack_directory(self.rows, self.pack)
         target = pack_directory(self.output, self.pack)
@@ -1051,30 +727,212 @@ class Merge(BaseModel):
         )
 
 
+class Priors(BaseModel):
+    model_config = describe(
+        "Extra candidate priors of a set, which every ranker reads (CPU): "
+        "priors/structures.parquet (per structure key, the trimmed depositor classes "
+        "and the adduct model's fingerprint logits) and priors/molecules.parquet (per "
+        "molecule, the observed test adducts as a bit mask, spectra per polarity and "
+        "the model's context logits), from fit_adduct_prior.py's folder"
+    )
+
+    output: Path = Field(description="Set directory after `candidates`")
+    source: Path = Field(
+        default=Path("outputs/experiments/one-model-ranker/priors"),
+        description="Folder with depositors.parquet and adducts.npz",
+    )
+
+    def cli_cmd(self) -> None:
+        write_set_priors(self.output, self.source)
+
+
+class BankPeaksBuild(BaseModel):
+    model_config = describe(
+        "Build a compact structure-grouped raw-peak store (bank_peaks/) with "
+        "entropy-cleaned, m/z-sorted peaks for direct library matching: from the "
+        "joint export's bank and spectra cache by default, or from a build_bank_extra "
+        "folder when --extra is passed"
+    )
+
+    output: Path = Field(description="Folder to write bank_peaks/ into")
+    joint: Path | None = Field(
+        default=None, description="Folder of scripts.pipeline.export_joint"
+    )
+    extra: Path | None = Field(
+        default=None, description="Folder of scripts.tools.build_bank_extra"
+    )
+    config: Path = Field(
+        default=LOCAL_CONFIG, description="Resolved config with local data paths"
+    )
+
+    def cli_cmd(self) -> None:
+        if self.extra is not None:
+            built = json.loads((self.extra / MANIFEST).read_text())
+            build_extra_bank_peaks(
+                self.extra,
+                self.output,
+                built["structure_offset"] + built["new_structures"],
+            )
+            return
+        if self.joint is None:
+            raise ValueError("pass --joint or --extra")
+        local = load_config(self.config)
+        owners = np.load(self.joint / MEMORY_OWNERS)
+        structures = len(
+            np.load(local.structures_dir / LABELLED_FINGERPRINTS, mmap_mode="r")
+        )
+        build_bank_peaks(self.output, local, owners, structures)
+
+
+class LibraryMatch(Packed):
+    model_config = describe(
+        "Direct raw peak-to-peak spectral entropy matching for every labelled "
+        "candidate of a pack's candidate lists against all allowed bank spectra "
+        "(respecting banned.npz): writes <pack>/library-match.parquet (molecule, "
+        "sid, direct, same_adduct, shifted, query_mean, matched_peaks)"
+    )
+
+    bank_peaks: Path = Field(
+        description="Folder holding bank_peaks/ from build_crossencoder_caches.py bank-peaks"
+    )
+    device: str = Field(default="cuda", description="Torch device")
+
+    def cli_cmd(self) -> None:
+        configure_process(self.threads)
+        device = torch.device(self.device if torch.cuda.is_available() else "cpu")
+        write_library_match(
+            self.output,
+            self.folder(),
+            self.bank_peaks,
+            load_config(self.config),
+            device,
+            extra_peaks_path=self.bank_extra,
+        )
+
+
+class AnalogueMatch(Packed):
+    model_config = describe(
+        "Strictly cross-mass (0.05..200 Da) raw peak-to-peak spectral entropy analogue "
+        "propagation over bank_peaks (1 rep per structure and polarity): writes "
+        "<pack>/analogue-match.parquet (molecule, sid, ap3_for, ap6_for, ap1_for, "
+        "best_tan_for, wmean_tan_for, top1_tan_for, chem_ap3_for, chem_sim_for)"
+    )
+
+    bank_peaks: Path = Field(
+        description="Folder holding bank_peaks/ from build_crossencoder_caches.py bank-peaks"
+    )
+    device: str = Field(default="cuda", description="Torch device")
+
+    def cli_cmd(self) -> None:
+        configure_process(self.threads)
+        device = torch.device(self.device if torch.cuda.is_available() else "cpu")
+        write_analogue_match(
+            self.output,
+            self.folder(),
+            self.bank_peaks,
+            load_config(self.config),
+            device,
+            extra_peaks_path=self.bank_extra,
+        )
+
+
+class Derivatives(Packed):
+    model_config = describe(
+        "1-step biosynthetic derivative candidates (CPU): matches each query's neutral "
+        "mass against train union COCONUT parents shifted by 32 exact biosynthetic "
+        "mass deltas (49 terminal-H guarded transforms), shortlists parents with "
+        "fingerprint cosine >= 0.55 (top 40), runs SMARTS derivation and ranks top 20 "
+        "by Bernoulli score; writes derivatives-{class1,masked}-<split>.parquet"
+    )
+
+    pool: Path = Field(
+        default=Path("data/prepared/pretraining-v1.1-da70167cce11"),
+        description="Structure pool",
+    )
+    retrieval_dir: Path = Field(
+        default=Path("data/prepared/retrieval-v1-62af54aa18f0"),
+        description="Retrieval cache",
+    )
+    member_names: Path | None = Field(
+        default=None,
+        description="Stored member names (build_member_names.py) for fast parent SMILES",
+    )
+    workers: int = Field(default=16, description="CPU worker processes")
+    split: str = Field(default="all", description="Output split suffix")
+    exclude_holdout_noncoc: bool = Field(
+        default=True,
+        description="Exclude non-COCONUT holdout keys from labelled parents (fold0 leak guard)",
+    )
+
+    def cli_cmd(self) -> None:
+        configure_process(self.threads)
+        write_derivatives(
+            self.output,
+            self.folder(),
+            load_config(self.config),
+            self.pool,
+            self.retrieval_dir,
+            self.member_names,
+            self.workers,
+            worlds=(0, 1),
+            split=self.split,
+            exclude_holdout_noncoc=self.exclude_holdout_noncoc,
+        )
+
+
 class CachesCLI(CLISettings):
     model_config = describe(
         "Cross-encoder caches of a set, split by what they depend on: `set` and "
         "`predicted` are keyed by molecule and structure and survive a joint swap; "
-        "`encode`, `pool`, `analogues` and `candidates` build a joint pack (run sample_crossencoder_novo.py "
+        "`encode`, `pool`, `analogues`, `derivatives`, `candidates`, `library-match` and `analogue-match` build a joint pack (run sample_crossencoder_novo.py "
         "for its de novo draws between `encode` and `candidates`). Run order after "
-        "build_crossencoder_lists.py: set, encode, pool, analogues (arm D), novo draws, candidates, predicted, iceberg-predicted, references (reference-peaks arm)"
+        "build_crossencoder_lists.py: set, encode, pool, analogues (arm D), novo draws, derivatives, candidates, library-match, analogue-match, priors, predicted, iceberg-predicted, references"
     )
 
     set: CliSubCommand[SetCaches] = command(SetCaches)
     encode: CliSubCommand[Encode] = command(Encode)
     pool: CliSubCommand[Pool] = command(Pool)
     analogues: CliSubCommand[Analogues] = command(Analogues)
+    derivatives: CliSubCommand[Derivatives] = command(Derivatives)
     names: CliSubCommand[PoolNames] = command(PoolNames)
     candidates: CliSubCommand[Candidates] = command(Candidates)
+    library_match: CliSubCommand[LibraryMatch] = command(LibraryMatch)
+    analogue_match: CliSubCommand[AnalogueMatch] = command(AnalogueMatch)
+    bank_peaks: CliSubCommand[BankPeaksBuild] = command(BankPeaksBuild)
     predicted: CliSubCommand[Predicted] = command(Predicted)
     iceberg_predicted: CliSubCommand[IcebergPredicted] = command(IcebergPredicted)
     references: CliSubCommand[References] = command(References)
     bank_references: CliSubCommand[BankReferences] = command(BankReferences)
     merge: CliSubCommand[Merge] = command(Merge)
+    priors: CliSubCommand[Priors] = command(Priors)
 
     def cli_cmd(self) -> None:
         CliApp.run_subcommand(self)
 
+
+__all__ = [
+    "AnalogueMatch",
+    "Analogues",
+    "BankPeaksBuild",
+    "BankReferences",
+    "CachesCLI",
+    "Candidates",
+    "Common",
+    "Derivatives",
+    "Encode",
+    "IcebergPredicted",
+    "LibraryMatch",
+    "Merge",
+    "Packed",
+    "Pool",
+    "PoolNames",
+    "Predicted",
+    "Priors",
+    "References",
+    "SetCaches",
+    "drawn",
+    "store_keys",
+]
 
 if __name__ == "__main__":
     CliApp.run(CachesCLI)

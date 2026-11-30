@@ -12,7 +12,8 @@ from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import STRUCTURES
 from enveda_casmi.inference.ranking import PRIORS
 from enveda_casmi.inference.retrieval import LABELLED_PRIORS, PRERANKER
-from enveda_casmi.kaggle import copy_package, download_wheels
+from enveda_casmi.kaggle import download_wheels
+from enveda_casmi.modular.bundles import copy_code as copy_bundle_code
 from enveda_casmi.provenance import sha256_file, write_manifest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,12 +23,7 @@ PREFIX = "model."
 
 
 def copy_code(directory: Path) -> None:
-    copy_package(directory)
-    pipeline = directory / "scripts" / "pipeline"
-    pipeline.mkdir(parents=True)
-    for name in ("__init__.py", "predict.py"):
-        shutil.copy2(ROOT / "scripts" / "pipeline" / name, pipeline / name)
-    shutil.copy2(ROOT / "scripts" / "__init__.py", pipeline.parent / "__init__.py")
+    copy_bundle_code(directory, ("predict.py",))
 
 
 class ExportCLI(CLISettings):

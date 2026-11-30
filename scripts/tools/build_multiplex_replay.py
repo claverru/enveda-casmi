@@ -72,10 +72,7 @@ class MultiplexCLI(CLISettings):
             draw=pl.int_range(pl.len()).shuffle(SEED).over("metric_key")
         )
         molecules = frame.group_by("metric_key", maintain_order=True).agg(
-            pl.col("smiles", "mass").first(),
-            spectra=pl.len(),
-            adducts=pl.col("adduct").unique().sort(),
-            polarity=pl.col("ionization_mode").unique().sort().str.join("+"),
+            pl.col("smiles", "mass").first()
         )
         pooled = pool_rows(config, molecules["metric_key"])["metric_key"]
         molecules = molecules.filter(pl.col("metric_key").is_in(pooled.implode()))
@@ -94,14 +91,14 @@ class MultiplexCLI(CLISettings):
             .sort("molecule_id", "draw")
             .with_columns(spectrum_id=pl.format("ms_{}", pl.int_range(pl.len())))
         )
-        molecules = (
-            molecules.join(
-                frame.group_by("molecule_id").agg(spectra=pl.len()),
-                on="molecule_id",
-                suffix="_kept",
-            )
-            .drop("spectra")
-            .rename({"spectra_kept": "spectra"})
+        molecules = molecules.join(
+            frame.group_by("molecule_id").agg(
+                spectra=pl.len(),
+                adducts=pl.col("adduct").unique().sort(),
+                polarity=pl.col("ionization_mode").unique().sort().str.join("+"),
+            ),
+            on="molecule_id",
+            maintain_order="left",
         )
         self.output.mkdir(parents=True, exist_ok=True)
         frame.select(TEST_COLUMNS).write_parquet(self.output / "test.parquet")
@@ -123,7 +120,7 @@ class MultiplexCLI(CLISettings):
                 "retrieval": config.retrieval_dir.name,
             },
             [str(path) for path in sorted(SOURCE.glob("*.mgf"))],
-            rule_version=2,
+            rule_version=3,
         )
         report(frame, molecules)
 

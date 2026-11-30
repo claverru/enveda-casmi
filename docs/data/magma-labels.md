@@ -1,9 +1,9 @@
 # MAGMa fragment labels for the whole training set
 
-Training labels for the [ICEBERG generator fine-tune](../ongoing/iceberg-generator-finetune.md), built 2026-11-19
+Training labels for the [ICEBERG generator fine-tune](../validation/runs/iceberg-generator-finetune.md), built 2026-11-19
 on the Research session's request. Every row of the competition `train.parquet` with an adduct ms-pred knows is
 labelled, without any split: a training applies its hold-out at training time (now the role table of
-[data splits](../ongoing/data-splits.md)).
+[data splits](data-splits.md)).
 
 ## What runs
 

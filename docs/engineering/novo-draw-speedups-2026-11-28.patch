@@ -1,0 +1,282 @@
+--- a/src/enveda_casmi/inference/generation.py
++++ b/src/enveda_casmi/inference/generation.py
+@@ -32,7 +32,7 @@
+ FALLBACK_SMILES = "C"
+ VOTE_WEIGHT = 2.0
+ VOTE_FLOOR = 1e-3
+-WORKERS = min(16, os.cpu_count())
++WORKERS = min(8, os.cpu_count())
+ FULL_BATCH_ATOMS = 60
+ 
+ 
+@@ -213,6 +213,10 @@
+         self.reads.clear()
+         self.checked = 0
+ 
++    def results(self) -> list[Generation]:
++        self.drain()
++        return [collector.result() for collector in self.collectors]
++
+     def lookup(self, smiles: str) -> tuple[str, np.ndarray] | None:
+         job, position = self.described[smiles]
+         return job.get()[position]
+@@ -396,8 +400,7 @@
+             owned = all_owners[chosen]
+             sample_graphs(model, tokens, reader.recorders, owned, part)
+             reader.submit()
+-    reader.drain()
+-    return [collector.result() for collector in collectors]
++    return reader.results()
+ 
+ 
+ def rank_by_count(candidates: list[Candidate], guesses: int) -> list[Candidate]:
+--- a/src/enveda_casmi/modular/structures.py
++++ b/src/enveda_casmi/modular/structures.py
+@@ -12,14 +12,14 @@
+ from enveda_casmi.modular.formulas import FormulaList
+ 
+ 
+-def sample_structures(
++def draw_structures(
+     model,
+     tokens: SpectrumTokens,
+     lists: list[FormulaList],
+     samples: int,
+     config: ExperimentConfig,
+     random: np.random.Generator,
+-) -> list[Generation]:
++) -> GraphReader:
+     collectors = [Collector(item.formulas, config) for item in lists]
+     drawn = [
+         (index, item.draw(samples, random))
+@@ -38,5 +38,15 @@
+                 model, tokens, reader.recorders, owners[chosen], formulas[chosen]
+             )
+             reader.submit()
+-    reader.drain()
+-    return [collector.result() for collector in collectors]
++    return reader
++
++
++def sample_structures(
++    model,
++    tokens: SpectrumTokens,
++    lists: list[FormulaList],
++    samples: int,
++    config: ExperimentConfig,
++    random: np.random.Generator,
++) -> list[Generation]:
++    return draw_structures(model, tokens, lists, samples, config, random).results()
+--- a/scripts/adhoc/sample_crossencoder_novo.py
++++ b/scripts/adhoc/sample_crossencoder_novo.py
+@@ -1,3 +1,6 @@
++import json
++import time
++from concurrent.futures import Future, ThreadPoolExecutor
+ from pathlib import Path
+ 
+ import numpy as np
+@@ -17,11 +20,31 @@
+ )
+ from enveda_casmi.crossencoder.worlds import BANNED, Exclusion, load_banned, query_frame
+ from enveda_casmi.data.spectra import spectrum_arrays
+-from enveda_casmi.inference.generation import rank_by_count
+-from enveda_casmi.modular.structures import sample_structures
++from enveda_casmi.inference.generation import GraphReader, rank_by_count
++from enveda_casmi.modular.structures import draw_structures
+ from enveda_casmi.training.runs import compile_denoiser, configure_process
+ 
+ 
++def finish(reader: GraphReader, keep: pl.Series, guesses: int, path: Path) -> float:
++    started = time.perf_counter()
++    results = reader.results()
++    ranked = [rank_by_count(item.candidates, guesses) for item in results]
++    pl.DataFrame(
++        {
++            "molecule_id": keep,
++            "novo_smiles": [[item.smiles for item in part] for part in ranked],
++            "novo_counts": [[item.count for item in part] for part in ranked],
++            "samples": [item.samples for item in results],
++        },
++        schema_overrides={
++            "novo_smiles": pl.List(pl.String),
++            "novo_counts": pl.List(pl.Int64),
++        },
++    ).write_parquet(path.with_suffix(".partial"))
++    path.with_suffix(".partial").rename(path)
++    return time.perf_counter() - started
++
++
+ class NovoCLI(CLISettings):
+     model_config = describe(
+         "De novo lists of the joint model (merged-64 recipe of joint_novo.py) for the "
+@@ -35,7 +58,9 @@
+         "--chunk (boundaries fixed on the split's molecule list, seeded per chunk), "
+         "each written to novo-shards/<world>-<split>/ and skipped on a restart; the "
+         "shards are then merged into novo-<world>-<split>.parquet (molecule_id, "
+-        "novo_smiles, novo_counts, samples) in the pack, one file per split"
++        "novo_smiles, novo_counts, samples) in the pack, one file per split. Each "
++        "shard is read by RDKit, ranked and written on a background thread while the "
++        "next one is drawn"
+     )
+ 
+     output: Path = Field(
+@@ -54,6 +79,18 @@
+         description="Decoder samples per batch before the atom budget, if not the "
+         "joint config's",
+     )
++    only: list[int] | None = Field(
++        default=None,
++        description="Shard numbers to draw, each timed on one printed line; no merge",
++    )
++
++    def settle(self, pending: tuple[dict, Future] | None) -> None:
++        if pending is None:
++            return
++        timings, job = pending
++        timings["finish_s"] = round(job.result(), 1)
++        if self.only is not None:
++            print(json.dumps(timings), flush=True)
+ 
+     def cli_cmd(self) -> None:
+         configure_process(self.threads)
+@@ -88,70 +125,77 @@
+         shards.mkdir(parents=True, exist_ok=True)
+         compile_denoiser(joint.model)
+         seed = joint_config.seed
+-        for number, start in enumerate(
+-            tqdm(range(0, molecules.height, self.chunk), desc="novo")
+-        ):
+-            path = shards / f"chunk-{number:05d}.parquet"
+-            if path.exists():
+-                continue
+-            group = molecules.slice(start, self.chunk)
+-            keep = group["molecule_id"]
+-            rows = spectra.filter(pl.col("molecule_id").is_in(keep.implode()))
+-            lost = banned[start : start + self.chunk]
+-            arrays = spectrum_arrays(rows, joint_config.spectra)
+-            exclusion = None if masked else Exclusion(lost, device)
+-            truths = (
+-                group["structure"].to_numpy().astype(np.int64)
+-                if masked
+-                else exclusion.ids()
+-            )
+-            encoded = blended_bits(
+-                joint,
+-                rows,
+-                arrays,
+-                keep.to_list(),
+-                truths,
+-                exclusion,
+-                device,
+-                joint_config.generation.mass_tolerance_ppm,
+-                None,
+-                None,
+-                False,
+-            )
+-            torch.manual_seed(seed + number)
+-            random = np.random.default_rng((seed, number))
+-            with (
+-                torch.inference_mode(),
+-                torch.autocast(device.type, dtype=torch.float16),
++        guesses = joint_config.generation.guesses
++        pending = None
++        with ThreadPoolExecutor(1) as finisher:
++            for number, start in enumerate(
++                tqdm(range(0, molecules.height, self.chunk), desc="novo")
+             ):
+-                results = sample_structures(
+-                    joint.model,
+-                    joint.tokens(encoded.bits),
+-                    encoded.lists,
+-                    self.samples,
+-                    joint_config,
+-                    random,
++                path = shards / f"chunk-{number:05d}.parquet"
++                if path.exists() or (self.only is not None and number not in self.only):
++                    continue
++                began = time.perf_counter()
++                if device.type == "cuda":
++                    torch.cuda.reset_peak_memory_stats(device)
++                group = molecules.slice(start, self.chunk)
++                keep = group["molecule_id"]
++                rows = spectra.filter(pl.col("molecule_id").is_in(keep.implode()))
++                lost = banned[start : start + self.chunk]
++                arrays = spectrum_arrays(rows, joint_config.spectra)
++                exclusion = None if masked else Exclusion(lost, device)
++                truths = (
++                    group["structure"].to_numpy().astype(np.int64)
++                    if masked
++                    else exclusion.ids()
++                )
++                encoded = blended_bits(
++                    joint,
++                    rows,
++                    arrays,
++                    keep.to_list(),
++                    truths,
++                    exclusion,
++                    device,
++                    joint_config.generation.mass_tolerance_ppm,
++                    None,
++                    None,
++                    False,
+                 )
+-            ranked = [
+-                rank_by_count(item.candidates, joint_config.generation.guesses)
+-                for item in results
+-            ]
+-            pl.DataFrame(
+-                {
+-                    "molecule_id": keep,
+-                    "novo_smiles": [[item.smiles for item in part] for part in ranked],
+-                    "novo_counts": [[item.count for item in part] for part in ranked],
+-                    "samples": [item.samples for item in results],
+-                },
+-                schema_overrides={
+-                    "novo_smiles": pl.List(pl.String),
+-                    "novo_counts": pl.List(pl.Int64),
+-                },
+-            ).write_parquet(path.with_suffix(".partial"))
+-            path.with_suffix(".partial").rename(path)
+-        pl.concat(
+-            [pl.read_parquet(path) for path in sorted(shards.glob("chunk-*.parquet"))]
+-        ).write_parquet(target / novo_file(masked, self.split))
++                encoded_at = time.perf_counter()
++                torch.manual_seed(seed + number)
++                random = np.random.default_rng((seed, number))
++                with (
++                    torch.inference_mode(),
++                    torch.autocast(device.type, dtype=torch.float16),
++                ):
++                    reader = draw_structures(
++                        joint.model,
++                        joint.tokens(encoded.bits),
++                        encoded.lists,
++                        self.samples,
++                        joint_config,
++                        random,
++                    )
++                timings = {
++                    "shard": number,
++                    "graphs": group.height * self.samples,
++                    "encode_s": round(encoded_at - began, 1),
++                    "draw_s": round(time.perf_counter() - encoded_at, 1),
++                    "peak_gb": round(torch.cuda.max_memory_reserved(device) / 2**30, 1)
++                    if device.type == "cuda"
++                    else 0.0,
++                }
++                self.settle(pending)
++                job = finisher.submit(finish, reader, keep, guesses, path)
++                pending = (timings, job)
++            self.settle(pending)
++        if self.only is None:
++            pl.concat(
++                [
++                    pl.read_parquet(path)
++                    for path in sorted(shards.glob("chunk-*.parquet"))
++                ]
++            ).write_parquet(target / novo_file(masked, self.split))
+ 
+ 
+ if __name__ == "__main__":

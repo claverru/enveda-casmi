@@ -2,7 +2,7 @@
 
 Adopted 2026-11-17 as a regression check: every kernel goes through this replay against the current best kernel
 before it is proposed for a submission. It was the first local read to put submission 16 above 18, as the board did;
-the validation tables and the [E180 replay](timstof-eval-set.md#e180-replay-set) both ranked sub 18 higher. It does
+the validation tables and the [E180 replay](timstof-eval-set/e180-replay.md#e180-replay-set) both ranked sub 18 higher. It does
 not order the board in general: sub 17 comes last here and second on the board
 ([diagnosis](../../validation/submissions/sub18-diagnosis.md#replay-of-submissions-15-18-and-joint-encoder-retrieval-variants-1216)).
 
@@ -25,7 +25,7 @@ better on the board.
 ## What it runs
 
 - **Set:** `data/prepared/np-replay`, the 59 fold-0 `enveda-np-examples` molecules of the
-  [timsTOF set](timstof-eval-set.md): timsTOF natural products held out of the fold-0 checkpoints.
+  [timsTOF set](timstof-eval-set/INDEX.md): timsTOF natural products held out of the fold-0 checkpoints.
 - **Class 2 by exclusion:** the kernel's bank holds these molecules' own spectra. The tool patches a copy of each
   kernel's predict code (`TRUTH_EXCLUDE`) so each molecule's own structure is excluded:
   - from the kNN prior;
@@ -69,7 +69,7 @@ RTX 3090, with 39 GB of RAM, five kernels took about 15 minutes.
   sub 16 scores .933 here against about .49 on the board's class 2.
 - **The scorers are in-sample here.** Every candidate scorer since `gate-scorer` was fitted on the fold-0
   validation tables, which include these molecules
-  ([caveat](timstof-eval-set.md#caveats-found-2026-11-11-evening)). Kernels whose ranker was fitted on other
+  ([caveat](timstof-eval-set/set-and-results.md#caveats-found-2026-11-11-evening)). Kernels whose ranker was fitted on other
   tables are compared under the same bias, not without it.
 - **It tests natural-product class 2 only.** Keep the visible test as the rank-1 check and the
   [board-like metric](board-like-metric.md) for model work.

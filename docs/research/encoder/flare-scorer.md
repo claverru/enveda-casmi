@@ -2,7 +2,7 @@
 
 Lever 2 of the [gap review](../review/2026-11-15-gap-to-top.md#2-native-class-2-evidence): a candidate-conditioned
 score trained on real spectra against same-formula isomers, entering the version-5 rerank fusion as one feature.
-State and commands: [ongoing](../../validation/runs/flare-scorer.md).
+State, commands and the no-go result: [run log](../../validation/runs/flare-scorer.md).
 
 ## Source
 

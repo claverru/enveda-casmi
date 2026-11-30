@@ -56,4 +56,4 @@ tokens `probe-fragment-tokens-simulated-60k` from `probe_fragment_tokens.py --si
 | Real 20k + simulated 60k (`fragment-scorer-real-simulated`) | .357 | .372 → .387 | .480 → .518 | +.038 [+.020, +.057] |
 
 The fragment-simulator spectra carry no isomer signal the real families lack. The miner (`mine_pool_isomers.py`) and
-the `--simulated` tokens remain for a more realistic simulator ([forward models](../../research/encoder/forward-models.md)).
+the `--simulated` tokens remain for a more realistic simulator ([forward models](../../research/encoder/forward-models/INDEX.md)).

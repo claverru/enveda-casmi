@@ -220,7 +220,7 @@ class RetrievalCLI(CLISettings):
         gaps, counts = encode_bits(
             join_bytes(rows["fingerprint"], np.uint8).reshape(rows.height, -1)
         )
-        if counts.max() > np.iinfo(np.uint8).max:
+        if counts.size and counts.max() > np.iinfo(np.uint8).max:
             raise ValueError("fingerprint gap count does not fit uint8")
         save(directory / BIT_GAPS, gaps)
         save(directory / BIT_GAP_COUNTS, counts.astype(np.uint8))

@@ -1,157 +1,118 @@
-import math
-
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from enveda_casmi.crossencoder.analogue_match import ANALOGUE_MATCH_WIDTH
 from enveda_casmi.crossencoder.bits import noised
+from enveda_casmi.crossencoder.derivatives import DERIV_WIDTH
+from enveda_casmi.crossencoder.library_match import LIBRARY_MATCH_WIDTH
+from enveda_casmi.crossencoder.matching import (
+    EPSILON,
+    FIRST_PERIOD,
+    MATCH_FEATURES,
+    MZ_BANDS,
+    PERIOD_RATIO,
+    PERIODS,
+    SHIFTS,
+    bernoulli_scores,
+    bit_flags,
+    entropy,
+    explained_tokens,
+    fourier,
+    list_frequency,
+    match_features,
+    match_statistics,
+    peak_matches,
+    predicted_match_features,
+    reference_similarity,
+    unpacked,
+)
 from enveda_casmi.crossencoder.store import (
     ANALOGUE_BANDS,
     ANALOGUES,
+    ANALOGUES_FAMILY,
     BITS,
     CONDITION_FEATURES,
-    ENCODER_TOKENS,
+    DEFAULT_PRIOR_WIDTH,
+    ENCODER_FAMILY,
     ENCODER_WIDTH,
     ENERGIES,
+    FAMILIES,
+    FLAGS_FAMILY,
     FORWARD_SOURCES,
     GLACIER_ADDUCTS,
     INSTRUMENTS,
-    MATCH_PEAKS,
-    MATCH_TOLERANCE,
     PREDICTED_EACH,
+    PREDICTED_FAMILY,
     PREDICTED_PEAKS,
-    PRIORS,
-    RAW_PEAKS,
+    PRIORS_FAMILY,
     RAW_PEAKS_EACH,
     RAW_SPECTRA,
     SCALARS,
     TOP_BITS,
+    channel_enabled,
+    condition_class,
+    validate_exclude,
+    validate_prior_width,
 )
 from enveda_casmi.inference.analogues import SAME
+
+__all__ = [
+    "ANALOGUES_FAMILY",
+    "ANALOGUE_EDGES",
+    "BASE_SCALE",
+    "BERNOULLI_RANGE",
+    "DROPOUT",
+    "EPSILON",
+    "FAMILIES",
+    "FIRST_PERIOD",
+    "HEADS",
+    "KIND_CONDITION",
+    "KIND_ENCODER",
+    "KIND_PREDICTED",
+    "KIND_RAW",
+    "KIND_READOUT",
+    "KIND_SCALAR",
+    "LAYERS",
+    "MATCH_FEATURES",
+    "MZ_BANDS",
+    "PERIODS",
+    "PERIOD_RATIO",
+    "READER_LAYERS",
+    "SHIFTS",
+    "WIDTH",
+    "Attention",
+    "Block",
+    "Ranker",
+    "Reader",
+    "ReaderBlock",
+    "bernoulli_scores",
+    "bit_flags",
+    "entropy",
+    "explained_tokens",
+    "feed_forward",
+    "fourier",
+    "list_frequency",
+    "match_features",
+    "match_statistics",
+    "peak_matches",
+    "reference_similarity",
+    "small_mlp",
+    "unpacked",
+]
 
 WIDTH = 256
 HEADS = 4
 LAYERS = 4
 READER_LAYERS = 2
 DROPOUT = 0.1
-MATCH_FEATURES = 4
-MZ_BANDS = 32
-FIRST_PERIOD = 0.02
-PERIOD_RATIO = 1.5
-EPSILON = 1e-6
 BASE_SCALE = 0.05
 BERNOULLI_RANGE = 100.0
-FAMILIES = ("predicted", "flags", "encoder", "priors", "analogues")
-ANALOGUES_FAMILY = FAMILIES.index("analogues")
 ANALOGUE_EDGES = torch.tensor([0.2, 0.35, 0.5, 0.65, 0.8])
-SHIFTS = torch.arange(7, -1, -1, dtype=torch.uint8)
-PERIODS = FIRST_PERIOD * PERIOD_RATIO ** torch.arange(MZ_BANDS, dtype=torch.float64)
 KIND_READOUT, KIND_SCALAR, KIND_PREDICTED, KIND_RAW, KIND_ENCODER, KIND_CONDITION = (
     range(6)
 )
-MEMORY_TOKENS = RAW_PEAKS + ENCODER_TOKENS + 1
-
-
-def unpacked(packed: torch.Tensor) -> torch.Tensor:
-    bits = (packed.unsqueeze(-1) >> SHIFTS.to(packed.device)) & 1
-    return bits.flatten(-2).float()
-
-
-def bit_flags(packed: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-    index = (ids >> 3).unsqueeze(1).expand(-1, packed.shape[1], -1)
-    shift = (7 - (ids & 7)).unsqueeze(1)
-    return (packed.gather(2, index).long() >> shift) & 1
-
-
-def bernoulli_scores(probabilities: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
-    found = probabilities.float().clamp(EPSILON, 1 - EPSILON)
-    log_odds = found.log() - (1 - found).log()
-    log_rest = (1 - found).log().sum(dim=-1, keepdim=True)
-    return (bits.float() * log_odds.unsqueeze(1)).sum(dim=-1) + log_rest
-
-
-def match_features(probabilities: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
-    dot = (bits * probabilities.unsqueeze(1)).sum(dim=-1)
-    count = bits.sum(dim=-1)
-    total = probabilities.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-    norm = probabilities.norm(dim=-1, keepdim=True)
-    cosine = dot / (count.sqrt() * norm).clamp(min=1e-6)
-    return torch.stack(
-        [cosine, dot / count.clamp(min=1), dot / total, count.clamp(min=1).log() / 5],
-        dim=-1,
-    )
-
-
-def fourier(mz: torch.Tensor) -> torch.Tensor:
-    turns = mz.double().unsqueeze(-1) / PERIODS.to(mz.device)
-    phase = (2 * math.pi) * (turns - turns.floor()).float()
-    return torch.cat([phase.sin(), phase.cos()], dim=-1)
-
-
-def peak_matches(
-    predicted: torch.Tensor,
-    classes: torch.Tensor,
-    match_mz: torch.Tensor,
-    match_height: torch.Tensor,
-    match_class: torch.Tensor,
-) -> torch.Tensor:
-    size, count, conditions, peaks = predicted.shape
-    same = (match_class.unsqueeze(1) == classes.unsqueeze(2)) & (
-        classes.unsqueeze(2) >= 0
-    )
-    index = same.long().argmax(dim=2, keepdim=True).expand(-1, -1, MATCH_PEAKS)
-    height = match_height.float().gather(1, index)
-    usable = (height > 0) & same.any(dim=2, keepdim=True)
-    reference = torch.where(usable, match_mz.float().gather(1, index), torch.inf)
-    values = predicted.float().permute(0, 2, 1, 3).reshape(size, conditions, -1)
-    upper = torch.searchsorted(reference, values.contiguous())
-    upper = upper.clamp(max=MATCH_PEAKS - 1)
-    lower = (upper - 1).clamp(min=0)
-    above = (reference.gather(2, upper) - values).abs()
-    below = (reference.gather(2, lower) - values).abs()
-    closer = below <= above
-    nearest = torch.where(closer, below, above)
-    place = torch.where(closer, lower, upper)
-    hit = (nearest <= MATCH_TOLERANCE).float()
-    features = torch.stack([hit, hit * height.gather(2, place)], dim=-1)
-    features = features.view(size, conditions, count, peaks, 2)
-    return features.permute(0, 2, 1, 3, 4)
-
-
-def explained_tokens(
-    predicted: torch.Tensor,
-    classes: torch.Tensor,
-    raw_mz: torch.Tensor,
-    raw_height: torch.Tensor,
-    raw_class: torch.Tensor,
-) -> torch.Tensor:
-    usable = (raw_height > 0) & (raw_class >= 0)
-    same = usable.unsqueeze(1) & (raw_class.unsqueeze(1) == classes.unsqueeze(2))
-    reference = torch.where(same, raw_mz.unsqueeze(1), torch.inf)
-    distance = (predicted.unsqueeze(-1) - reference[:, None, :, None, :]).abs()
-    return (distance <= MATCH_TOLERANCE).any(dim=3).any(dim=2)
-
-
-def list_frequency(
-    mz: torch.Tensor, height: torch.Tensor, listed: torch.Tensor, present: torch.Tensor
-) -> torch.Tensor:
-    size, count, conditions, peaks = mz.shape
-    energies = len(ENERGIES)
-    ok = (height > 0) & listed[:, :, None, None] & present[:, None, :, None]
-    grouped = mz.float().masked_fill(~ok, torch.inf)
-    grouped = grouped.view(size, count, conditions, energies, PREDICTED_EACH)
-    flat = grouped.permute(0, 2, 3, 1, 4).reshape(-1, count * PREDICTED_EACH)
-    flat = flat.contiguous()
-    ordered = flat.sort(dim=1).values
-    lows = torch.searchsorted(ordered, flat - MATCH_TOLERANCE)
-    highs = torch.searchsorted(ordered, flat + MATCH_TOLERANCE, right=True)
-    others = (listed.sum(dim=1) - 1).clamp(min=1).float()
-    share = (highs - lows - 1).clamp(min=0).float()
-    share = share.view(size, conditions, energies, count, PREDICTED_EACH)
-    share = share / others.view(size, 1, 1, 1, 1)
-    share = share.permute(0, 3, 1, 2, 4).reshape(size, count, conditions, peaks)
-    return share.masked_fill(~ok, 0.0)
 
 
 class Attention(nn.Module):
@@ -293,11 +254,14 @@ def small_mlp(width: int) -> nn.Sequential:
     return nn.Sequential(nn.Linear(width, WIDTH), nn.GELU(), nn.Linear(WIDTH, WIDTH))
 
 
+def _optional_batch(batch: dict, key: str, zeroed: bool) -> torch.Tensor:
+    return torch.zeros_like(batch[key]) if zeroed else batch[key]
+
+
 class Ranker(nn.Module):
     def __init__(
         self,
         exclude: tuple[str, ...] = (),
-        prior_tower: bool = False,
         peak_frequency: bool = False,
         analogues: bool = False,
         spectral_margin: bool = False,
@@ -308,10 +272,43 @@ class Ranker(nn.Module):
         own_reference: bool = False,
         reference_peaks: bool = False,
         forward_sources: tuple[int, ...] = (0,),
+        reference_match: bool = False,
+        statistics: bool = False,
+        energy_bands: bool = False,
+        library_match: bool = False,
+        analogue_match: bool = False,
+        derivatives: bool = False,
+        decoupled_priors: bool = False,
+        prior_width: int = DEFAULT_PRIOR_WIDTH,
     ):
         super().__init__()
-        if reference_peaks and tuple(forward_sources) != (0,):
-            raise ValueError("reference_peaks needs GLACIER peaks alone")
+        exclude = validate_exclude(exclude)
+        self.library_match = channel_enabled(library_match, "library_match", exclude)
+        self.analogue_match = channel_enabled(analogue_match, "analogue_match", exclude)
+        self.derivatives = channel_enabled(derivatives, "derivatives", exclude)
+        self.decoupled_priors = decoupled_priors
+        self.prior_width = prior_width
+        self.energy_bands = energy_bands
+        if statistics and "predicted" in exclude:
+            raise ValueError("statistics needs predicted peaks")
+        self.statistics = statistics
+        if reference_match and not reference_peaks:
+            raise ValueError("reference_match needs reference_peaks")
+        if reference_match and "predicted" in exclude:
+            raise ValueError("reference_match needs predicted peaks")
+        self.reference_match = reference_match
+        self.predicted_family = "predicted" not in exclude or reference_peaks
+        if not forward_sources and "predicted" not in exclude:
+            raise ValueError(
+                "forward_sources is empty but predicted peaks are not excluded"
+            )
+        if reference_peaks and "predicted" in exclude:
+            forward_sources = (0,)
+        if reference_peaks and 0 not in forward_sources:
+            raise ValueError("reference_peaks needs GLACIER peaks")
+        self.glacier_start = (
+            list(forward_sources).index(0) * PREDICTED_PEAKS if reference_peaks else 0
+        )
         self.reference_peaks = reference_peaks
         self.register_buffer(
             "forward_sources", torch.tensor(forward_sources), persistent=False
@@ -325,15 +322,13 @@ class Ranker(nn.Module):
             raise ValueError("own_reference cannot combine with analogues")
         self.own_reference = own_reference
         self.world_head = world_head
-        self.exclude = tuple(exclude)
+        self.exclude = exclude
         self.discriminative_bits = discriminative_bits
         if spectral_additive and not spectral_margin:
             raise ValueError("spectral_additive needs spectral_margin")
         self.spectral_additive = spectral_additive
         self.analogues = analogues
-        self.prior_tower = prior_tower
         self.peak_frequency = peak_frequency
-        self.prior_scale = 1.0
         self.register_buffer("bit_table", torch.zeros(BITS, ENCODER_WIDTH))
         self.register_buffer("strength_weight", torch.zeros(ENCODER_WIDTH))
         self.register_buffer("strength_bias", torch.zeros(ENCODER_WIDTH))
@@ -344,7 +339,7 @@ class Ranker(nn.Module):
         self.encoder_norm = nn.LayerNorm(WIDTH)
         self.mz_in = nn.Linear(2 * MZ_BANDS, WIDTH)
         self.height_in = small_mlp(1)
-        self.match_in = small_mlp(2 + peak_frequency)
+        self.match_in = small_mlp(2 + peak_frequency + 2 * statistics)
         self.rank_embedding = nn.Embedding(RAW_PEAKS_EACH, WIDTH)
         self.slot_embedding = nn.Embedding(RAW_SPECTRA, WIDTH)
         self.adduct_embedding = nn.Embedding(len(GLACIER_ADDUCTS) + 1, WIDTH)
@@ -353,10 +348,19 @@ class Ranker(nn.Module):
         self.condition_in = small_mlp(CONDITION_FEATURES)
         self.memory_norm = nn.LayerNorm(WIDTH)
         self.scalar_in = small_mlp(
-            MATCH_FEATURES + 1 + len(SCALARS) + prior_tower + 2 * spectral_margin
+            MATCH_FEATURES + 1 + len(SCALARS) + 2 * spectral_margin
         )
-        self.prior_in = small_mlp(len(PRIORS) - prior_tower)
-        self.unknown = nn.Parameter(torch.zeros(WIDTH))
+        if decoupled_priors:
+            self.prior_head = nn.Sequential(
+                nn.Linear(prior_width, 64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
+            nn.init.zeros_(self.prior_head[-1].weight)
+            nn.init.zeros_(self.prior_head[-1].bias)
+        else:
+            self.prior_in = small_mlp(prior_width)
+            self.unknown = nn.Parameter(torch.zeros(WIDTH))
         self.readout = nn.Parameter(torch.zeros(WIDTH))
         self.kinds = nn.Embedding(6, WIDTH)
         self.blocks = nn.ModuleList(Block() for _ in range(LAYERS))
@@ -367,7 +371,8 @@ class Ranker(nn.Module):
         if spectral_additive:
             self.margin_scale = nn.Parameter(torch.tensor(BASE_SCALE))
         nn.init.normal_(self.readout, std=0.02)
-        nn.init.normal_(self.unknown, std=0.02)
+        if not decoupled_priors:
+            nn.init.normal_(self.unknown, std=0.02)
         if peak_frequency:
             self.raw_share_in = small_mlp(1)
         if analogues or own_reference:
@@ -381,10 +386,23 @@ class Ranker(nn.Module):
             self.analogue_norm = nn.LayerNorm(WIDTH)
             self.analogue_kind = nn.Parameter(torch.zeros(WIDTH))
             nn.init.normal_(self.analogue_kind, std=0.02)
-        if prior_tower:
-            self.prior_head = nn.Linear(WIDTH, 1)
-            nn.init.zeros_(self.prior_head.weight)
-            nn.init.zeros_(self.prior_head.bias)
+        if reference_match:
+            self.reference_match_in = small_mlp(2)
+        if statistics:
+            self.statistics_in = small_mlp(6)
+        if self.library_match:
+            self.library_match_in = small_mlp(LIBRARY_MATCH_WIDTH)
+        if self.analogue_match:
+            self.analogue_match_in = small_mlp(ANALOGUE_MATCH_WIDTH)
+        if self.derivatives:
+            self.derivatives_in = small_mlp(DERIV_WIDTH)
+
+    def prior_inputs(self, priors: torch.Tensor) -> torch.Tensor:
+        width = priors.shape[-1]
+        validate_prior_width(width, self.prior_width)
+        if width > self.prior_width:
+            return priors[..., : self.prior_width]
+        return priors
 
     def load_bit_embedding(self, path) -> None:
         saved = np.load(path)
@@ -417,7 +435,10 @@ class Ranker(nn.Module):
                 self.encoder_in(batch[prefix + "peaks"].to(raw.dtype))
             )
             parts.append(encoder + self.kinds.weight[KIND_ENCODER])
-            allowed.append(~batch[prefix + "peak_pad"] & ~batch["drops"][:, 2:3])
+            allowed.append(
+                ~batch[prefix + "peak_pad"]
+                & ~batch["drops"][:, ENCODER_FAMILY : ENCODER_FAMILY + 1]
+            )
         if peak_drop > 0 and self.training:
             allowed = [
                 item & (torch.rand(item.shape, device=item.device) >= peak_drop)
@@ -432,39 +453,33 @@ class Ranker(nn.Module):
         size, count, conditions, peaks = mz.shape
         slots = batch["slots"].long()
         classes = torch.where(
-            slots[..., 0] >= 0, slots[..., 0] * len(INSTRUMENTS) + slots[..., 1], -1
+            slots[..., 0] >= 0, condition_class(slots[..., 0], slots[..., 1]), -1
         )
-        matched = peak_matches(
-            mz,
-            classes,
-            batch[prefix + "match_mz"],
-            batch[prefix + "match_height"],
-            batch[prefix + "match_class"],
-        )
-        raw_share = None
-        if self.peak_frequency:
-            explained = explained_tokens(
-                mz,
+        places = torch.arange(peaks, device=mz.device)
+        within = places % PREDICTED_PEAKS
+        matched, raw_share, similarity, summary, measured_glacier = (
+            predicted_match_features(
+                batch,
+                prefix,
+                slots,
                 classes,
-                batch[prefix + "raw_mz"],
-                batch[prefix + "raw_height"],
-                batch[prefix + "raw_class"],
+                places,
+                within,
+                self.glacier_start,
+                self.forward_sources,
+                self.energy_bands,
+                self.reference_peaks,
+                self.statistics,
+                self.reference_match,
+                self.peak_frequency,
             )
-            listed = batch["listed"]
-            share = list_frequency(mz, height, listed, slots[..., 0] >= 0)
-            matched = torch.cat([matched, share.unsqueeze(-1)], dim=-1)
-            explained = explained & listed.unsqueeze(-1)
-            raw_share = explained.sum(dim=1).float() / listed.sum(
-                dim=1, keepdim=True
-            ).clamp(min=1)
+        )
         adduct = self.adduct_embedding(
             torch.where(slots[..., 0] >= 0, slots[..., 0], len(GLACIER_ADDUCTS))
         )
         instrument = self.instrument_embedding(
             torch.where(slots[..., 1] >= 0, slots[..., 1], len(INSTRUMENTS))
         )
-        places = torch.arange(peaks, device=mz.device)
-        within = places % PREDICTED_PEAKS
         energy = self.energy_embedding(within // PREDICTED_EACH)
         rank = self.rank_embedding(within % PREDICTED_EACH)
         if self.source_embedding is not None:
@@ -481,17 +496,18 @@ class Ranker(nn.Module):
         )
         if self.reference_peaks:
             own = self.instrument_embedding(batch["measured_instrument"].long())
-            shift = (own - instrument[:, None, :, None]).unsqueeze(4) + (
-                self.energy_embedding.weight[len(ENERGIES)] - energy
-            ).view(len(ENERGIES), PREDICTED_EACH, WIDTH)
-            measured = batch["measured"].to(shift.dtype)[..., None, None, None]
-            tokens = tokens + (measured * shift).view_as(tokens)
+            shift = (
+                own[:, :, :, within // PREDICTED_EACH] - instrument[:, None, :, None]
+            ) + (self.energy_embedding.weight[len(ENERGIES)] - energy)
+            tokens = tokens + measured_glacier.to(shift.dtype)[..., None] * shift
         allowed = (height > 0) & (slots[..., 0] >= 0).view(size, 1, conditions, 1)
-        allowed = allowed & ~batch["drops"][:, 0].view(size, 1, 1, 1)
+        allowed = allowed & ~batch["drops"][:, PREDICTED_FAMILY].view(size, 1, 1, 1)
         return (
             tokens.reshape(size, count, conditions * peaks, WIDTH),
             allowed.reshape(size, count, conditions * peaks),
             raw_share,
+            similarity,
+            summary,
         )
 
     def analogue_inputs(self, batch: dict, prefix: str, bits: torch.Tensor):
@@ -518,25 +534,42 @@ class Ranker(nn.Module):
         keyed = (within & reach.unsqueeze(-1)).permute(0, 1, 3, 2).flatten(2)
         return self.analogue_norm(tokens), self.analogue_band.weight, keyed
 
-    def scalar_tokens(self, batch, probabilities, bits, prefix):
+    def scalar_tokens(
+        self, batch, probabilities, bits, prefix, similarity=None, summary=None
+    ):
         with torch.autocast(bits.device.type, enabled=False):
             matched = match_features(probabilities, bits)
             base = bernoulli_scores(probabilities, bits)
         listed = batch["listed"]
         peak = base.masked_fill(~listed, -torch.inf).amax(dim=1, keepdim=True)
         centred = (base - peak).masked_fill(~listed, 0.0)
-        scalars = torch.zeros_like(batch["scalars"]) if prefix else batch["scalars"]
+        zeroed = bool(prefix)
+        scalars = _optional_batch(batch, "scalars", zeroed)
         centred_feature = (centred / BERNOULLI_RANGE).clamp(min=-5).unsqueeze(-1)
-        if "match" in self.exclude:
+        if "match" in self.exclude or batch.get("drop_match", False):
             matched = torch.zeros_like(matched)
             centred_feature = torch.zeros_like(centred_feature)
-        parts = [matched, centred_feature, scalars]
-        if self.prior_tower:
-            parts.append(batch["priors"][..., -1:])
-        scalar = self.scalar_in(torch.cat(parts, dim=-1))
-        if "priors" not in self.exclude and not self.prior_tower:
-            prior = self.prior_in(batch["priors"])
-            off = batch["drops"][:, 3].view(-1, 1, 1)
+            centred = torch.zeros_like(centred)
+        scalar = self.scalar_in(torch.cat([matched, centred_feature, scalars], dim=-1))
+        if similarity is not None:
+            scalar = scalar + self.reference_match_in(similarity)
+        if summary is not None:
+            scalar = scalar + self.statistics_in(summary)
+        if self.library_match:
+            scalar = scalar + self.library_match_in(
+                _optional_batch(batch, "library_match", zeroed)
+            )
+        if self.analogue_match:
+            ana = _optional_batch(batch, "analogue_match", zeroed)
+            ana = ana * ~batch["drops"][:, ANALOGUES_FAMILY].view(-1, 1, 1)
+            scalar = scalar + self.analogue_match_in(ana)
+        if self.derivatives:
+            scalar = scalar + self.derivatives_in(
+                _optional_batch(batch, "derivatives", zeroed)
+            )
+        if "priors" not in self.exclude and not self.decoupled_priors:
+            prior = self.prior_in(self.prior_inputs(batch["priors"]))
+            off = batch["drops"][:, PRIORS_FAMILY].view(-1, 1, 1)
             scalar = scalar + torch.where(off, self.unknown, prior)
         return scalar + self.kinds.weight[KIND_SCALAR], centred
 
@@ -572,13 +605,15 @@ class Ranker(nn.Module):
             self.strength_weight * values.unsqueeze(-1) + self.strength_bias
         )
         bit_base = self.bit_norm(self.bit_in(tokens))
-        raw_share = None
-        if "predicted" not in self.exclude:
-            predicted, predicted_allowed, raw_share = self.predicted_tokens(
-                batch, prefix
+        raw_share = similarity = summary = None
+        if self.predicted_family:
+            predicted, predicted_allowed, raw_share, similarity, summary = (
+                self.predicted_tokens(batch, prefix)
             )
         memory, memory_allowed = self.query_memory(batch, prefix, peak_drop, raw_share)
-        scalar, centred = self.scalar_tokens(batch, probabilities, bits, prefix)
+        scalar, centred = self.scalar_tokens(
+            batch, probabilities, bits, prefix, similarity, summary
+        )
         singles = torch.stack(
             [
                 self.readout.expand(size, count, WIDTH)
@@ -591,7 +626,7 @@ class Ranker(nn.Module):
             singles,
             torch.ones(size, count, 2, dtype=torch.bool, device=device),
         )
-        if "predicted" not in self.exclude:
+        if self.predicted_family:
             stream = torch.cat([singles, predicted], dim=2)
             allowed = torch.cat([allowed, predicted_allowed], dim=2)
         length = stream.shape[2]
@@ -614,18 +649,13 @@ class Ranker(nn.Module):
             .expand(-1, -1, length, -1)
             .reshape(size, 1, -1, full.shape[-1])
         )
-        bit_inputs = (bit_base, table, ~batch["drops"][:, 1], *extra)
+        bit_inputs = (bit_base, table, ~batch["drops"][:, FLAGS_FAMILY], *extra)
         stream, allowed = stream.flatten(0, 1), allowed.flatten(0, 1)
         last = len(self.blocks) - 1
         for place, block in enumerate(self.blocks):
             final = place == last
             mask = full.unsqueeze(1) if final else cross_mask
             stream = block(stream, allowed, memory, bit_inputs, mask, size, final)
-        prior_term = None
-        if self.prior_tower:
-            on = ~batch["drops"][:, 3:4]
-            tower = self.prior_head(self.prior_in(batch["priors"][..., :-1]))
-            prior_term = tower.squeeze(-1).float() * on
         margin_term = None
         if self.spectral_additive and not prefix:
             margin_term = self.margin_scale * batch["scalars"][..., -1].float()
@@ -639,15 +669,15 @@ class Ranker(nn.Module):
             leader = torch.stack([best[:, 0], best[:, 0] - second], dim=-1)
             if prefix:
                 leader = torch.zeros_like(leader)
-        return readout, centred, prior_term, margin_term, leader
+        return readout, centred, margin_term, leader
 
-    def read(self, readout, centred, prior_term, margin_term, leader, listed):
+    def read(self, readout, centred, margin_term, leader, listed, prior_term=None):
         reader, world = self.reader(readout, listed, leader)
         scores = reader + self.base_scale * centred
-        if prior_term is not None:
-            scores = scores + self.prior_scale * prior_term
         if margin_term is not None:
             scores = scores + margin_term
+        if prior_term is not None:
+            scores = scores + prior_term
         return (
             scores.masked_fill(~listed, -torch.inf),
             reader.masked_fill(~listed, -torch.inf),
@@ -657,7 +687,19 @@ class Ranker(nn.Module):
     def world_parts(
         self, batch: dict, peak_drop: float = 0.0, rolled: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        return self.read(*self.readouts(batch, peak_drop, rolled), batch["listed"])
+        readout, centred, margin_term, leader = self.readouts(batch, peak_drop, rolled)
+        prior_term = None
+        if self.decoupled_priors and "priors" not in self.exclude:
+            with torch.autocast(readout.device.type, enabled=False):
+                prior_term = self.prior_head(
+                    self.prior_inputs(batch["priors"]).float()
+                ).squeeze(-1)
+            prior_term = prior_term.masked_fill(
+                batch["drops"][:, PRIORS_FAMILY : PRIORS_FAMILY + 1], 0.0
+            )
+        return self.read(
+            readout, centred, margin_term, leader, batch["listed"], prior_term
+        )
 
     def parts(
         self, batch: dict, peak_drop: float = 0.0, rolled: bool = False

@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 from pydantic import Field
 from pydantic_settings import CliApp
@@ -76,9 +77,19 @@ def reciprocal(scores: pl.DataFrame, worlds: dict[int, int]) -> pl.DataFrame:
     ):
         if worlds.get(molecule) != world:
             continue
-        order = group.sort("score", descending=True)["truth"].to_list()[:GUESSES]
-        rank = order.index(True) + 1 if True in order else 0
-        rows.append({"molecule": molecule, "ranker": 1.0 / rank if rank else 0.0})
+        x = group["score"].to_numpy().astype(np.float64)
+        t = group["truth"].to_numpy().astype(bool)
+        if not t.any():
+            rows.append({"molecule": molecule, "ranker": 0.0})
+            continue
+        ti = int(np.argmax(t))
+        if not np.isfinite(x[ti]):
+            rows.append({"molecule": molecule, "ranker": 0.0})
+            continue
+        rank = 1 + int(((x >= x[ti]) & ~t).sum())
+        rows.append(
+            {"molecule": molecule, "ranker": 1.0 / rank if rank <= GUESSES else 0.0}
+        )
     return pl.DataFrame(rows, schema={"molecule": pl.Int32, "ranker": pl.Float64})
 
 

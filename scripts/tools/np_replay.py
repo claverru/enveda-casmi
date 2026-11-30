@@ -356,7 +356,11 @@ def run(cli: RunCommand) -> None:
 
 def report(kernels: list[Kernel], data: Path, output: Path) -> None:
     from enveda_casmi.chemistry import metric_key
-    from enveda_casmi.evaluation.metrics import parse_guesses, reciprocal_rank
+    from enveda_casmi.evaluation.metrics import (
+        MAX_GUESSES,
+        parse_guesses,
+        reciprocal_rank,
+    )
 
     keys = {}
 
@@ -378,7 +382,12 @@ def report(kernels: list[Kernel], data: Path, output: Path) -> None:
                 kernel.name,
                 [
                     reciprocal_rank(
-                        [key(item) for item in parse_guesses(guesses.get(name, ""))],
+                        [
+                            key(item)
+                            for item in parse_guesses(guesses.get(name, ""))[
+                                :MAX_GUESSES
+                            ]
+                        ],
                         answers[name],
                     )
                     for name in frame["molecule_id"]

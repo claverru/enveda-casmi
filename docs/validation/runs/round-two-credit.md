@@ -34,7 +34,7 @@ credit rule came from. Output `outputs/experiments/next-fingerprint-lever/round-
 | Read | `evaluate_credit_rounds.py` (round-1 and round-2 counts summed per key against control-32) → `summary.json` | seconds |
 
 About 25 min, under .5 GPU-hour. ETAs from `joint-novo/samples/timings.json` (load 100 s, encode 19 s, 16 samples 258 s on
-the 3090) and the GLACIER rate of [inference-time scaling](modular-pipeline.md#inference-time-scaling) (478 pairs/s).
+the 3090) and the GLACIER rate of [inference-time scaling](modular-pipeline/overnight-frozen-encoder.md#inference-time-scaling) (478 pairs/s).
 Round 2 draws with a different seed so its noise is independent of round 1's.
 
 - **Checks at start.** Every input path, the rule's keys, every CLI parsed with the job's arguments (CPU), then a free

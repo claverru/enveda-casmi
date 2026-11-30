@@ -124,7 +124,7 @@ If the visible test or the spike-ins fail, the design stops; it is not patched w
 - **Tier A, both towers held out:** the 19,487 fold-0 structures of `probe-isomer-negatives-20k`, held out by the
   GLACIER, MIST and joint fine-tunes. One caveat: the joint encoder started from the screen encoder, which held out
   only the validation molecules, so its half of the blend saw tier A [local,
-  [modular pipeline](../../validation/runs/modular-pipeline.md)]. Stage 1 trains here; it is the fallback if the pool fails.
+  [modular pipeline](../../validation/runs/modular-pipeline/INDEX.md)]. Stage 1 trains here; it is the fallback if the pool fails.
 - **Tier B, the pool:** 100k (structure, library) molecules drawn by seed from the other labelled structures, 2,000
   kept out of the ranker's training as the in-sample control set.
 - **Query side: bit noise.** The operator of [bit noise](../../validation/runs/bit-noise.md) on the 4,096 probabilities

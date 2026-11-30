@@ -2,7 +2,7 @@
 
 Submission 12 (public .386) with one change: the released ICEBERG `msg_all` model adds a second forward-model term
 to the open-regime order (rule 6). Port, check and rule:
-[forward models](../../research/encoder/forward-models.md#iceberg-port-and-rule-6-2026-11-15). Approved by the user;
+[forward models](../../research/encoder/forward-models/iceberg.md#iceberg-port-and-rule-6-2026-11-15). Approved by the user;
 the Kaggle Inference session submits.
 
 | Step | State |
@@ -10,7 +10,7 @@ the Kaggle Inference session submits.
 | Plain-torch ICEBERG port (`src/enveda_casmi/iceberg/`), checked against ms-pred with DGL | done |
 | Rule 6 in `forward_rerank.py` (src and the v9 overlay) | done |
 | Dataset folder `outputs/kaggle/glacier-rerank-v9/dataset` | built, not uploaded |
-| CPU check of the open path (gate forced to 1.01) on two visible-test molecules | passed: ICEBERG moved 17 and 15 of 25 positions, rank 1 kept; [details](../../research/encoder/forward-models.md#end-to-end-check) |
+| CPU check of the open path (gate forced to 1.01) on two visible-test molecules | passed: ICEBERG moved 17 and 15 of 25 positions, rank 1 kept; [details](../../research/encoder/forward-models/iceberg.md#end-to-end-check) |
 | Staging `outputs/kaggle/submission-gate-512-joint-novo-iceberg` (notebook, `upload.sh`) | written, not run |
 | Upload, commit run, submission | Kaggle Inference session (started 2026-11-15) |
 
@@ -50,7 +50,7 @@ the Kaggle Inference session submits.
      in the matched regime, so neither GLACIER nor ICEBERG reorders anything: the log shows `glacier: 0it` and no
      `iceberg` bar); with joint v2, lists may differ below the top at rounding-level memory differences.
 4. Submit the commit run's output, then record the score in
-   [timsTOF eval set](../../research/evaluation/timstof-eval-set.md) (submission 14) and here.
+   [timsTOF eval set](../../research/evaluation/timstof-eval-set/INDEX.md) (submission 14) and here.
 
 ## Runtime [est.]
 

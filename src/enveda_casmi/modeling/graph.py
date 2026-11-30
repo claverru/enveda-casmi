@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
 from enveda_casmi.chemistry import (
@@ -15,6 +17,7 @@ from enveda_casmi.chemistry import (
 )
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.modeling.attention import (
+    DepthMixer,
     attend,
     projected_heads,
     projection_weights,
@@ -36,7 +39,6 @@ NEIGHBOUR_SCALE = 4.0
 PAIR_SCALE = 3.0
 BUDGET_SCALE = 5.0
 FRAGMENT_SCALE = 3.0
-REACH_SQUARINGS = 7
 CAPACITY_SCALE = 4.0
 NO_VALENCE = 99
 
@@ -56,19 +58,17 @@ def small_rings(bonds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return (square > 0) & (bonds > 0), (through > 0) & (bonds > 0)
 
 
-def neighbour_features(
+def graph_features(
     bonds: torch.Tensor, atoms: torch.Tensor, mask: torch.Tensor
-) -> torch.Tensor:
-    elements = F.one_hot(atoms, len(ELEMENTS)).float() * mask.unsqueeze(-1)
-    counts = [
-        (bonds == order).float() @ elements for order in range(1, len(BOND_ORDERS))
-    ]
-    return torch.cat(counts, dim=-1) / NEIGHBOUR_SCALE
-
-
-def cycle_features(
-    bonds: torch.Tensor, mask: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    size = bonds.shape[1]
     adjacency = (bonds > 0).float()
     degree = adjacency.sum(dim=-1)
     square = adjacency @ adjacency
@@ -95,7 +95,9 @@ def cycle_features(
         dim=1,
     )
     pairs = torch.stack([square, cube, fourth, fifth], dim=-1).log1p() / PAIR_SCALE
-    three_rings, four_rings = small_rings(bonds)
+    through = cube - degree.unsqueeze(1) - degree.unsqueeze(2) + 1
+    three_rings = (square > 0) & (bonds > 0)
+    four_rings = (through > 0) & (bonds > 0)
     strain = torch.stack(
         [
             three_rings & (bonds == 2),
@@ -105,40 +107,165 @@ def cycle_features(
         ],
         dim=-1,
     )
-    pairs = torch.cat([pairs, strain.float(), distance_features(bonds)], dim=-1)
+    binary_dtype = torch.float16 if bonds.is_cuda else torch.float32
+    adj_bin = adjacency.to(binary_dtype)
+    reached = torch.eye(size, device=bonds.device, dtype=binary_dtype).expand_as(
+        adj_bin
+    )
+    bins = []
+    for _ in range(MAX_DISTANCE):
+        grown = (reached + reached @ adj_bin).clamp(max=1)
+        bins.append(grown - reached)
+        reached = grown
+    bins.append(1 - reached)
+    distances = torch.stack(bins, dim=-1).float()
+    pairs = torch.cat([pairs, strain.float(), distances], dim=-1)
+    reach = reached
+    for _ in range(max(0, (size - 1) // MAX_DISTANCE).bit_length()):
+        reach = (reach @ reach).clamp(max=1)
+    sizes = reach.float().sum(dim=-1)
+    atom_totals = mask.sum(dim=1, keepdim=True)
+    fragments = (mask / sizes).sum(dim=1, keepdim=True)
+    node_fragments = (sizes / atom_totals * mask).unsqueeze(-1)
+    total_fragments = (fragments - 1).clamp(min=0).log1p() / FRAGMENT_SCALE
+    elements = F.one_hot(atoms, len(ELEMENTS)).to(binary_dtype) * mask.unsqueeze(-1)
+    neighbours = (
+        torch.cat(
+            [
+                (bonds == order).to(binary_dtype) @ elements
+                for order in range(1, len(BOND_ORDERS))
+            ],
+            dim=-1,
+        ).float()
+        / NEIGHBOUR_SCALE
+    )
     return (
         (counts / CYCLE_SCALE).clamp(max=1),
         (totals / CYCLE_SCALE).clamp(max=1),
         pairs,
+        node_fragments,
+        total_fragments,
+        neighbours,
     )
 
 
-def distance_features(bonds: torch.Tensor) -> torch.Tensor:
-    size = bonds.shape[1]
-    adjacency = (bonds > 0).float()
-    reached = torch.eye(size, device=bonds.device).expand_as(adjacency)
-    bins = []
-    for _ in range(MAX_DISTANCE):
-        grown = (reached + reached @ adjacency).clamp(max=1)
-        bins.append(grown - reached)
-        reached = grown
-    bins.append(1 - reached)
-    return torch.stack(bins, dim=-1)
+@triton.jit
+def _fused_edge_attn_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    m_ptr,
+    a_ptr,
+    scale_ptr,
+    shift_ptr,
+    mask_ptr,
+    out_e_ptr,
+    out_n_ptr,
+    batch_size,
+    size,
+    dim: tl.constexpr,
+    inv_sqrt_hd: tl.constexpr,
+    masked_val: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    pid_bi = tl.program_id(0).to(tl.int64)
+    pid_d = tl.program_id(1)
+    b = pid_bi // size
+    i = pid_bi % size
+    d = pid_d * block_d + tl.arange(0, block_d)
+    d_mask = d < dim
+    mi = tl.load(mask_ptr + b * size + i).to(tl.int1)
+    q = (
+        tl.load(q_ptr + (b * size + i) * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+        * inv_sqrt_hd
+    )
+    sc = tl.load(scale_ptr + b * dim + d, mask=d_mask, other=0.0).to(tl.float32) + 1.0
+    sh = tl.load(shift_ptr + b * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+    m_max = tl.full([block_d], -1e9, dtype=tl.float32)
+    l_sum = tl.zeros([block_d], dtype=tl.float32)
+    acc = tl.zeros([block_d], dtype=tl.float32)
+    base_bi = (b * size + i) * size * dim
+    base_b = b * size * dim
+    for j in range(size):
+        mj = tl.load(mask_ptr + b * size + j).to(tl.int1)
+        pair = mi & mj
+        k = tl.load(k_ptr + base_b + j * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptr + base_b + j * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptr + base_bi + j * dim + d, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        a = tl.load(a_ptr + base_bi + j * dim + d, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        m = tl.where(pair, m, 0.0)
+        a = tl.where(pair, a, 0.0)
+        s = (q * k) * (m + 1.0) + a
+        ne = sh + sc * s
+        tl.store(
+            out_e_ptr + base_bi + j * dim + d,
+            ne.to(out_e_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
+        s_m = tl.where(mj, s, masked_val)
+        new_max = tl.maximum(m_max, s_m)
+        alpha = tl.exp(m_max - new_max)
+        p = tl.exp(s_m - new_max)
+        l_sum = l_sum * alpha + p
+        acc = acc * alpha + p * v
+        m_max = new_max
+    out_n = acc / l_sum
+    tl.store(
+        out_n_ptr + (b * size + i) * dim + d,
+        out_n.to(out_n_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
 
 
-def fragment_features(
-    bonds: torch.Tensor, mask: torch.Tensor
+@torch.library.custom_op("enveda::fused_edge_attn", mutates_args=())
+def fused_edge_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    m: torch.Tensor,
+    a: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    mask: torch.Tensor,
+    head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    size = bonds.shape[1]
-    reach = (bonds > 0).float() + torch.eye(size, device=bonds.device)
-    for _ in range(REACH_SQUARINGS):
-        reach = (reach @ reach).clamp(max=1)
-    sizes = reach.sum(dim=-1)
-    atoms = mask.sum(dim=1, keepdim=True)
-    fragments = (mask / sizes).sum(dim=1, keepdim=True)
+    batch_size, size, dim = q.shape
+    out_e = torch.empty((batch_size, size, size, dim), device=q.device, dtype=q.dtype)
+    out_n = torch.empty((batch_size, size, dim), device=q.device, dtype=q.dtype)
+    block_d = 128
+    grid = (batch_size * size, triton.cdiv(dim, block_d))
+    _fused_edge_attn_kernel[grid](
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        m.contiguous(),
+        a.contiguous(),
+        scale.contiguous(),
+        shift.contiguous(),
+        mask.contiguous(),
+        out_e,
+        out_n,
+        batch_size,
+        size,
+        dim,
+        1.0 / math.sqrt(head_dim),
+        float(MASKED_SCORE),
+        block_d=block_d,
+        num_warps=4,
+    )
+    return out_e, out_n
+
+
+@fused_edge_attn.register_fake
+def _(q, k, v, m, a, scale, shift, mask, head_dim):
+    batch_size, size, dim = q.shape
     return (
-        (sizes / atoms * mask).unsqueeze(-1),
-        (fragments - 1).clamp(min=0).log1p() / FRAGMENT_SCALE,
+        torch.empty((batch_size, size, size, dim), device=q.device, dtype=q.dtype),
+        torch.empty((batch_size, size, dim), device=q.device, dtype=q.dtype),
     )
 
 
@@ -229,32 +356,63 @@ class GraphLayer(nn.Module):
         edges: torch.Tensor,
         globals_: torch.Tensor,
         mask: torch.Tensor,
+        inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         node_mask = mask.unsqueeze(-1)
         pairs = (mask.unsqueeze(1) & mask.unsqueeze(2)).unsqueeze(-1)
-        queries = self.split(self.query(nodes) * node_mask).unsqueeze(2)
-        keys = self.split(self.key(nodes) * node_mask).unsqueeze(1)
-        scores = queries * keys / self.head_dim**0.5
-        size = (*edges.shape[:3], self.heads, self.head_dim)
-        multiply = (self.edge_multiply(edges) * pairs).view(size)
-        add = (self.edge_add(edges) * pairs).view(size)
-        scores = scores * (multiply + 1) + add
-        scale = self.global_edge_multiply(globals_)[:, None, None]
-        shift = self.global_edge_add(globals_)[:, None, None]
-        new_edges = shift + (scale + 1) * scores.flatten(3)
-        ends = self.endpoint_sum(nodes)
-        products = self.endpoint_product(nodes)
-        new_edges = (
-            self.edge_out(new_edges)
-            + ends.unsqueeze(1)
-            + ends.unsqueeze(2)
-            + products.unsqueeze(1) * products.unsqueeze(2)
-        ) * pairs
-        attention = scores.masked_fill(
-            ~mask[:, None, :, None, None], MASKED_SCORE
-        ).softmax(dim=2)
-        values = self.split(self.value(nodes) * node_mask).unsqueeze(1)
-        attended = (attention * values).sum(dim=2).flatten(2)
+        query_in, key_in, value_in = (nodes, nodes, nodes) if inputs is None else inputs
+        q_proj = self.query(query_in) * node_mask
+        k_proj = self.key(key_in) * node_mask
+        v_proj = self.value(value_in) * node_mask
+        if (
+            not torch.is_grad_enabled()
+            and q_proj.is_cuda
+            and q_proj.dtype in (torch.float16, torch.bfloat16)
+        ):
+            dtype = q_proj.dtype
+            new_edges, attended = fused_edge_attn(
+                q_proj,
+                k_proj.to(dtype),
+                v_proj.to(dtype),
+                self.edge_multiply(edges).to(dtype),
+                self.edge_add(edges).to(dtype),
+                self.global_edge_multiply(globals_).to(dtype),
+                self.global_edge_add(globals_).to(dtype),
+                mask,
+                self.head_dim,
+            )
+            ends = self.endpoint_sum(nodes)
+            products = self.endpoint_product(nodes)
+            new_edges = (
+                self.edge_out(new_edges)
+                + ends.unsqueeze(1)
+                + ends.unsqueeze(2)
+                + products.unsqueeze(1) * products.unsqueeze(2)
+            ) * pairs
+        else:
+            queries = self.split(q_proj).unsqueeze(2)
+            keys = self.split(k_proj).unsqueeze(1)
+            scores = queries * keys / self.head_dim**0.5
+            size = (*edges.shape[:3], self.heads, self.head_dim)
+            multiply = (self.edge_multiply(edges) * pairs).view(size)
+            add = (self.edge_add(edges) * pairs).view(size)
+            scores = scores * (multiply + 1) + add
+            scale = self.global_edge_multiply(globals_)[:, None, None]
+            shift = self.global_edge_add(globals_)[:, None, None]
+            new_edges = shift + (scale + 1) * scores.flatten(3)
+            ends = self.endpoint_sum(nodes)
+            products = self.endpoint_product(nodes)
+            new_edges = (
+                self.edge_out(new_edges)
+                + ends.unsqueeze(1)
+                + ends.unsqueeze(2)
+                + products.unsqueeze(1) * products.unsqueeze(2)
+            ) * pairs
+            attention = scores.masked_fill(
+                ~mask[:, None, :, None, None], MASKED_SCORE
+            ).softmax(dim=2)
+            values = self.split(v_proj).unsqueeze(1)
+            attended = (attention * values).sum(dim=2).flatten(2)
         scale = self.global_node_multiply(globals_).unsqueeze(1)
         shift = self.global_node_add(globals_).unsqueeze(1)
         new_nodes = self.node_out(shift + (scale + 1) * attended) * node_mask
@@ -282,6 +440,7 @@ class GraphLayer(nn.Module):
         values: torch.Tensor,
         padding: torch.Tensor,
         mask: torch.Tensor,
+        inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cross = self.cross
         queries = projected_heads(
@@ -290,9 +449,13 @@ class GraphLayer(nn.Module):
             cross.in_proj_bias.chunk(3)[0],
             self.heads,
         )
-        crossed = attend(cross, queries, keys, values, padding)
-        nodes = nodes + self.dropout(crossed)
-        new_nodes, new_edges, new_globals = self.attend(nodes, edges, globals_, mask)
+        crossed = self.dropout(attend(cross, queries, keys, values, padding))
+        nodes = nodes + crossed
+        if inputs is not None:
+            inputs = tuple(part + crossed for part in inputs)
+        new_nodes, new_edges, new_globals = self.attend(
+            nodes, edges, globals_, mask, inputs
+        )
         nodes = self.node_norm(nodes + self.dropout(new_nodes))
         nodes = self.node_feed_norm(nodes + self.dropout(self.node_feed(nodes)))
         edges = self.edge_norm(edges + self.dropout(new_edges))
@@ -330,6 +493,12 @@ class GraphDenoiser(nn.Module):
             )
             for _ in range(config.model.graph_depth)
         )
+        self.mixers = None
+        if config.model.cross_residuals:
+            self.mixers = nn.ModuleList(
+                nn.ModuleList(DepthMixer(depth + 1, dim, latest=True) for _ in range(3))
+                for depth in range(config.model.graph_depth)
+            )
         self.output = nn.Sequential(
             nn.Linear(edge_dim, edge_dim),
             nn.ReLU(),
@@ -383,9 +552,14 @@ class GraphDenoiser(nn.Module):
         nearest = torch.where(nearest == NO_VALENCE, self.maxima[atoms], nearest)
         capacity = ((nearest - filled) * mask).unsqueeze(-1) / CAPACITY_SCALE
         with torch.autocast(bonds.device.type, enabled=False):
-            node_cycles, total_cycles, pair_walks = cycle_features(bonds, mask)
-            node_fragments, total_fragments = fragment_features(bonds, mask)
-            node_neighbours = neighbour_features(bonds, atoms, mask)
+            (
+                node_cycles,
+                total_cycles,
+                pair_walks,
+                node_fragments,
+                total_fragments,
+                node_neighbours,
+            ) = graph_features(bonds, atoms, mask)
         dtype = condition.dtype
         nodes = (
             self.atom(atoms)
@@ -435,12 +609,20 @@ class GraphDenoiser(nn.Module):
         )
         globals_ = globals_ + condition.summary
         globals_ = globals_ + self.deficit(deficit.unsqueeze(-1).to(globals_.dtype))
-        for layer, keys, values in zip(
-            self.layers, condition.keys, condition.values, strict=True
+        stack = [nodes]
+        for depth, (layer, keys, values) in enumerate(
+            zip(self.layers, condition.keys, condition.values, strict=True)
         ):
-            nodes, edges, globals_ = layer(
-                nodes, edges, globals_, keys, values, condition.padding, mask
+            inputs = (
+                None
+                if self.mixers is None
+                else tuple(mixer(stack) for mixer in self.mixers[depth])
             )
+            nodes, edges, globals_ = layer(
+                nodes, edges, globals_, keys, values, condition.padding, mask, inputs
+            )
+            if self.mixers is not None:
+                stack.append(nodes)
         logits = self.output(edges) + F.one_hot(bonds, len(BOND_ORDERS)).to(edges.dtype)
         logits = (logits + logits.transpose(1, 2)) / 2
         return logits * pairs, self.hydrogens(nodes)

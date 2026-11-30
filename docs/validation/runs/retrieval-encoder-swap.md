@@ -1,5 +1,9 @@
 # Retrieval encoder swap (started 2026-11-16)
 
+**Status (2026-11-24 audit):** the swap shipped in [submission 18](#submission-18-2026-11-17-the-kernel-matched-its-design-the-local-tables-did-not);
+the step-1 queue statuses below are as written on 2026-11-16. Retrieval then moved to the joint model's encoder
+(submission 19).
+
 The retrieval and scoring path for classes 1 and 2 still runs on the gated bundle's encoder, `ft-512-b3`
 (`outputs/bundles/gate-512-b3-gated-full`, exported 2026-11-12). That encoder supplies:
 

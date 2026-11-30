@@ -4,8 +4,8 @@ Why the one-model ranker and the champion stack differ by class, and what follow
 Polars) on saved scores and lists, plus one CPU scoring of four checkpoints on the replay lists
 (`read_replay_class1.scored`, 4 threads; it reproduces .889, .907, .906, .918). Nothing trained, pushed or edited.
 Tags: **[local]** measured today, **[docs]** from our docs, **[inference]** my arithmetic. Paths are under
-`outputs/experiments/one-model-ranker/` unless given. Context: [diagnosis](../../ongoing/ranker-board-diagnosis.md),
-[class-1 replay](../../ongoing/ranker-class1-replay.md), [design](../../ongoing/one-model-ranker.md).
+`outputs/experiments/one-model-ranker/` unless given. Context: [diagnosis](../../validation/runs/one-model-ranker/board-diagnosis.md),
+[class-1 replay](../../validation/runs/one-model-ranker/class1-replay.md), [design](../encoder/one-model-ranker-design.md).
 
 ## Verdicts
 
@@ -143,7 +143,7 @@ scorer) [local]: undocumented non-COCONUT +9.1 (52 / 20; +8.1) on 143 rows, undo
 No gate, no share or weight change, one encoder.
 
 1. **Build the design's three external-truth sets and score them:** natural-product replay (59), held-out 332, E180
-   (500), by step 9 of the [implementation notes](../../ongoing/one-model-ranker-implementation.md), about 1 h with
+   (500), by step 9 of the [implementation notes](../../validation/runs/one-model-ranker/implementation.md), about 1 h with
    its GPU stages [docs]. `replay_ranker_kernel.py` is wired to `timstof-eval` only.
    - Read: the share of timsTOF class-2 lists with a decoy leader at .90 or more, then `referenced-class1-e4` and
      `own-rows-class23-e4` against the stack's submissions on the same molecules, leader rows and the rest apart.

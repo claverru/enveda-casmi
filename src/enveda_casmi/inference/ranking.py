@@ -193,9 +193,15 @@ def tanimoto(first: np.ndarray, second: np.ndarray) -> np.ndarray:
 def candidate_table(
     inputs: MoleculeInputs, lists: MoleculeLists
 ) -> tuple[list[str], np.ndarray]:
-    spectral = {key: (rank, value) for rank, (key, value) in enumerate(lists.spectral)}
-    fingerprint = {key: rank for rank, key in enumerate(lists.fingerprint)}
-    novo = {key: (rank, count) for rank, (key, count) in enumerate(lists.novo)}
+    spectral = {}
+    for rank, (key, value) in enumerate(lists.spectral):
+        spectral.setdefault(key, (rank, value))
+    fingerprint = {}
+    for rank, key in enumerate(lists.fingerprint):
+        fingerprint.setdefault(key, rank)
+    novo = {}
+    for rank, (key, count) in enumerate(lists.novo):
+        novo.setdefault(key, (rank, count))
     keys = [
         key
         for key in dict.fromkeys(

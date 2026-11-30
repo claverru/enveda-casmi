@@ -26,6 +26,8 @@ def chosen_nll(
 
 def rewired(bonds: torch.Tensor) -> torch.Tensor:
     size = bonds.shape[1]
+    if size * size < 2:
+        return bonds
     rows = torch.arange(len(bonds), device=bonds.device)
     chosen = torch.rand(len(bonds), device=bonds.device) < REWIRE_FRACTION
     for _ in range(REWIRE_SWAPS):
@@ -141,27 +143,3 @@ def graph_losses(
         "valence": config.trainer.valence_weight * valence,
         "hydrogen_total": config.trainer.hydrogen_total_weight * hydrogen_total,
     }
-
-
-def peak_target_loss(
-    logits: tuple[torch.Tensor, torch.Tensor], batch: dict
-) -> torch.Tensor:
-    bits = batch["peak_bits"]
-    molecules = batch["spectrum_molecule"][batch["peak_spectra"]]
-    others = 1 - batch["fingerprints"][molecules].float()
-    width = others.shape[1]
-    columns = torch.where(bits >= 0, bits, width)
-    slots = torch.arange(bits.shape[1], device=bits.device)
-    masks = batch["peak_masks"]
-    total = others.new_zeros(())
-    for side, scores in enumerate(logits):
-        held = (masks[:, 2 * side, None] >> slots) & 1
-        possible = (masks[:, 2 * side + 1, None] >> slots) & 1
-        padded = F.pad(others, (0, 1))
-        targets = torch.zeros_like(padded).scatter(1, columns, held.float())
-        weights = padded.scatter(1, columns, 1 - (possible - held).float())
-        weights = weights[:, :width]
-        total = total + F.binary_cross_entropy_with_logits(
-            scores, targets[:, :width], weight=weights, reduction="sum"
-        ) / weights.sum().clamp(min=1)
-    return total

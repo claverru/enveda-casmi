@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from enveda_casmi.config import ExperimentConfig
-from enveda_casmi.modeling.attention import PackedLayout, packed_layer
+from enveda_casmi.modeling.attention import DepthMixer, PackedLayout, packed_layer
 
 MZ_WAVELENGTHS = (
     [1000.0 ** (index / 23) for index in range(24)]
@@ -49,6 +49,14 @@ class LightPeakEncoder(nn.Module):
         layers = config.model.peak_layers
         self.query_norms = nn.ModuleList(nn.LayerNorm(head) for _ in range(layers))
         self.key_norms = nn.ModuleList(nn.LayerNorm(head) for _ in range(layers))
+        self.mixers = None
+        if config.model.cross_residuals:
+            self.mixers = nn.ModuleList(
+                nn.ModuleList(
+                    DepthMixer(depth + 1, dim, latest=False) for _ in range(3)
+                )
+                for depth in range(layers)
+            )
         torch.backends.mha.set_fastpath_enabled(False)
 
     def forward(
@@ -71,8 +79,24 @@ class LightPeakEncoder(nn.Module):
         masses = self.inputs(torch.cat([encode_mz(packed), encode_mz(losses)], dim=-1))
         signals = self.signals(torch.stack([powers, powers.sqrt()], dim=-1))
         tokens = masses + signals + context.squeeze(1)[layout.rows]
-        for layer, query_norm, key_norm in zip(
-            self.layers.layers, self.query_norms, self.key_norms, strict=True
+        if self.mixers is None:
+            for layer, query_norm, key_norm in zip(
+                self.layers.layers, self.query_norms, self.key_norms, strict=True
+            ):
+                tokens = packed_layer(layer, tokens, layout, (query_norm, key_norm))
+            return layout.unpack(self.norm(tokens)), padding, strengths
+        stack = [tokens]
+        for layer, query_norm, key_norm, mixers in zip(
+            self.layers.layers,
+            self.query_norms,
+            self.key_norms,
+            self.mixers,
+            strict=True,
         ):
-            tokens = packed_layer(layer, tokens, layout, (query_norm, key_norm))
+            inputs = tuple(mixer(stack) for mixer in mixers)
+            updated = packed_layer(
+                layer, tokens, layout, (query_norm, key_norm), inputs
+            )
+            stack.append(updated - tokens)
+            tokens = updated
         return layout.unpack(self.norm(tokens)), padding, strengths

@@ -2,6 +2,7 @@ import multiprocessing
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import numpy as np
 import polars as pl
@@ -22,7 +23,7 @@ from enveda_casmi.data.dataset import FINGERPRINTS, FORMULAS, STRUCTURES
 from enveda_casmi.formulas import EXACT_MASSES
 from enveda_casmi.inference import retrieval
 from enveda_casmi.provenance import write_manifest
-from enveda_casmi.training.lightning import LABELLED_SOURCE, role_table
+from enveda_casmi.training.lightning import LABELLED_SOURCE, TRAINING_ROLE, role_table
 
 sys.path.insert(0, str(Path(__file__).parent))
 import mine_isomer_negatives as mine
@@ -57,6 +58,16 @@ class ReadFoldIsomersCLI(CLISettings):
         description="Directory to write",
     )
     workers: int = Field(default=8, description="Forked CPU workers")
+    role: Literal["read", "training"] = Field(
+        default="read",
+        description="Structures to list: the read fold, or a seeded draw of the "
+        "training role (training lists for a listwise isomer score)",
+    )
+    sample: int = Field(
+        default=50000,
+        description="Training-role structures drawn when role is training",
+    )
+    seed: int = Field(default=0, description="Seed of the training-role draw")
 
     def cli_cmd(self) -> None:
         run(self)
@@ -79,9 +90,17 @@ def run(cli: ReadFoldIsomersCLI) -> None:
     torch.set_num_threads(1)
     config = load_config(cli.config)
     GRAPH["config"] = config.graph
-    read = role_table(config).filter(pl.col("source") == LABELLED_SOURCE, "read")
+    labelled = role_table(config).filter(pl.col("source") == LABELLED_SOURCE)
+    if cli.role == "read":
+        read = labelled.filter("read")
+        allowed = None
+    else:
+        training = labelled.filter(pl.col("role") == TRAINING_ROLE)
+        allowed = set(training["structure"].cast(pl.Int64).to_list())
+        read = training.sample(min(cli.sample, training.height), seed=cli.seed)
     structures = pl.read_parquet(
-        config.structures_dir / STRUCTURES, columns=["structure", "metric_key", "smiles"]
+        config.structures_dir / STRUCTURES,
+        columns=["structure", "metric_key", "smiles"],
     )
     if not (structures["structure"].to_numpy() == np.arange(structures.height)).all():
         raise ValueError("structure ids are not row indices of structures.parquet")
@@ -96,7 +115,8 @@ def run(cli: ReadFoldIsomersCLI) -> None:
 
     by_formula = {}
     for index, formula in enumerate(formulas):
-        by_formula.setdefault(formula.tobytes(), []).append(index)
+        if allowed is None or index in allowed:
+            by_formula.setdefault(formula.tobytes(), []).append(index)
     pool = retrieval.RetrievalPool(
         config.pretraining_dir, config.retrieval_dir, bits, torch.device("cpu")
     )
@@ -167,7 +187,7 @@ def run(cli: ReadFoldIsomersCLI) -> None:
     forms = np.stack([item[1] for item in found])
     positions = frame.with_row_index("position")
     truths = positions.filter(pl.col("slot") == 0).select("structure", truth="position")
-    joined = positions.join(truths, on="structure", how="left")
+    joined = positions.join(truths, on="structure", how="left", maintain_order="left")
     has_truth = joined["truth"].is_not_null().to_numpy()
     truth = joined["truth"].fill_null(0).to_numpy()
     decoy = (joined["slot"] > 0).to_numpy()
@@ -220,6 +240,7 @@ def run(cli: ReadFoldIsomersCLI) -> None:
     np.save(cli.output / "fingerprints.npy", prints)
     decoys = molecules["decoys"]
     summary = {
+        "role": cli.role,
         "read_molecules": read.height,
         "listed_molecules": listed.height,
         "unparsed_truths": read.height - listed.height,

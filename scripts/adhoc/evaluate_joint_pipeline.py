@@ -26,16 +26,20 @@ from enveda_casmi.inference.generation import rank_by_count
 from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.modular.fingerprints import (
     MoleculeSpectra,
-    mist_fingerprints,
+    apply_blend,
+    filtered_mist_fingerprints,
     mist_fragments,
 )
 from enveda_casmi.modular.formulas import (
     FORMULA_TOP,
     FormulaList,
-    encoder_formulas,
     true_formulas,
 )
-from enveda_casmi.modular.joint import FragmentStates, JointModel, blend
+from enveda_casmi.modular.joint import (
+    FragmentStates,
+    JointModel,
+    strip_removed_config,
+)
 from enveda_casmi.modular.refiner import BitRefiner, refined_fingerprints
 from enveda_casmi.modular.structures import sample_structures
 from enveda_casmi.training.lightning import (
@@ -114,10 +118,6 @@ class JointEvalCLI(CLISettings):
         default=None, description="Evenly spaced subset of the molecules"
     )
     samples: int = Field(default=16, description="Samples per molecule")
-    mist_weight: float = Field(
-        default=0.5,
-        description="Weight of MIST in the fingerprint blend with the encoder (0: encoder only)",
-    )
     prior_only: bool = Field(
         default=False,
         description="Encoder fingerprint = its kNN prior alone (a --prior-only run)",
@@ -152,15 +152,17 @@ def synced(device: torch.device) -> float:
 
 def encoder_config(path: Path) -> ExperimentConfig:
     saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    resolved = saved["hyper_parameters"]["config"]
-    resolved["validation"]["molecules"] = VALIDATION_MOLECULES
-    resolved["validation"]["subset"] = "deciding"
-    resolved["trainer"]["num_workers"] = 0
+    resolved = strip_removed_config(saved["hyper_parameters"]["config"])
+    resolved["validation"] = resolved["validation"] | {
+        "molecules": VALIDATION_MOLECULES,
+        "subset": "deciding",
+    }
+    resolved["trainer"] = resolved["trainer"] | {"num_workers": 0}
     return ExperimentConfig.model_validate(resolved)
 
 
-def encoded(joint: JointModel, dataset, items, device) -> tuple:
-    means, log_variances, masses, votes, bits = [], [], [], [], []
+def encoded(joint: JointModel, dataset, items, device, top: int) -> tuple:
+    lists, bits = [], []
     autocast = torch.autocast(
         device.type, torch.bfloat16, enabled=device.type == "cuda"
     )
@@ -170,22 +172,11 @@ def encoded(joint: JointModel, dataset, items, device) -> tuple:
                 dataset.collate(items[start : start + ENCODER_BATCH]), device
             )
             outputs = joint.formula(batch)
-            means.append(outputs.mean.float().cpu().numpy())
-            log_variances.append(outputs.log_variance.float().cpu().numpy())
-            masses.extend(batch["neutral_masses"].tolist())
-            votes.extend(outputs.votes)
+            lists.extend(
+                outputs.formula.lists(batch["neutral_masses"], outputs.votes, top)
+            )
             bits.append(outputs.bits.float())
-    return (
-        np.concatenate(means),
-        np.concatenate(log_variances),
-        np.array(masses),
-        votes,
-        torch.cat(bits),
-    )
-
-
-def encode(joint: JointModel, dataset, items, device) -> tuple:
-    return encoded(joint, dataset, items, device)[:4]
+    return lists, torch.cat(bits)
 
 
 def bit_radii(config: ExperimentConfig, structures: np.ndarray) -> np.ndarray:
@@ -389,29 +380,26 @@ def run(cli: JointEvalCLI) -> None:
     timings["load"] = synced(device) - started
 
     started = synced(device)
-    *formula_outputs, bits = encoded(joint, dataset, items, device)
-    lists = encoder_formulas(
-        *formula_outputs,
-        config.generation.mass_tolerance_ppm,
-        cli.candidates,
-    )
+    lists, bits = encoded(joint, dataset, items, device, cli.candidates)
     true_lists = true_formulas(truths)
     timings["formulas"] = synced(device) - started
     started = synced(device)
-    fingerprints = mist_fingerprints(
+    fingerprints, has_mist = filtered_mist_fingerprints(
         joint.fingerprint, spectra, lists, MIST_BATCH, device
     )
     timings["fingerprints"] = synced(device) - started
-    true_formula_fingerprints = mist_fingerprints(
+    true_formula_fingerprints, true_has_mist = filtered_mist_fingerprints(
         joint.fingerprint, spectra, true_lists, MIST_BATCH, device
     )
     label = "untrained pieces" if cli.released else cli.checkpoint.parent.parent.name
     refiner = None if cli.refiner is None else BitRefiner.load(cli.refiner, device)
 
-    def conditioned(mist: np.ndarray, formula_lists: list) -> torch.Tensor:
-        mist = torch.from_numpy(mist).to(device)
+    def conditioned(
+        mist: np.ndarray, present: np.ndarray, formula_lists: list
+    ) -> torch.Tensor:
         if refiner is None:
-            return blend(bits, mist, cli.mist_weight)
+            return apply_blend(bits, mist, present)
+        mist = torch.from_numpy(mist).to(device)
         fragments = (
             mist_fragments(
                 joint.fingerprint, spectra, formula_lists, MIST_BATCH, device
@@ -424,10 +412,10 @@ def run(cli: JointEvalCLI) -> None:
     if refiner is not None:
         label = f"{label}, refined"
     conditions = (
-        (label, conditioned(fingerprints, lists), lists),
+        (label, conditioned(fingerprints, has_mist, lists), lists),
         (
             f"{label}, true formula",
-            conditioned(true_formula_fingerprints, true_lists),
+            conditioned(true_formula_fingerprints, true_has_mist, true_lists),
             true_lists,
         ),
         ("true fingerprint and formula (ceiling)", truth_bits, true_lists),

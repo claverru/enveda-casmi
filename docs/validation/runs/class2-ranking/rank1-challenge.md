@@ -4,7 +4,8 @@ Can a gated pairwise judge, the idea of heliosli's M5 ([public notebooks](../../
 fix the class-2 loss inside the top 25 that the [class-2 board gap](../../../research/review/2026-11-16-class2-board-gap.md)
 found? The judge compares rank 1 with each challenger at ranks 2..K of the submission-15 union order, using
 per-candidate evidence. It is judged on the pool-row counterfactual. CPU only, saved tables, nothing trained on GPU,
-nothing submitted. Code: `src/enveda_casmi/inference/challenge.py` and `scripts/adhoc/probe_rank1_challenge.py`. Outputs:
+nothing submitted. Code: `src/enveda_casmi/inference/challenge.py` and `scripts/adhoc/probe_rank1_challenge.py`, removed
+with the old stack's judge on 2026-11-24 (in git history). Outputs:
 `outputs/experiments/rank1-challenge/`.
 
 **Verdict: keep under [accepting a change](../../validation-protocol.md#accepting-a-change), but it is

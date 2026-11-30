@@ -133,6 +133,9 @@ class SpectralIndex:
             )
             rows = self.rows[self.starts[structures][segment] + offsets]
             own = queries[molecules == index]
+            if len(own) == 0:
+                found.append(([], []))
+                continue
             scores = (own @ self.embeddings[rows].float().T).max(dim=0).values
             best = torch.full((len(structures),), -torch.inf, device=device)
             best = best.scatter_reduce(0, segment, scores, "amax")

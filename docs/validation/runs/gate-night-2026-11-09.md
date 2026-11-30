@@ -2,7 +2,7 @@
 
 Fine-tuning front after the [staged fine-tunes](staged-fine-tunes.md): the learned detection gate and decoder-side and
 encoder-bit variants on the clean held-out split. Candidates came from the
-[overnight candidates review](../../research/review/2026-11-10-overnight-candidates.md).
+[overnight candidates review](../../research/review/2026-11-10-overnight-candidates/INDEX.md).
 
 **Outcome.** The incumbent stayed `ft-fixed-h` (GeMS-A clean pretraining → encoder-only stage → full fine-tune, old
 fixed gate): p̂ .0580, novel .0254, found .253 on 2,008 unseen molecules × 32 samples (.0634 / .0295 / .211 at 503).

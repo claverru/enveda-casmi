@@ -6,8 +6,7 @@ import polars as pl
 import torch
 from pydantic import Field
 from pydantic_settings import CliApp
-from rdkit import Chem, RDLogger
-from rdkit.Chem.rdMolDescriptors import CalcMolFormula
+from rdkit import RDLogger
 from tqdm import tqdm
 
 import scripts.tools.build_e180_replay as e180_replay
@@ -25,7 +24,6 @@ HOLD_OUT_FOLD = 0
 READ_FOLD = 0
 TIMSTOF_HELDOUT = Path("data/prepared/timstof-heldout/molecules.parquet")
 NP_REPLAY = Path("data/prepared/np-replay/molecules.parquet")
-MULTIPLEX_REPLAY = Path("data/prepared/multiplex-replay/molecules.parquet")
 MASSSPECGYM = Path("outputs/experiments/forward-models/massspecgym/labels.parquet")
 NATURAL_PRODUCTS = "enveda-np-examples"
 ENAMINE = "enveda-180"
@@ -34,12 +32,12 @@ WORKERS = 16
 
 class RolesCLI(CLISettings):
     model_config = describe(
-        "Build the role table every training reads: hold-out (hash fold 0 of 5, plus "
-        "the Multiplex replay molecules; structures sharing an InChIKey first block "
-        "with training go to training) and training (the rest, plus Multiplex "
-        "structures that share no formula with a replay molecule), with the hold-out's "
-        "inner folds, the read fold and its read order, and slice flags "
-        "(massspecgym_train among them). Prints the counts"
+        "Build the role table every training reads: hold-out (hash fold 0 of 5, "
+        "labelled structures sharing an InChIKey first block with training go to "
+        "training) and training (the rest, plus every unlabelled Multiplex structure "
+        "whose InChIKey first block does not conflict with labelled hold-out), with "
+        "the hold-out's inner folds, the read fold and its read order, and slice "
+        "flags (massspecgym_train among them). Prints the counts"
     )
 
     config: Path = Field(description="Experiment YAML file, for the prepared data")
@@ -52,10 +50,12 @@ class RolesCLI(CLISettings):
         e180_replay.WORKERS = WORKERS
         config = load_config(self.config)
         output = config.roles_dir
-        labelled = labelled_table(config)
+        labelled, conflicts = without_key_conflicts(labelled_table(config))
         multiplex = multiplex_table(config, labelled)
         roles = pl.concat([labelled, multiplex], how="diagonal_relaxed")
-        roles, conflicts = without_key_conflicts(roles)
+        left = shared_blocks(roles).len()
+        if left:
+            raise ValueError(f"{left} InChIKey first blocks still in both roles")
         roles = with_novelty(config, roles, torch.device(self.device))
         roles = with_read_order(roles)
         output.mkdir(parents=True, exist_ok=True)
@@ -73,7 +73,6 @@ class RolesCLI(CLISettings):
             [
                 str(TIMSTOF_HELDOUT),
                 str(NP_REPLAY),
-                str(MULTIPLEX_REPLAY),
                 str(MASSSPECGYM),
                 str(SOURCE),
             ],
@@ -187,26 +186,19 @@ def multiplex_records(paths: list[Path]) -> pl.DataFrame:
     )
 
 
-def formula(smiles: str) -> str | None:
-    molecule = Chem.MolFromSmiles(smiles)
-    return None if molecule is None else CalcMolFormula(molecule)
-
-
 def multiplex_table(config, labelled: pl.DataFrame) -> pl.DataFrame:
     records = multiplex_records(sorted(SOURCE.glob("*.mgf")))
     smiles = records.group_by("smiles").agg(
         spectra=pl.len(),
         isomers=pl.col("isomers").max(),
-        isomer_free=(pl.col("isomers") == 0).all(),
+        isomer_free=(pl.col("isomers") == 0).fill_null(False).all(),
     )
-    described = structure_table(smiles["smiles"], config.fingerprint).with_columns(
-        formula=pl.col("smiles").map_elements(formula, return_dtype=pl.String)
-    )
+    described = structure_table(smiles["smiles"], config.fingerprint)
     structures = (
         smiles.join(described, on="smiles")
         .group_by("metric_key")
         .agg(
-            pl.col("smiles", "fingerprint", "formula").first(),
+            pl.col("smiles", "fingerprint").first(),
             pl.col("spectra").sum(),
             pl.col("isomers").max(),
             pl.col("isomer_free").all(),
@@ -216,13 +208,19 @@ def multiplex_table(config, labelled: pl.DataFrame) -> pl.DataFrame:
         pl.col("metric_key").is_in(structures["metric_key"].implode())
     )
     print("multiplex structures", structures.height, "labelled", known.height)
-    replay = pl.read_parquet(MULTIPLEX_REPLAY, columns=["metric_key"])["metric_key"]
+    held_blocks = (
+        labelled.filter(pl.col("role") == "hold-out")
+        .select(
+            block=pl.concat_list(pl.col("metric_key").str.slice(0, 14), "raw_keys")
+        )
+        .explode("block")
+        .drop_nulls("block")["block"]
+        .unique()
+        .implode()
+    )
     external = structures.filter(
         ~pl.col("metric_key").is_in(labelled["metric_key"].implode())
     )
-    replay_formulas = external.filter(pl.col("metric_key").is_in(replay.implode()))[
-        "formula"
-    ].implode()
     return external.with_columns(
         source=pl.lit("multiplex"),
         split_hash=pl.col("metric_key").map_elements(
@@ -231,8 +229,6 @@ def multiplex_table(config, labelled: pl.DataFrame) -> pl.DataFrame:
         massspecgym_train=pl.col("metric_key")
         .str.slice(0, 14)
         .is_in(massspecgym_keys(MASSSPECGYM).implode()),
-        multiplex_replay=pl.col("metric_key").is_in(replay.implode()),
-        shares_replay_formula=pl.col("formula").is_in(replay_formulas),
         raw_keys=pl.lit([], pl.List(pl.String)),
         libraries=pl.lit(["multiplex"], pl.List(pl.String)),
     ).with_columns(
@@ -241,9 +237,7 @@ def multiplex_table(config, labelled: pl.DataFrame) -> pl.DataFrame:
             (pl.col("split_hash") // config.validation.fold_count)
             % config.validation.fold_count
         ).cast(pl.Int8),
-        role=pl.when("multiplex_replay")
-        .then(pl.lit("hold-out"))
-        .when("shares_replay_formula")
+        role=pl.when(pl.col("metric_key").str.slice(0, 14).is_in(held_blocks))
         .then(pl.lit("cut"))
         .otherwise(pl.lit("training")),
     )
@@ -325,17 +319,19 @@ def shared_blocks(roles: pl.DataFrame) -> pl.Series:
 
 
 def without_key_conflicts(roles: pl.DataFrame) -> tuple[pl.DataFrame, dict]:
-    shared = shared_blocks(roles).implode()
-    moved = (pl.col("role") == "hold-out") & pl.concat_list(
-        pl.col("metric_key").str.slice(0, 14), "raw_keys"
-    ).list.eval(pl.element().is_in(shared)).list.any()
-    count = roles.filter(moved).height
-    roles = roles.with_columns(
-        role=pl.when(moved).then(pl.lit("training")).otherwise("role")
-    )
-    left = shared_blocks(roles).len()
-    if left:
-        raise ValueError(f"{left} InChIKey first blocks still in both roles")
+    count = 0
+    while True:
+        shared = shared_blocks(roles).implode()
+        moved = (pl.col("role") == "hold-out") & pl.concat_list(
+            pl.col("metric_key").str.slice(0, 14), "raw_keys"
+        ).list.eval(pl.element().is_in(shared)).list.any()
+        found = roles.filter(moved).height
+        if not found:
+            break
+        count += found
+        roles = roles.with_columns(
+            role=pl.when(moved).then(pl.lit("training")).otherwise("role")
+        )
     return roles, {"hold_out_moved_for_shared_block": count}
 
 
@@ -367,7 +363,7 @@ def report(roles: pl.DataFrame, conflicts: dict) -> dict:
             & (pl.col("role") == "training")
             & pl.col("isomer_free")
         ).height,
-        "multiplex_cut_shared_formula": roles.filter(pl.col("role") == "cut").height,
+        "multiplex_cut_holdout_conflict": roles.filter(pl.col("role") == "cut").height,
         "training_labelled": roles.filter(
             (pl.col("source") == "labelled") & (pl.col("role") == "training")
         ).height,

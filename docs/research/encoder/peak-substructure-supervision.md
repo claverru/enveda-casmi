@@ -5,11 +5,12 @@ explains it. Then train the encoder's peak tokens to predict the radius 0-1 Morg
 fragment (ion side) and inside the lost part (loss side). The molecule fingerprint becomes a union over peaks, so the
 evidence for a group comes from a peak rather than from library neighbours. Design probes on 127 structures (2
 threads, nice 19, 0.6 GB); built and queued 2026-11-15 ([implementation](#implementation-2026-11-15),
-state in [ongoing](../../validation/runs/peak-target-screen.md)). Code revision `10a24e2` plus working changes.
+state in [ongoing](../../validation/runs/peak-target-screen.md)). Code revision `10a24e2` plus working changes; the
+code was removed on 2026-11-24 (in git history).
 Probe script and outputs: `outputs/experiments/peak-substructure/` (`peak_env_probe.py`, `summ.py`).
 
 Context: [fingerprint gaps](../review/2026-11-15-fingerprint-gaps.md) (missed bits are common radius-1 environments
-the neighbourhood lacks), [radius-split oracle](../../validation/runs/modular-pipeline.md#0b-radius-split-oracle-on-joint-finetune-2026-11-15-1210-1221-radius-0-1-carries-the-gap)
+the neighbourhood lacks), [radius-split oracle](../../validation/runs/modular-pipeline/overnight-frozen-encoder.md#0b-radius-split-oracle-on-joint-finetune-2026-11-15-1210-1221-radius-0-1-carries-the-gap)
 (radius 0-1 carries 79% of the decoder gap), and [design 2](encoder-identity-objective.md#design-2-peak-level-fragment-targets)
 together with [refinement 3](simulated-spectra-refinements.md#3-per-peak-fragment-targets) (per-peak targets inside
 the simulated stage, lost).

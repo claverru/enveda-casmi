@@ -7,12 +7,14 @@ from enveda_casmi.crossencoder.store import (
     ANALOGUE_BANDS,
     ANALOGUE_HARD,
     ANALOGUES,
+    ANALOGUES_FAMILY,
     BIT_WORLDS,
     CLASS_WEIGHTS,
     CONDITION_CLASSES,
     ENCODER_TOKENS,
-    EXTRA_SPLIT,
     EXTRA_WORLD,
+    FAMILIES,
+    GLACIER,
     HARD_LIST,
     HARD_NEAREST,
     INSTRUMENTS,
@@ -22,42 +24,26 @@ from enveda_casmi.crossencoder.store import (
     PREDICTED_EACH,
     PREDICTED_PEAKS,
     PRIOR_SCALE,
+    PRIORS_FAMILY,
     RAW_PEAKS,
     REFERENCE_SPECTRA,
     SCALARS,
     TOP_BITS,
     Cache,
+    channel_enabled,
+    condition_class,
 )
 
 EVALUATION_ROUND = 8
 TOKEN_BUDGET = 200_000
 SORT_MOLECULES = 1600
 STREAM_FIXED = 2
-FAMILY_COUNT = 5
-RANDOM_FAMILIES = 4
-ANALOGUES_FAMILY = RANDOM_FAMILIES
+FAMILY_COUNT = len(FAMILIES)
+RANDOM_FAMILIES = ANALOGUES_FAMILY
 NOVO_SCALARS = slice(4, 7)
-PRIORS_FAMILY = 3
-TIE_BREAK = 1e-6
+LIBRARY_MATCH_DROP = 0.25
+DERIVATIVES_DROP = 0.50
 FINGERPRINT_RECIPROCAL = SCALARS.index("fingerprint_reciprocal")
-ISOMER_TANIMOTO = 0.8
-POPCOUNT = np.array([value.bit_count() for value in range(256)], np.int32)
-
-
-def isomers_of_truth(
-    fingerprints: np.ndarray,
-    formulas: np.ndarray,
-    listed: np.ndarray,
-    truth: np.ndarray,
-) -> np.ndarray:
-    rows = np.arange(len(truth))
-    label = fingerprints[rows, truth.clip(0)]
-    shared = POPCOUNT[fingerprints & label[:, None]].sum(axis=2)
-    total = POPCOUNT[fingerprints].sum(axis=2) + POPCOUNT[label].sum(axis=1)[:, None]
-    similar = shared >= ISOMER_TANIMOTO * (total - shared)
-    same = formulas == formulas[rows, truth.clip(0)][:, None]
-    own = np.arange(fingerprints.shape[1]) == truth[:, None]
-    return listed & same & similar & ~own & (truth >= 0)[:, None]
 
 
 def memory_tokens(
@@ -82,9 +68,7 @@ def stream_tokens(
     own_reference: bool = False,
     forward_models: int = 1,
 ) -> int:
-    width = STREAM_FIXED + (
-        0 if "predicted" in exclude else PREDICTED_PEAKS * forward_models * conditions
-    )
+    width = STREAM_FIXED + PREDICTED_PEAKS * forward_models * conditions
     return size * (count * width + memory_tokens(exclude, analogues, own_reference))
 
 
@@ -95,22 +79,12 @@ def hard_rows(
     truth: int,
     generator: np.random.Generator,
     matched: bool,
-    unmasked: bool = False,
 ) -> np.ndarray:
     lists = cache.lists[world]
     size = span.stop - span.start
     special = lists.special[span].copy()
     score = lists.bernoulli[span]
     chosen = special.copy()
-    blocked = np.zeros(size, bool)
-    if unmasked:
-        sids = lists.sids[span]
-        blocked = isomers_of_truth(
-            cache.fingerprints[sids][None],
-            cache.formulas[sids][None],
-            np.ones((1, size), bool),
-            np.array([truth]),
-        )[0]
     if matched:
         sids = lists.sids[span]
         qualified = (cache.documentation[sids] >= cache.documentation[sids[truth]]) & (
@@ -123,7 +97,7 @@ def hard_rows(
             kept[near[order][: HARD_LIST - 1]] = True
             kept[truth] = True
             return np.flatnonzero(kept)
-    others = np.flatnonzero(~special & ~blocked)
+    others = np.flatnonzero(~special)
     nearest = HARD_NEAREST
     if cache.analogues:
         reach = lists.analogue[span]
@@ -134,7 +108,7 @@ def hard_rows(
         others = np.flatnonzero(~chosen)
     order = np.argsort(-score[others], kind="stable")
     chosen[others[order][:nearest]] = True
-    rest = np.flatnonzero(~chosen & ~blocked)
+    rest = np.flatnonzero(~chosen)
     missing = max(HARD_LIST - int(chosen.sum()), 0)
     if missing and len(rest):
         chosen[generator.choice(rest, min(missing, len(rest)), replace=False)] = True
@@ -155,8 +129,13 @@ class ListBatches(Dataset):
         prior_drop: float,
         matched_share: float,
         extra: bool = False,
+        novo_blind: bool = False,
+        masked: np.ndarray | None = None,
+        forward_drop: float = 0.0,
     ):
         self.cache = cache
+        self.masked = masked
+        self.forward_drop = forward_drop
         self.molecules = molecules
         self.worlds = worlds
         self.seed = seed
@@ -167,6 +146,7 @@ class ListBatches(Dataset):
         self.prior_drop = prior_drop
         self.matched_share = matched_share
         self.extra = extra
+        self.novo_blind = novo_blind
 
     def __len__(self) -> int:
         return len(self.molecules)
@@ -234,6 +214,18 @@ class ListBatches(Dataset):
                 ),
                 prefix + "condition": torch.from_numpy(cache.vectors[molecules]),
             }
+            | (
+                {}
+                if cache.match_band_mz is None
+                else {
+                    prefix + "band_mz": torch.from_numpy(
+                        np.asarray(cache.match_band_mz[molecules])
+                    ),
+                    prefix + "band_height": torch.from_numpy(
+                        np.asarray(cache.match_band_height[molecules])
+                    ),
+                }
+            )
         )
 
     def predicted(
@@ -253,11 +245,17 @@ class ListBatches(Dataset):
         size, count = sids.shape
         classes = np.where(
             slots[..., 0] >= 0,
-            slots[..., 0] * len(INSTRUMENTS) + slots[..., 1],
+            condition_class(slots[..., 0], slots[..., 1]),
             0,
         )
         mzs, heights = [], []
-        for pair_rows, predicted_mz, predicted_height in cache.forward:
+        if not cache.forward_models:
+            shape = (size, count, conditions, PREDICTED_PEAKS)
+            mzs.append(np.zeros(shape, cache.reference_mz.dtype))
+            heights.append(np.zeros(shape, cache.reference_height.dtype))
+        for pair_rows, predicted_mz, predicted_height in (
+            cache.forward if cache.forward_models else []
+        ):
             block = np.asarray(pair_rows[sids.clip(0).ravel()]).reshape(
                 size, count, CONDITION_CLASSES
             )
@@ -268,13 +266,12 @@ class ListBatches(Dataset):
             )
             rows = np.where(listed[..., None] & (slots[:, None, :, 0] >= 0), rows, -1)
             present = rows >= 0
-            unique, inverse = np.unique(rows.clip(0).ravel(), return_inverse=True)
-            mz = np.asarray(predicted_mz[unique])[inverse]
-            height = np.asarray(predicted_height[unique])[inverse]
-            mz = mz.reshape(size, count, conditions, PREDICTED_PEAKS)
-            height = height.reshape(size, count, conditions, PREDICTED_PEAKS)
-            mz[~present] = 0.0
-            height[~present] = 0.0
+            mz = np.zeros((size, count, conditions, PREDICTED_PEAKS), dtype=np.float32)
+            height = np.zeros_like(mz)
+            if present.any():
+                unique, inverse = np.unique(rows[present], return_inverse=True)
+                mz[present] = np.asarray(predicted_mz[unique])[inverse]
+                height[present] = np.asarray(predicted_height[unique])[inverse]
             mzs.append(mz)
             heights.append(height)
         found = {
@@ -286,9 +283,9 @@ class ListBatches(Dataset):
             return found
         labelled = cache.labelled[sids.clip(0)]
         usable = listed & bank & (labelled >= 0)
-        block = np.asarray(cache.reference_rows[labelled.clip(0).ravel()]).reshape(
-            size, count, CONDITION_CLASSES
-        )
+        block = np.asarray(
+            cache.reference_rows[np.where(usable, labelled, 0).ravel()]
+        ).reshape(size, count, CONDITION_CLASSES)
         references = np.take_along_axis(
             block,
             np.broadcast_to(classes[:, None, :], (size, count, conditions)),
@@ -308,6 +305,9 @@ class ListBatches(Dataset):
             axis=3,
         ).copy()
         if measured.any():
+            start = glacier_offset(cache)
+            mz = found["predicted_mz"][..., start : start + PREDICTED_PEAKS]
+            height = found["predicted_height"][..., start : start + PREDICTED_PEAKS]
             unique, inverse = np.unique(references[measured], return_inverse=True)
             mz[measured] = np.asarray(cache.reference_mz[unique])[inverse]
             height[measured] = np.asarray(cache.reference_height[unique])[inverse]
@@ -340,7 +340,6 @@ class ListBatches(Dataset):
                     int(hits[0]),
                     generator,
                     matched,
-                    self.extra,
                 )
             chosen.append(rows)
         width = max(len(rows) for rows in chosen)
@@ -350,7 +349,31 @@ class ListBatches(Dataset):
         novo = np.zeros((size, count), bool)
         bank = np.zeros((size, count), bool)
         scalars = np.zeros((size, count, cache.lists[0].scalars.shape[1]), np.float32)
-        priors = np.zeros((size, count, len(ABSENT_PRIORS)), np.float32)
+        priors = np.zeros((size, count, cache.prior_width), np.float32)
+        use_library_match = channel_enabled(
+            cache.library_match, "library_match", cache.exclude
+        )
+        use_analogue_match = channel_enabled(
+            cache.analogue_match, "analogue_match", cache.exclude
+        )
+        use_derivatives = channel_enabled(
+            cache.derivatives, "derivatives", cache.exclude
+        )
+        library_match = (
+            np.zeros((size, count, cache.library_match_width), np.float32)
+            if use_library_match
+            else None
+        )
+        analogue_match = (
+            np.zeros((size, count, cache.analogue_match_width), np.float32)
+            if use_analogue_match
+            else None
+        )
+        derivatives = (
+            np.zeros((size, count, cache.derivatives_width), np.float32)
+            if use_derivatives
+            else None
+        )
         keep_priors = "priors" not in cache.exclude
         for row, (item, world, rows) in enumerate(
             zip(molecules, worlds, chosen, strict=True)
@@ -362,17 +385,32 @@ class ListBatches(Dataset):
             novo[row, :length] = lists.novo[places]
             bank[row, :length] = lists.bank[places]
             scalars[row, :length] = lists.scalars[places]
+            if library_match is not None:
+                library_match[row, :length] = lists.library_match[places]
+            if analogue_match is not None:
+                analogue_match[row, :length] = lists.analogue_match[places]
+            if derivatives is not None:
+                derivatives[row, :length] = lists.derivatives[places]
             if keep_priors:
                 block = np.concatenate(
                     [cache.priors[lists.sids[places]], lists.bank[places, None]],
                     axis=1,
                 )
                 block[lists.masked[places]] = ABSENT_PRIORS
-                priors[row, :length] = block / PRIOR_SCALE
+                block = block / PRIOR_SCALE
+                if cache.extra is not None:
+                    extra = cache.extra.rows(
+                        item,
+                        lists.sids[places],
+                        lists.masked[places],
+                        lists.bank[places],
+                    )
+                    block = np.concatenate([block, extra], axis=1)
+                priors[row, :length] = block
             hits = np.flatnonzero(lists.truth[places])
             if len(hits):
                 truth[row] = hits[0]
-        if "novo" in cache.exclude:
+        if "novo" in cache.exclude or self.novo_blind:
             scalars[..., NOVO_SCALARS] = 0.0
         if "match" in cache.exclude:
             scalars[..., FINGERPRINT_RECIPROCAL] = 0.0
@@ -386,8 +424,12 @@ class ListBatches(Dataset):
                 generator.random((size, RANDOM_FAMILIES)) < self.family_drop
             )
             drops[:, PRIORS_FAMILY] |= generator.random(size) < self.prior_drop
-            if cache.analogues or cache.own_reference:
+            if cache.analogues or cache.own_reference or use_analogue_match:
                 drops[:, ANALOGUES_FAMILY] = generator.random(size) < self.family_drop
+            if library_match is not None:
+                library_match[generator.random(size) < LIBRARY_MATCH_DROP] = 0.0
+            if derivatives is not None:
+                derivatives[generator.random(size) < DERIVATIVES_DROP] = 0.0
         batch = {
             "fingerprints": torch.from_numpy(fingerprints),
             "listed": torch.from_numpy(listed),
@@ -399,19 +441,26 @@ class ListBatches(Dataset):
         }
         if keep_priors:
             batch["priors"] = torch.from_numpy(priors)
+        if library_match is not None:
+            batch["library_match"] = torch.from_numpy(library_match)
+        if analogue_match is not None:
+            batch["analogue_match"] = torch.from_numpy(analogue_match)
+        if derivatives is not None:
+            batch["derivatives"] = torch.from_numpy(derivatives)
         if self.extra:
             batch["drops"][:, PRIORS_FAMILY] = True
-            formulas = np.where(listed, cache.formulas[sids.clip(0)], -1)
-            batch["masked"] = torch.from_numpy(
-                isomers_of_truth(fingerprints, formulas, listed, truth)
-            )
-        if "predicted" not in cache.exclude:
-            batch |= {
-                name: torch.from_numpy(value)
-                for name, value in self.predicted(
-                    molecules, sids, listed, bank, truth, worlds
-                ).items()
-            }
+        if cache.predicted_family:
+            found = self.predicted(molecules, sids, listed, bank, truth, worlds)
+            if self.training and (self.masked is not None or self.forward_drop > 0):
+                rows = (
+                    np.zeros(len(molecules), bool)
+                    if self.masked is None
+                    else self.masked[molecules].copy()
+                )
+                if self.forward_drop > 0:
+                    rows |= generator.random(len(molecules)) < self.forward_drop
+                hide_forward(found, rows, cache)
+            batch |= {name: torch.from_numpy(value) for name, value in found.items()}
         batch |= self.query(molecules, worlds, "")
         if not self.training:
             if self.roll:
@@ -420,6 +469,24 @@ class ListBatches(Dataset):
             formulas = np.where(listed, cache.formulas[sids.clip(0)], 0)
             batch["formulas"] = torch.from_numpy(formulas.astype(np.int64))
         return batch
+
+
+def glacier_offset(cache: Cache) -> int:
+    return (
+        cache.forward_models.index(GLACIER) * PREDICTED_PEAKS
+        if cache.forward_models
+        else 0
+    )
+
+
+def hide_forward(found: dict, rows: np.ndarray, cache: Cache) -> None:
+    kept = np.zeros(found["predicted_mz"].shape, bool)
+    if cache.reference_peaks:
+        start = glacier_offset(cache)
+        kept[..., start : start + PREDICTED_PEAKS] = found["measured"][..., None]
+    hidden = rows[:, None, None, None] & ~kept
+    found["predicted_mz"][hidden] = 0.0
+    found["predicted_height"][hidden] = 0.0
 
 
 def molecule_shapes(
@@ -475,7 +542,7 @@ def token_batches(
                     cache.exclude,
                     cache.analogues,
                     cache.own_reference,
-                    len(cache.forward_models),
+                    cache.predicted_blocks,
                 )
                 > budget
             ):
@@ -489,9 +556,22 @@ def token_batches(
     return parts
 
 
-def class_pools(cache: Cache, dropped_libraries: tuple[str, ...]) -> list[np.ndarray]:
-    molecules = cache.split("train")
+def class_pools(
+    cache: Cache,
+    read_fold: int,
+    dropped_libraries: tuple[str, ...],
+    excluded_keys: set[str] | None = None,
+    drop_seen_w0: bool = False,
+) -> list[np.ndarray]:
+    molecules = cache.outside(read_fold)
+    if excluded_keys:
+        keys = cache.molecules["metric_key"].str.slice(0, 14).to_list()
+        keep = np.array([keys[int(i)] not in excluded_keys for i in molecules], bool)
+        molecules = molecules[keep]
     pools = [cache.trainable(world, molecules) for world in range(len(CLASS_WEIGHTS))]
+    if drop_seen_w0:
+        seen = cache.molecules["massspecgym_train"].to_numpy()
+        pools[0] = pools[0][~seen[pools[0]]]
     if dropped_libraries:
         kept = ~cache.molecules["library"].is_in(list(dropped_libraries)).to_numpy()
         pools = [
@@ -503,16 +583,17 @@ def class_pools(cache: Cache, dropped_libraries: tuple[str, ...]) -> list[np.nda
 def epoch_draw(
     generator: np.random.Generator,
     pools: list[np.ndarray],
-    total: int,
     counts: np.ndarray,
+    probs: list[np.ndarray | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    order = np.concatenate(
-        [
-            generator.choice(pool, size=count, replace=count > len(pool))
-            for pool, count in zip(pools, counts, strict=True)
-            if count and len(pool)
-        ]
-    )
+    parts = []
+    for index, (pool, count) in enumerate(zip(pools, counts, strict=True)):
+        if not count or not len(pool):
+            continue
+        p = None if probs is None else probs[index]
+        replace = True if p is not None else count > len(pool)
+        parts.append(generator.choice(pool, size=count, replace=replace, p=p))
+    order = np.concatenate(parts)
     kinds = np.repeat(
         np.arange(len(pools)),
         [count if len(pool) else 0 for pool, count in zip(pools, counts, strict=True)],
@@ -521,29 +602,133 @@ def epoch_draw(
     return order[shuffle], kinds[shuffle]
 
 
+def pool_probs(
+    cache: Cache,
+    pools: list[np.ndarray],
+    e180_weight: float,
+    np_weight: float = 1.0,
+) -> list[np.ndarray | None] | None:
+    if e180_weight == 1.0 and np_weight == 1.0:
+        return None
+    is_e180 = (cache.molecules["library"] == "enveda-180").to_numpy()
+    is_np = cache.molecules["coconut"].to_numpy()
+    result: list[np.ndarray | None] = [None]
+    for pool in pools[1:]:
+        if not len(pool):
+            result.append(None)
+            continue
+        w = np.where(
+            is_np[pool],
+            np_weight,
+            np.where(is_e180[pool], e180_weight, 1.0),
+        ).astype(np.float64)
+        result.append(w / w.sum())
+    return result
+
+
 def training_plan(
     cache: Cache,
     budget: int,
     epochs: int,
     seed: int,
     hard: bool,
+    read_fold: int,
     dropped_libraries: tuple[str, ...] = (),
     weights: tuple[float, ...] = CLASS_WEIGHTS,
+    e180_weight: float = 1.0,
+    np_weight: float = 1.0,
+    excluded_keys: set[str] | None = None,
+    drop_seen_w0: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray]:
-    pools = class_pools(cache, dropped_libraries)
+    pools = class_pools(
+        cache, read_fold, dropped_libraries, excluded_keys, drop_seen_w0
+    )
+    probs = pool_probs(cache, pools, e180_weight, np_weight)
     total = len(np.unique(np.concatenate(pools)))
     generator = np.random.default_rng(seed)
     chosen, worlds, shares = [], [], []
     for _ in range(epochs):
         draws = generator.choice(len(pools), size=total, p=weights)
         counts = np.bincount(draws, minlength=len(pools))
-        order, kinds = epoch_draw(generator, pools, total, counts)
+        order, kinds = epoch_draw(generator, pools, counts, probs)
         shares.append(np.bincount(kinds, minlength=len(pools)) / len(kinds))
         parts = token_batches(cache, order, kinds, budget, SORT_MOLECULES, hard)
         for place in generator.permutation(len(parts)):
             chosen.append(order[parts[place]])
             worlds.append(kinds[parts[place]])
     return chosen, worlds, np.array(shares)
+
+
+def combined_plan(
+    cache: Cache,
+    added: Cache,
+    budget: int,
+    epochs: int,
+    seed: int,
+    hard: bool,
+    read_fold: int,
+    dropped_libraries: tuple[str, ...] = (),
+    weights: tuple[float, ...] = CLASS_WEIGHTS,
+    e180_weight: float = 1.0,
+    np_weight: float = 1.0,
+    excluded_keys: set[str] | None = None,
+    drop_seen_w0: bool = False,
+) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]], np.ndarray, np.ndarray]:
+    pools_a = class_pools(
+        cache, read_fold, dropped_libraries, excluded_keys, drop_seen_w0
+    )
+    pools_b = class_pools(added, -1, dropped_libraries, excluded_keys, drop_seen_w0)
+    total = len(np.unique(np.concatenate(pools_a))) + len(
+        np.unique(np.concatenate([np.zeros(0, np.int64), *pools_b]))
+    )
+    offset = cache.size
+    merged_pools = [
+        np.concatenate([pa, pb + offset])
+        for pa, pb in zip(pools_a, pools_b, strict=True)
+    ]
+    probs: list[np.ndarray | None] | None = None
+    if e180_weight != 1.0 or np_weight != 1.0:
+        is_e180_a = (cache.molecules["library"] == "enveda-180").to_numpy()
+        is_np_a = cache.molecules["coconut"].to_numpy()
+        is_e180_b = (added.molecules["library"] == "enveda-180").to_numpy()
+        is_np_b = added.molecules["coconut"].to_numpy()
+        probs = [None]
+        for pa, pb in zip(pools_a[1:], pools_b[1:], strict=True):
+            wa = np.where(
+                is_np_a[pa], np_weight, np.where(is_e180_a[pa], e180_weight, 1.0)
+            )
+            wb = np.where(
+                is_np_b[pb], np_weight, np.where(is_e180_b[pb], e180_weight, 1.0)
+            )
+            w = np.concatenate([wa, wb]).astype(np.float64)
+            probs.append(w / w.sum() if len(w) else None)
+    generator = np.random.default_rng(seed)
+    chosen = [[], []]
+    worlds = [[], []]
+    steps, shares = [], []
+    for _ in range(epochs):
+        draws = generator.choice(len(merged_pools), size=total, p=weights)
+        counts = np.bincount(draws, minlength=len(merged_pools))
+        order, kinds = epoch_draw(generator, merged_pools, counts, probs)
+        shares.append(np.bincount(kinds, minlength=len(merged_pools)) / len(kinds))
+        is_b = order >= offset
+        epoch = []
+        for part, (cached, members, labels) in enumerate(
+            [
+                (cache, order[~is_b], kinds[~is_b]),
+                (added, order[is_b] - offset, kinds[is_b]),
+            ]
+        ):
+            if not len(members):
+                continue
+            for batch in token_batches(
+                cached, members, labels, budget, SORT_MOLECULES, hard
+            ):
+                epoch.append((part, len(chosen[part])))
+                chosen[part].append(members[batch])
+                worlds[part].append(labels[batch])
+        steps.append(np.array(epoch)[generator.permutation(len(epoch))])
+    return chosen, worlds, np.concatenate(steps), np.array(shares)
 
 
 def mixed_plan(
@@ -554,11 +739,21 @@ def mixed_plan(
     seed: int,
     hard: bool,
     share: float,
+    read_fold: int,
     dropped_libraries: tuple[str, ...] = (),
     weights: tuple[float, ...] = CLASS_WEIGHTS,
+    e180_weight: float = 1.0,
+    np_weight: float = 1.0,
+    excluded_keys: set[str] | None = None,
 ) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]], np.ndarray, np.ndarray]:
-    pools = class_pools(cache, dropped_libraries)
-    extras = extra.trainable(EXTRA_WORLD, extra.split(EXTRA_SPLIT))
+    pools = class_pools(cache, read_fold, dropped_libraries, excluded_keys)
+    probs = pool_probs(cache, pools, e180_weight, np_weight)
+    extras = extra.trainable(EXTRA_WORLD, extra.outside(read_fold))
+    if excluded_keys:
+        keys = extra.molecules["metric_key"].str.slice(0, 14).to_list()
+        extras = extras[
+            np.array([keys[int(i)] not in excluded_keys for i in extras], bool)
+        ]
     total = len(np.unique(np.concatenate(pools)))
     generator = np.random.default_rng(seed)
     drawn = np.random.default_rng((seed, 1))
@@ -572,7 +767,7 @@ def mixed_plan(
         shares.append(counts / total)
         main = counts.copy()
         main[EXTRA_WORLD] -= replaced
-        order, kinds = epoch_draw(generator, pools, total, main)
+        order, kinds = epoch_draw(generator, pools, main, probs)
         extra_order = drawn.choice(
             extras, size=replaced, replace=replaced > len(extras)
         )

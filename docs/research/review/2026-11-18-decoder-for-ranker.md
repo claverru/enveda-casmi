@@ -26,13 +26,13 @@ on novel molecules is the binding constraint (true fingerprint .99, predicted .5
 
 - A graph-diffusion denoiser, not an autoregressive model: atoms and formula are given, bonds and hydrogens are
   denoised (`src/enveda_casmi/modeling/graph.py:308-446`). There is no teacher forcing and no tractable likelihood
-  ([modular pipeline](../../validation/runs/modular-pipeline.md), line 226); "likelihood" below means the clean
+  ([modular pipeline](../../validation/runs/modular-pipeline/INDEX.md), line 226); "likelihood" below means the clean
   graph's log-probability at fixed noise steps.
 - Conditioning [code]: `bit_tokens` takes the top 64 bits of the blended fingerprint, embedding plus strength
   (`src/enveda_casmi/training/pretraining.py:26-33`); each layer cross-attends to them and their mean enters the
   global state (`graph.py:356-364`, `276-292`). `JointModel.tokens` adds MIST fragment states only when the
   checkpoint has `joint.fragments` (`src/enveda_casmi/modular/joint.py:125-132`, `326-349`); that variant was a no go
-  ([modular pipeline](../../validation/runs/modular-pipeline.md), line 492), so the kept line is bits only [inference; the shipped checkpoint was not opened]. No peak, m/z or intensity
+  ([modular pipeline](../../validation/runs/modular-pipeline/INDEX.md), line 492), so the kept line is bits only [inference; the shipped checkpoint was not opened]. No peak, m/z or intensity
   reaches the denoiser.
 - Size: width 512, edge 64, 5 layers (`configs/baseline.yaml:44-49`), 44.8M parameters
   ([decoder size](../decoder/decoder-size.md)).

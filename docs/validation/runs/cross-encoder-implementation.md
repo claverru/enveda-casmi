@@ -1,6 +1,6 @@
 # Cross-encoder implementation (stages 0 and 1)
 
-Superseded 2026-11-18: the code below was replaced in place by the [one-model ranker](../../ongoing/one-model-ranker-implementation.md) (atoms, neighbours and fusion removed; last state in `outputs/backups/crossencoder-first-2026-11-18.tgz`). Commands and file roles here describe the first cross-encoder.
+Superseded 2026-11-18: the code below was replaced in place by the [one-model ranker](one-model-ranker/implementation.md) (atoms, neighbours and fusion removed; last state in `outputs/backups/crossencoder-first-2026-11-18.tgz`). Commands and file roles here describe the first cross-encoder.
 
 Code for the [deep-ranker design](../../research/review/2026-11-16-deep-ranker-design.md) and its
 [validation protocol](../../research/evaluation/cross-encoder-validation.md): the profiling harness (stage 0), the caches, the head,

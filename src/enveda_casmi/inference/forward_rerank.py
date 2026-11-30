@@ -15,9 +15,6 @@ from enveda_casmi.glacier.training import (
     instrument_class,
     predict_conditioned,
 )
-from enveda_casmi.iceberg.model import Iceberg
-from enveda_casmi.iceberg.model import predict_spectra as iceberg_spectra
-from enveda_casmi.inference.challenge import GUESSES, RankOneJudge, challenged_list
 from enveda_casmi.inference.formula_pool import PRIOR_TERMS, FormulaPool, smiles_key
 from enveda_casmi.inference.mist_features import MistFeatures
 from enveda_casmi.inference.ranking import FEATURES
@@ -27,8 +24,6 @@ DECIMALS = 4
 STRONG = 16
 WEIGHTS = "glacier.pt"
 SETTINGS = "rerank.json"
-JUDGE = "judge.json"
-FLAG_NAMES = ("spectral", "spectral_cosine", "coconut")
 FEATURE_WORKERS = 4
 CHUNK = 65536
 STATISTICS = (
@@ -44,10 +39,6 @@ MEMBERS = "members.parquet"
 DATABASE_NAMES = ("chebi", "pubchemlite", "annotations")
 ABSENT = (0.0, 0.0, 0.0)
 SHARD = 100_000
-ICEBERG_WEIGHTS = "iceberg.pt"
-ICEBERG_ADDUCT = "[M+H]+"
-ICEBERG_INSTRUMENTS = ("Orbitrap", "QTOF")
-WARMUP = "CC(=O)Nc1ccc(O)cc1"
 
 
 def weighted(values: np.ndarray) -> np.ndarray:
@@ -251,154 +242,9 @@ class DatabaseMembers:
 
 
 @dataclass
-class IcebergChannel:
-    model: Iceberg
-    share: float
-    confident: float
-    energies: tuple[float, ...]
-    depth: int
-    batch: int
-
-    @classmethod
-    def load(
-        cls, directory: Path, settings: dict, device: torch.device
-    ) -> "IcebergChannel":
-        found = cls(
-            Iceberg.load(directory / ICEBERG_WEIGHTS, device),
-            settings["iceberg_share"],
-            settings["iceberg_confident"],
-            tuple(settings["energies"]),
-            settings["depth"],
-            settings["iceberg_batch"],
-        )
-        _, heights = iceberg_spectra(
-            found.model,
-            [WARMUP] * len(found.energies),
-            list(found.energies),
-            [ICEBERG_ADDUCT] * len(found.energies),
-            ["QTOF"] * len(found.energies),
-            found.batch,
-        )
-        if not (heights > 0).any(axis=1).all():
-            raise RuntimeError("ICEBERG warm-up predicted an empty spectrum")
-        return found
-
-    def reordered(
-        self,
-        lists: list[tuple[int, list[str], np.ndarray, float]],
-        queries: list[list[tuple]],
-        found: list[list[str]],
-        progress: bool = False,
-    ) -> None:
-        plans = []
-        for molecule, texts, scores, entropy_weight in lists:
-            spectra = [
-                (
-                    query_mzs,
-                    query_heights,
-                    energy,
-                    instrument if instrument in ICEBERG_INSTRUMENTS else "Orbitrap",
-                )
-                for query_mzs, query_heights, energy, adduct, instrument in queries[
-                    molecule
-                ]
-                if adduct == ICEBERG_ADDUCT
-            ]
-            if spectra:
-                head = texts[: self.depth]
-                plans.append(
-                    (
-                        molecule,
-                        head,
-                        [canonical_smiles(text) for text in head],
-                        scores[: len(head)],
-                        scores,
-                        entropy_weight,
-                        spectra,
-                    )
-                )
-        requests = sorted(
-            {
-                (text, instrument)
-                for _, _, canonical, _, _, _, spectra in plans
-                for text in canonical
-                if text is not None
-                for _, _, _, instrument in spectra
-            }
-        )
-        rows = [
-            (text, instrument, energy)
-            for text, instrument in requests
-            for energy in self.energies
-        ]
-        mzs, heights = iceberg_spectra(
-            self.model,
-            [text for text, _, _ in rows],
-            [energy for _, _, energy in rows],
-            [ICEBERG_ADDUCT] * len(rows),
-            [instrument for _, instrument, _ in rows],
-            self.batch,
-            progress,
-        )
-        predictions = {}
-        for index, (text, instrument, _) in enumerate(rows):
-            count = int((heights[index] > 0).sum())
-            predictions.setdefault((text, instrument), []).append(
-                (
-                    mzs[index, :count].astype(np.float64),
-                    heights[index, :count].astype(np.float64),
-                )
-            )
-        grid = np.array(self.energies)
-        for (
-            molecule,
-            head,
-            canonical,
-            head_scores,
-            scores,
-            entropy_weight,
-            spectra,
-        ) in plans:
-            similarity = np.zeros(len(head))
-            for position, text in enumerate(canonical):
-                if text is None:
-                    continue
-                total = 0.0
-                for query_mzs, query_heights, energy, instrument in spectra:
-                    predicted = predictions[(text, instrument)]
-                    if energy > 0:
-                        chosen = predicted[int(np.abs(grid - energy).argmin())]
-                    else:
-                        chosen = merged(
-                            np.concatenate([item[0] for item in predicted]),
-                            np.concatenate([item[1] for item in predicted]),
-                        )
-                    total += entropy_similarity(query_mzs, query_heights, *chosen)
-                similarity[position] = total / len(spectra)
-            fused = head_scores + self.share * entropy_weight * similarity
-            pinned = 1.0 / np.exp(scores - scores[0]).sum() >= self.confident
-            start = int(pinned)
-            order = start + np.argsort(-fused[start:], kind="stable")
-            found[molecule] = [
-                *head[:start],
-                *(head[index] for index in order),
-                *found[molecule][len(head) :],
-            ]
-
-
-def candidate_flags(row: np.ndarray) -> tuple[float, float, float]:
-    return (
-        float(row[FEATURES.index("in_spectral")]),
-        float(row[FEATURES.index("spectral_cosine")]),
-        float(row[FEATURES.index("coconut")] > 0),
-    )
-
-
-@dataclass
 class ForwardReranker:
     model: ConditionedGlacier
     mist: MistFeatures
-    iceberg: IcebergChannel
     formulas: FormulaPool
     databases: DatabaseMembers
     depth: int
@@ -411,7 +257,6 @@ class ForwardReranker:
     energies: tuple[float, ...]
     batch: int
     device: torch.device
-    judge: RankOneJudge
 
     @classmethod
     def load(
@@ -426,7 +271,6 @@ class ForwardReranker:
         return cls(
             ConditionedGlacier.load(directory / WEIGHTS, device),
             MistFeatures.load(directory, settings["mist_batch"], device),
-            IcebergChannel.load(directory, settings, device),
             FormulaPool.load(
                 bundle, directory, names_dir, retrieval_dir, settings["cap"]
             ),
@@ -441,7 +285,6 @@ class ForwardReranker:
             tuple(settings["energies"]),
             settings["batch"],
             device,
-            RankOneJudge.load(directory / JUDGE),
         )
 
     def reranks(self, features: np.ndarray) -> bool:
@@ -529,17 +372,6 @@ class ForwardReranker:
             priors = np.concatenate(
                 [self.formulas.prior(terms), [prior for _, _, prior, _ in extra]]
             )
-            flags = np.array(
-                [
-                    *(candidate_flags(features[index]) for index in head),
-                    *(
-                        candidate_flags(features[places[key]])
-                        if key in places
-                        else (0.0, 0.0, coconut)
-                        for _, key, _, coconut in extra
-                    ),
-                ]
-            )
             found.append(
                 (
                     [*smiles, *(text for text, _, _, _ in extra)],
@@ -548,34 +380,9 @@ class ForwardReranker:
                         *(key for _, key, _, _ in extra),
                     ],
                     np.column_stack([scores, unscored.astype(np.float64), priors]),
-                    flags,
                 )
             )
         return found
-
-    def challenged(
-        self,
-        order: np.ndarray,
-        values: np.ndarray,
-        columns: dict[str, np.ndarray],
-        flags: np.ndarray,
-        texts: list[str],
-        head: int,
-        formula: int,
-        features: np.ndarray,
-    ) -> np.ndarray:
-        formulas = np.full(len(texts), formula, dtype=np.int64)
-        for index in order[:GUESSES]:
-            if index < head:
-                formulas[index] = smiles_key(texts[index])
-        return challenged_list(
-            self.judge,
-            order,
-            values,
-            columns | dict(zip(FLAG_NAMES, flags.T, strict=True)),
-            formulas,
-            float(features[0, FEATURES.index("spectral_top")]),
-        )
 
     def reordered(
         self,
@@ -603,7 +410,7 @@ class ForwardReranker:
             [texts[index] for index in order]
             for texts, order in zip(smiles, orders, strict=True)
         ]
-        plans, fused_lists = [], []
+        plans = []
         for molecule, (values, head, close, measured) in enumerate(
             zip(scores, heads, statistics, queries, strict=True)
         ):
@@ -616,18 +423,9 @@ class ForwardReranker:
                     *(heads_smiles[molecule][index] for index in local),
                     *found[molecule][self.depth :],
                 ]
-                fused_lists.append(
-                    (
-                        molecule,
-                        found[molecule],
-                        self.fused(values[head], close)[local],
-                        self.weights["entropy"],
-                    )
-                )
                 continue
             plans.append((molecule, formula))
         if not plans:
-            self.iceberg.reordered(fused_lists, queries, found, progress)
             return found
         members = self.formulas.members(np.array([formula for _, formula in plans]))
         shards, current, size = [], [], 0
@@ -677,7 +475,7 @@ class ForwardReranker:
                 [texts for texts, *_ in built],
                 FEATURE_WORKERS,
             )
-            for (molecule, formula), (texts, keys, columns, flags), more, close in zip(
+            for (molecule, _), (texts, keys, columns), more, close in zip(
                 shard, built, extra, mist, strict=True
             ):
                 inputs = np.column_stack(
@@ -688,17 +486,7 @@ class ForwardReranker:
                         self.databases.columns(keys),
                     ]
                 )
-                union_scores = inputs @ weights
-                order = self.challenged(
-                    np.argsort(-union_scores, kind="stable"),
-                    union_scores,
-                    dict(zip(names, inputs.T, strict=True)),
-                    flags,
-                    texts,
-                    len(heads[molecule]),
-                    formula,
-                    tables[molecule][1],
-                )
+                order = np.argsort(-(inputs @ weights), kind="stable")
                 listed = set(keys)
                 found[molecule] = [
                     *(texts[index] for index in order),
@@ -708,13 +496,4 @@ class ForwardReranker:
                         if tables[molecule][0][index] not in listed
                     ),
                 ]
-                fused_lists.append(
-                    (
-                        molecule,
-                        found[molecule],
-                        union_scores[order],
-                        self.union_weights["entropy"],
-                    )
-                )
-        self.iceberg.reordered(fused_lists, queries, found, progress)
         return found

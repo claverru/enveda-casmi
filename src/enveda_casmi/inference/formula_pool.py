@@ -27,11 +27,11 @@ MEMORY_FORMULAS = "encoder.memory.formulas"
 def smiles_key(text: str) -> int:
     RDLogger.DisableLog("rdApp.*")
     molecule = Chem.MolFromSmiles(text)
-    if molecule is None:
+    if molecule is None or Chem.GetFormalCharge(molecule) != 0:
         return -1
     counts = np.zeros(len(FORMULA_ELEMENTS), dtype=np.int64)
     for atom in molecule.GetAtoms():
-        if atom.GetSymbol() not in ELEMENT_IDS or atom.GetFormalCharge():
+        if atom.GetSymbol() not in ELEMENT_IDS:
             return -1
         counts[ELEMENT_IDS[atom.GetSymbol()] + 1] += 1
         counts[0] += atom.GetTotalNumHs()

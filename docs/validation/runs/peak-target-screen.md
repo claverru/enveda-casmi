@@ -1,6 +1,8 @@
 # Peak-target encoder screen (queued 2026-11-15)
 
-**Status, 2026-11-19: the run folder `outputs/training/encoder-screen-512-gems-3p-peak-targets` exists but no deciding read was written (`outputs/experiments/peak-substructure/read/` is empty); the outcome is not recorded.**
+**Status, 2026-11-19: the run folder `outputs/training/encoder-screen-512-gems-3p-peak-targets` exists but no deciding read was written (`outputs/experiments/peak-substructure/read/` is empty); the outcome is not recorded.** The peak-target code (`PeakTargets`, `paths.peak_targets`, the bit head's
+`loss_head`, `build_peak_targets.py`, `read_peak_target_screen.py`) was removed on 2026-11-24 and is in git history;
+it had also stopped working once training added Multiplex side rows, whose ids fall outside the target offsets.
 
 Per-peak substructure supervision on real spectra: design, labels, code and bars are in
 [peak substructure supervision](../../research/encoder/peak-substructure-supervision.md).

@@ -1,6 +1,6 @@
 # Experiment protocol for pretraining changes (research, 2026-11-13)
 
-**Sets superseded (2026-11-20):** the fold-0 validation rows of `fold_rows` used here are replaced by the read fold of [data splits](../../ongoing/data-splits.md).
+**Sets superseded (2026-11-20):** the fold-0 validation rows of `fold_rows` used here are replaced by the read fold of [data splits](../../data/data-splits.md).
 
 How to judge a change to the [simulated-fragment stage](../../validation/runs/simulated-fragments.md) faster and with a
 decision that holds: the noise floor between screens, which epoch and metric decide, whether a probe can replace the

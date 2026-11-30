@@ -6,10 +6,15 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
 
 ## Retrieval and ranking
 
+- **ICEBERG at inference on the one-model ranker** (closed 2026-11-24): every inference-only use lost on the board
+  against its parent. Submission 49 (the champion's ICEBERG step, .90 scope) −.011; 54 (GLACIER and ICEBERG peaks
+  blended per block) −.022; 55 (L1 blend, open lists only, on sub 53) −.019. As trained tokens (46) it was fitted on
+  leaked fold-0 truths. What is left is distilling ICEBERG into GLACIER ([untried ideas](untried-ideas.md)); an
+  ICEBERG store for training is too costly ([ranker queue](../ongoing/ranker-queue.md)).
 - **Known structures and library search** (closed 2026-11-11): built as the spectral and fingerprint lists of the
   inference (`src/enveda_casmi/inference/retrieval.py`): the kNN bank's structures by spectrum-embedding cosine, and
   the labelled set plus the 85.8M PubChem + COCONUT pool by predicted-fingerprint cosine, both within ±10 ppm.
-  timsTOF evaluation set .381 → .607 ([timsTOF evaluation set](../research/evaluation/timstof-eval-set.md)).
+  timsTOF evaluation set .381 → .607 ([timsTOF evaluation set](../research/evaluation/timstof-eval-set/INDEX.md)).
 - **Documentation prior from PubChem counts:** built (`substances.npy`, `articles.npy`, the pre-ranker's substance
   and article terms; [database membership](../research/encoder/database-membership.md)). Natural-product priors on
   top of it gave nothing ([data rules](../data/data-rules.md)).
@@ -21,10 +26,10 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
   timsTOF set −.06, the natural products' high-cosine leaders are wrong;
   [analogue channel](../research/encoder/analogue-channel.md#two-regime-scorer-with-analogue-features-2026-11-12)). As
   strong library matches (cosine ≥ .90) kept in scorer order by the GLACIER rerank, adopted: version 3, public .368
-  ([forward models](../research/encoder/forward-models.md#version-2-fine-tuned-glacier-four-adducts)).
+  ([forward models](../research/encoder/forward-models/glacier-rerank.md#version-2-fine-tuned-glacier-four-adducts)).
 - **Same-formula re-ordering by a forward model:** the GLACIER rerank of the top 25, public .323 (released weights),
   .364 (fine-tuned, four adducts), .368 (strong matches kept)
-  ([forward models](../research/encoder/forward-models.md#rerank-of-the-submission-shortlist)).
+  ([forward models](../research/encoder/forward-models/glacier-rerank.md#rerank-of-the-submission-shortlist)).
 - **Learned spectrum-space comparator** (forward-model bet 2): no go, +.005 board class 2 over the entropy feature;
   five fixed match statistics in a linear fusion carry the signal
   ([forward-model bets](../research/encoder/forward-model-bets.md#outcome-2026-11-14)).
@@ -52,9 +57,18 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
 - **LightGBM class-2 scorer, listwise MLP over union features, rank-1 judge, analogue-search variants** (2026-11-16):
   level or prior-driven, none ahead of the version 5 union logit; the user closed the GBDT line
   ([class-2 ranking runs](../validation/runs/class2-ranking/INDEX.md)).
+- **FLARE-form spectrum-structure scorer** (2026-11-15): trained with its blind control and refit into the version 5
+  rows; no go (class-2 COCONUT +.002, board-like −.003) ([FLARE scorer](../validation/runs/flare-scorer.md)).
+- **Refit of the champion stack on the role-table joint** (2026-11-22): the v14 gated scorer and union weights refit on
+  the role table's hold-out with the role-table MIST; dropped by the user after the fold-0 one-model ranker's board
+  scores, with parity and the smoke run passed and the tables stage stopped
+  ([stack refit](../validation/runs/stack-refit-new-joint.md)).
 
 ## Bit tokens and the decoder
 
+- **Second full-cache pass at token width 512** (2026-11-20 → 21): `pretrain-full-t512` pass 2 with a cooldown from
+  step 1,500k read p̂ .833 against .796 for the pass-1 cooldown (+.037 ± .0035 paired on 1,024 molecules); the role-table
+  joint started from it ([role-table length runs](../validation/runs/role-table-length-runs.md)).
 - **Silence false bit tokens:** the learned detection gate (`ft-clean-gate`) was level on the clean re-validation, and
   P0's pool recalibration of the 64 strengths was level (p̂ +.0007 ± .0021); decoder-side gates open to full strength
   ([gate night](../validation/runs/gate-night-2026-11-09.md), [false strength](../research/encoder/false-strength.md)).
@@ -101,6 +115,11 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
 
 ## Encoder
 
+- **Differentiable kNN into `BitFusion` + cross-spectrum `OwnBitHead` on mixed `spectrum.values`** (closed 2026-11-26):
+  `encoder-screen-roles-electra-e2e-diffknn` (exact `encoder-screen-roles-electra-e2e-diag` flags, `lr=2e-4`, stopped
+  after 4 epochs) trailed reference on every epoch: `isomer_rr` ep 0–3 `.2855/.3539/.3811/.3811` vs `.2935/.3727/.3995/.4083`
+  (`-.0272` at ep 3, flat from ep 2), `rare_recall` `.3259` vs `.3328`, `bit_recall` `.5773` vs `.5833`, and `timsTOF`
+  retrieval `4.0045` vs `3.9893` (only `formula_top1` rose `.8969` vs `.8882`). Reverted `encoder.py` and `memory.py`.
 - **Encoder pretraining on GeMS:** built as stage 1 (GeMS-A, replaced-peak ELECTRA with the clean donor draw;
   [run log](../validation/runs/encoder-pretraining.md), [objectives](../research/encoder/pretraining-objectives.md)).
 - **Simulated spectra for the encoder:** the simulated-fragment stage on unmeasured pool structures; gains on the
@@ -126,7 +145,7 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
   `trainer.encoder_learning_rate`. The last copies are `outputs/training/pretrain-5m-rewire/code/` for `src` and
   `outputs/backup-2026-11-05-before-refactor/scripts/` for the scripts.
 - **Second fingerprint predictor:** built as the fine-tuned MIST, blended .5 with the encoder's bits in retrieval, the
-  scorer and the decoder since submission 19 ([MIST fine-tune](../validation/runs/mist-finetune.md)).
+  scorer and the decoder since submission 19 ([MIST fine-tune](../validation/runs/mist-finetune/INDEX.md)).
 - **Separate identity head (E2, 2026-11-17):** class-1 embedding gain (332 held-out hit@1 .512 → .533) and a
   fingerprint tie, but its joint model lost de novo (p̂ .141 → .117, formula top-1 .917 → .785)
   ([overnight 2026-11-17](../validation/runs/overnight-2026-11-17.md)).
@@ -151,12 +170,12 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
   ([gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)). The no-de-novo read is
   still open in the backlog.
 - **Class 1 proxy** (hold out spectra of structures kept in training through another library): superseded by the
-  [timsTOF evaluation set](../research/evaluation/timstof-eval-set.md), whose cross-instrument spike-ins are class 1
+  [timsTOF evaluation set](../research/evaluation/timstof-eval-set/INDEX.md), whose cross-instrument spike-ins are class 1
   at test conditions.
 - **Submission automation:** submissions run through the Kaggle Inference session with a staging folder, upload
   script and log per submission ([data registry](../data/registry.md)).
 - **Prediction script hygiene:** `predict.py` now seeds torch (`inference/pipeline.py`), and submissions 1-10 ran it
-  on the Kaggle T4 ([submissions](../research/evaluation/timstof-eval-set.md)).
+  on the Kaggle T4 ([submissions](../research/evaluation/timstof-eval-set/INDEX.md)).
 - **Refactor of 2026-11-05:** the SAFE, pointer and DreaMS removals above, plus the frozen kNN mode, with every config
   field, script and branch that only they used; duplicated training, data and inference code was merged
   (`training/losses.py`, `training/runs.py`), and maintained Python went from 7,621 to 6,212 lines. On CPU, in eager

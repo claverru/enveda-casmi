@@ -1,6 +1,6 @@
 # Data per training, 2026-11-20
 
-> Superseded by the decided spec [data splits](../../ongoing/data-splits.md) (2026-11-20); kept as background.
+> Superseded by the decided spec [data splits](../../data/data-splits.md) (2026-11-20); kept as background.
 
 Which data each training uses, holds out and reads on, and whether it goes K-fold later, under the
 [split refactor](2026-11-20-split-refactor.md) with Multiplex in. Read-only: docs and code; nothing run, no parquet

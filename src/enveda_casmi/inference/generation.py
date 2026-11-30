@@ -3,24 +3,19 @@ import os
 from dataclasses import dataclass
 from functools import cache, partial
 from multiprocessing.pool import Pool
-from pathlib import Path
 
 import numpy as np
 import torch
 from rdkit import Chem
 
 from enveda_casmi.chemistry import (
-    ELEMENT_IDS,
     canonical_molecule,
     formula_counts,
-    graph_hydrogens,
-    graph_of,
     molecule_from_graph,
     molecule_key,
     packed_fingerprint,
 )
 from enveda_casmi.config import ExperimentConfig, FingerprintConfig
-from enveda_casmi.data.dataset import pad_graphs
 from enveda_casmi.formulas import (
     EXACT_MASSES,
     candidate_formulas,
@@ -29,7 +24,7 @@ from enveda_casmi.formulas import (
 )
 from enveda_casmi.inference.constraints import solve_bonds
 from enveda_casmi.inference.plausibility import implausible
-from enveda_casmi.modeling.frigid import FrigidDecoder
+from enveda_casmi.modeling.formula_chain import mass_log_prob_np
 from enveda_casmi.modeling.graph import CrossCondition
 from enveda_casmi.modeling.model import MoleculeModel
 from enveda_casmi.modeling.tokens import SpectrumTokens
@@ -37,9 +32,7 @@ from enveda_casmi.modeling.tokens import SpectrumTokens
 FALLBACK_SMILES = "C"
 VOTE_WEIGHT = 2.0
 VOTE_FLOOR = 1e-3
-MASS_ERROR_PPM = 2.0
-FRIGID_THRESHOLD = 0.187
-WORKERS = min(16, os.cpu_count())
+WORKERS = min(8, os.cpu_count())
 FULL_BATCH_ATOMS = 60
 
 
@@ -220,6 +213,10 @@ class GraphReader:
         self.reads.clear()
         self.checked = 0
 
+    def results(self) -> list[Generation]:
+        self.drain()
+        return [collector.result() for collector in self.collectors]
+
     def lookup(self, smiles: str) -> tuple[str, np.ndarray] | None:
         job, position = self.described[smiles]
         return job.get()[position]
@@ -246,7 +243,7 @@ def ranked_formulas(
     formulas = candidate_formulas(mass, tolerance_ppm)
     scores = formula_scores(formulas, mean, log_variance)
     errors = (formulas @ EXACT_MASSES - mass) / mass * 1e6
-    scores = scores - 0.5 * (errors / MASS_ERROR_PPM) ** 2
+    scores = scores + mass_log_prob_np(errors)
     if votes is not None:
         scores = scores + VOTE_WEIGHT * np.log(
             vote_shares(formulas, *votes) + VOTE_FLOOR
@@ -303,10 +300,10 @@ def denoise_bonds(
             atoms, bonds, hydrogens, time, formulas, condition, mask
         )
         clean = logits.float().softmax(-1)
-        bonds = diffusion.previous(bonds, clean, step, mask)
-        hydrogens = diffusion.previous_hydrogens(
-            hydrogens, hydrogen_logits.float().softmax(-1), atoms, step, mask
-        )
+        if step > 1:
+            bonds, hydrogens = diffusion.step_previous(
+                bonds, clean, hydrogens, hydrogen_logits, atoms, step, mask
+            )
     return solve_bonds(clean, hydrogen_logits, atoms, mask, formulas[:, 0].long())
 
 
@@ -351,124 +348,6 @@ def sample_graphs(
     collect_graphs(collectors, owners, formulas, atoms, mask, bonds, "graph")
 
 
-def draft_tensors(
-    drafts: list[Chem.Mol], config: ExperimentConfig, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    graphs = []
-    for draft in drafts:
-        elements, edges = graph_of(draft, config.graph)
-        graphs.append(
-            (
-                np.frombuffer(elements, dtype=np.uint8),
-                np.frombuffer(edges, dtype=np.uint8).reshape(-1, 3),
-            )
-        )
-    atoms, mask, bonds = pad_graphs(graphs)
-    return (
-        torch.from_numpy(atoms).to(device),
-        torch.from_numpy(mask).to(device),
-        torch.from_numpy(bonds).to(device),
-    )
-
-
-def refinable(
-    draft: Chem.Mol | None, formula: np.ndarray, config: ExperimentConfig
-) -> bool:
-    if draft is None or graph_of(draft, config.graph) is None:
-        return False
-    return bool((formula_counts(draft)[1:] == formula[1:]).all())
-
-
-def refine_drafts(
-    model: MoleculeModel,
-    tokens: SpectrumTokens,
-    collectors: list[Collector],
-    owners: np.ndarray,
-    formulas: np.ndarray,
-    drafts: list[Chem.Mol | None],
-    config: ExperimentConfig,
-) -> None:
-    kept = [
-        row
-        for row, draft in enumerate(drafts)
-        if refinable(draft, formulas[row], config)
-    ]
-    if not kept:
-        return
-    device = tokens.values.device
-    formulas = formulas[kept]
-    owners = owners[kept]
-    atoms, mask, clean = draft_tensors([drafts[row] for row in kept], config, device)
-    start = config.generation.refine_start
-    steps = torch.full((len(kept),), start, device=device)
-    totals = [formula_counts(drafts[row])[0] for row in kept]
-    hydrogens = graph_hydrogens(
-        atoms.cpu().numpy(), clean.cpu().numpy(), mask.cpu().numpy(), totals
-    )
-    hydrogens = torch.from_numpy(hydrogens).to(device)
-    bonds = denoise_bonds(
-        model,
-        model.denoiser.prepare(tokens.select(torch.from_numpy(owners).to(device))),
-        atoms,
-        mask,
-        torch.from_numpy(formulas.astype(np.float32)).to(device),
-        model.diffusion.noise(clean, steps, mask),
-        model.diffusion.noise_hydrogens(hydrogens, atoms, steps, mask),
-        start,
-    )
-    collect_graphs(collectors, owners, formulas, atoms, mask, bonds, "repair")
-
-
-def frigid_molecule(smiles: str) -> Chem.Mol | None:
-    molecule = Chem.MolFromSmiles(smiles)
-    if molecule is None:
-        return None
-    molecule = Chem.RemoveHs(molecule)
-    for atom in molecule.GetAtoms():
-        if atom.GetSymbol() not in ELEMENT_IDS or atom.GetFormalCharge():
-            return None
-    return molecule
-
-
-@cache
-def frigid_decoder(
-    checkpoint: Path, tokenizer: Path, lengths: Path, device: str
-) -> FrigidDecoder:
-    return FrigidDecoder(checkpoint, tokenizer, lengths, device)
-
-
-def sample_frigid(
-    model: MoleculeModel,
-    tokens: SpectrumTokens,
-    collectors: list[Collector],
-    owners: np.ndarray,
-    formulas: np.ndarray,
-    config: ExperimentConfig,
-) -> None:
-    paths = config.paths
-    device = tokens.values.device
-    decoder = frigid_decoder(
-        paths.frigid_checkpoint,
-        paths.frigid_tokenizer,
-        paths.frigid_lengths,
-        str(device),
-    )
-    bits = model.predict_fingerprint(tokens).float().sigmoid() > FRIGID_THRESHOLD
-    owned = torch.from_numpy(owners).to(device)
-    smiles = decoder.sample(
-        bits[owned],
-        torch.from_numpy(formulas.astype(np.int64)),
-        1,
-        batch_size=config.generation.sample_batch,
-    )
-    drafts = []
-    for owner, formula, rows in zip(owners, formulas, smiles, strict=True):
-        draft = frigid_molecule(rows[0]) if rows else None
-        collectors[owner].add_molecule(draft, formula, "frigid")
-        drafts.append(draft)
-    refine_drafts(model, tokens, collectors, owners, formulas, drafts, config)
-
-
 def sample_chunks(sizes: np.ndarray, batch: int) -> list[slice]:
     budget = batch * FULL_BATCH_ATOMS**2
     chunks = []
@@ -491,24 +370,17 @@ def generate(
     random: np.random.Generator,
     votes: list[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> list[Generation]:
+    from enveda_casmi.modular.formulas import formula_state
+
     settings = config.generation
-    means, log_variances = model.predict_formula(tokens)
-    means = means.float().cpu().numpy()
-    log_variances = log_variances.float().cpu().numpy()
+    state = formula_state(model, tokens.spectrum, settings.mass_tolerance_ppm)
     collectors = []
-    ranked = []
     drawn = []
     owners = []
-    for index, mass in enumerate(masses):
-        formulas, scores = ranked_formulas(
-            means[index],
-            log_variances[index],
-            mass,
-            settings.mass_tolerance_ppm,
-            None if votes is None else votes[index],
-        )
+    for index, (formulas, scores) in enumerate(
+        state.ranked(torch.tensor(masses, dtype=torch.float64), votes)
+    ):
         collectors.append(Collector(formulas, config))
-        ranked.append((formulas, scores))
         if len(formulas):
             drawn.append(
                 draw_formulas(
@@ -528,32 +400,7 @@ def generate(
             owned = all_owners[chosen]
             sample_graphs(model, tokens, reader.recorders, owned, part)
             reader.submit()
-    reader.drain()
-    if settings.frigid_samples:
-        draws = [
-            (
-                index,
-                draw_formulas(
-                    formulas,
-                    scores,
-                    settings.frigid_samples,
-                    settings.formula_temperature,
-                    random,
-                ),
-            )
-            for index, (formulas, scores) in enumerate(ranked)
-            if len(formulas)
-        ]
-        if draws:
-            sample_frigid(
-                model,
-                tokens,
-                collectors,
-                np.concatenate([np.full(len(part), index) for index, part in draws]),
-                np.concatenate([part for _, part in draws]),
-                config,
-            )
-    return [collector.result() for collector in collectors]
+    return reader.results()
 
 
 def rank_by_count(candidates: list[Candidate], guesses: int) -> list[Candidate]:

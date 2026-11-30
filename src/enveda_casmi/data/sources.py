@@ -24,9 +24,7 @@ def pubchem_batches(config: ExperimentConfig) -> Iterator[pl.Series]:
     wanted = min(config.pretraining.pubchem_molecules, total)
     random = np.random.default_rng(config.seed)
     chosen = np.zeros(total, dtype=bool)
-    order = random.choice(total, total, replace=False, shuffle=False)
-    chosen[order[total - wanted :]] = True
-    del order
+    chosen[random.choice(total, wanted, replace=False, shuffle=False)] = True
     batch = []
     with gzip.open(config.paths.pubchem, "rt") as lines:
         for index, line in enumerate(lines):

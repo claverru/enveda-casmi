@@ -6,8 +6,7 @@ import polars as pl
 import torch
 
 from enveda_casmi.crossencoder.store import POLARITIES, ROLL_SIMILARITY
-from enveda_casmi.data.spectra import spectrum_features
-from enveda_casmi.inference.analogues import POSITIVE
+from enveda_casmi.data.spectra import spectrum_features, spectrum_polarity
 from enveda_casmi.inference.retrieval import SpectralIndex, window
 from enveda_casmi.modeling.memory import (
     EXCLUDED_SCORE,
@@ -21,7 +20,6 @@ from enveda_casmi.training.lightning import labelled_spectra
 LOOSE_PEAKS = 5
 LOOSE_DIGITS = 2
 ROLL_ROUNDS = 200
-POSITIVE_IDS = np.flatnonzero(POSITIVE).tolist()
 BANNED = "banned.npz"
 FIRST_MOLECULE_ID = -3
 
@@ -58,16 +56,45 @@ def query_rows(directory: Path) -> dict[str, np.ndarray]:
     }
 
 
+def _with_polarity(config, frame: pl.DataFrame) -> pl.DataFrame:
+    train_path = config.raw_dir / "train.parquet"
+    modes = None
+    if (
+        frame.height
+        and train_path.exists()
+        and "ionization_mode" in pl.read_parquet_schema(train_path)
+    ):
+        modes = (
+            pl.scan_parquet(train_path)
+            .select("ionization_mode")
+            .collect()["ionization_mode"]
+            .gather(frame["row"])
+        )
+    positive = spectrum_polarity(frame["adduct_id"].to_numpy(), modes)
+    return frame.with_columns(positive=pl.Series(positive))
+
+
 def banked_spectra(config, bank: np.ndarray, structures: pl.Series) -> pl.DataFrame:
-    return (
+    frame = (
         labelled_spectra(config)
         .filter(
             pl.col("row").is_in(bank.tolist()),
             pl.col("structure").is_in(structures.implode()),
         )
-        .with_columns(positive=pl.col("adduct_id").is_in(POSITIVE_IDS))
         .sort("row")
     )
+    return _with_polarity(config, frame)
+
+
+def ban_pool(
+    config, banked: pl.DataFrame, queries: dict[str, np.ndarray]
+) -> pl.DataFrame:
+    rows = np.unique(np.concatenate(list(queries.values())))
+    extra = _with_polarity(
+        config,
+        labelled_spectra(config).filter(pl.col("row").is_in(rows.tolist())),
+    )
+    return pl.concat([banked, extra]).unique("row").sort("row")
 
 
 def loose_keys(arrays, positions: np.ndarray, rows: np.ndarray) -> list[str]:
@@ -86,14 +113,15 @@ def loose_keys(arrays, positions: np.ndarray, rows: np.ndarray) -> list[str]:
 
 def banned_rows(
     banked: pl.DataFrame,
+    pool: pl.DataFrame,
     arrays,
     molecules: pl.DataFrame,
     queries: dict[str, np.ndarray],
 ) -> list[np.ndarray]:
     keys = dict(
         zip(
-            banked["row"].to_list(),
-            loose_keys(arrays, np.arange(banked.height), banked["row"].to_numpy()),
+            pool["row"].to_list(),
+            loose_keys(arrays, np.arange(pool.height), pool["row"].to_numpy()),
             strict=True,
         )
     )
@@ -185,17 +213,6 @@ class Exclusion:
         finally:
             del memory.search
 
-    @contextmanager
-    def installed_on_class(self, memory_class):
-        original = memory_class.search
-        memory_class.search = lambda memory, queries, structures: masked_search(
-            memory, queries, structures, self.rows(structures)
-        )
-        try:
-            yield
-        finally:
-            memory_class.search = original
-
 
 class ExcludingSpectralIndex(SpectralIndex):
     @torch.inference_mode()
@@ -222,6 +239,9 @@ class ExcludingSpectralIndex(SpectralIndex):
             )
             rows = self.rows[self.starts[structures][segment] + offsets]
             own = queries[molecules == index]
+            if len(own) == 0:
+                found.append(([], []))
+                continue
             scores = (own @ self.embeddings[rows].float().T).max(dim=0).values
             gone = torch.from_numpy(banned[index]).to(device)
             scores = scores.masked_fill(torch.isin(rows, gone), -torch.inf)

@@ -1,0 +1,280 @@
+--- a/scripts/adhoc/sample_crossencoder_novo.py
++++ b/scripts/adhoc/sample_crossencoder_novo.py
+@@ -123,6 +123,7 @@
+         target = pack_directory(self.output, self.pack)
+         shards = target / "novo-shards" / f"{self.world}-{self.split}"
+         shards.mkdir(parents=True, exist_ok=True)
++        joint.model.denoiser.fuse_edges()
+         compile_denoiser(joint.model)
+         seed = joint_config.seed
+         guesses = joint_config.generation.guesses
+--- a/src/enveda_casmi/modeling/graph.py
++++ b/src/enveda_casmi/modeling/graph.py
+@@ -19,6 +19,7 @@
+ from enveda_casmi.modeling.attention import (
+     DepthMixer,
+     attend,
++    fused_kernels,
+     projected_heads,
+     projection_weights,
+ )
+@@ -41,6 +42,8 @@
+ FRAGMENT_SCALE = 3.0
+ CAPACITY_SCALE = 4.0
+ NO_VALENCE = 99
++EDGE_BLOCK_PAIRS = 32
++EDGE_BLOCK_CHANNELS = 128
+ 
+ 
+ def encode_time(time: torch.Tensor) -> torch.Tensor:
+@@ -269,6 +272,177 @@
+     )
+ 
+ 
++@triton.jit
++def _projected_edge_attn_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    e_ptr,
++    wm_ptr,
++    bm_ptr,
++    wa_ptr,
++    ba_ptr,
++    wo_ptr,
++    scale_ptr,
++    shift_ptr,
++    mask_ptr,
++    out_e_ptr,
++    out_n_ptr,
++    size,
++    dim: tl.constexpr,
++    edge_dim: tl.constexpr,
++    inv_sqrt_hd: tl.constexpr,
++    masked_val: tl.constexpr,
++    block_j: tl.constexpr,
++    block_d: tl.constexpr,
++):
++    row = tl.program_id(0)
++    b = row // size
++    lane = tl.arange(0, block_j)
++    depth = tl.arange(0, block_d)
++    channel = tl.arange(0, edge_dim)
++    mi = tl.load(mask_ptr + row).to(tl.int1)
++    for start in range(0, dim, block_d):
++        d = start + depth
++        d_mask = d < dim
++        q = (
++            tl.load(q_ptr + row * dim + d, mask=d_mask, other=0.0).to(tl.float32)
++            * inv_sqrt_hd
++        )
++        sc = (
++            tl.load(scale_ptr + b * dim + d, mask=d_mask, other=0.0).to(tl.float32)
++            + 1.0
++        )
++        sh = tl.load(shift_ptr + b * dim + d, mask=d_mask, other=0.0).to(tl.float32)
++        bm = tl.load(bm_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
++        ba = tl.load(ba_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
++        wm = tl.load(
++            wm_ptr + channel[:, None] * dim + d[None, :],
++            mask=d_mask[None, :],
++            other=0.0,
++        )
++        wa = tl.load(
++            wa_ptr + channel[:, None] * dim + d[None, :],
++            mask=d_mask[None, :],
++            other=0.0,
++        )
++        wo = tl.load(
++            wo_ptr + d[:, None] * edge_dim + channel[None, :],
++            mask=d_mask[:, None],
++            other=0.0,
++        )
++        m_max = tl.full([block_d], -1e9, dtype=tl.float32)
++        l_sum = tl.zeros([block_d], dtype=tl.float32)
++        acc = tl.zeros([block_d], dtype=tl.float32)
++        for first in range(0, size, block_j):
++            j = first + lane
++            j_mask = j < size
++            mj = tl.load(mask_ptr + b * size + j, mask=j_mask, other=0).to(tl.int1)
++            pair = (mi & mj)[:, None]
++            cell = (row * size + j)[:, None] * edge_dim + channel[None, :]
++            node = (b * size + j)[:, None] * dim + d[None, :]
++            node_mask = j_mask[:, None] & d_mask[None, :]
++            e = tl.load(e_ptr + cell, mask=j_mask[:, None], other=0.0).to(
++                q_ptr.dtype.element_ty
++            )
++            k = tl.load(k_ptr + node, mask=node_mask, other=0.0).to(tl.float32)
++            v = tl.load(v_ptr + node, mask=node_mask, other=0.0).to(tl.float32)
++            m = tl.where(pair, tl.dot(e, wm) + bm[None, :], 0.0)
++            a = tl.where(pair, tl.dot(e, wa) + ba[None, :], 0.0)
++            s = (q[None, :] * k) * (m + 1.0) + a
++            ne = (sh[None, :] + sc[None, :] * s).to(q_ptr.dtype.element_ty)
++            partial = tl.load(out_e_ptr + cell, mask=j_mask[:, None], other=0.0)
++            tl.store(out_e_ptr + cell, partial + tl.dot(ne, wo), mask=j_mask[:, None])
++            s_m = tl.where(mj[:, None], s, masked_val)
++            s_m = tl.where(j_mask[:, None], s_m, -1e9)
++            new_max = tl.maximum(m_max, tl.max(s_m, axis=0))
++            alpha = tl.exp(m_max - new_max)
++            p = tl.exp(s_m - new_max[None, :])
++            l_sum = l_sum * alpha + tl.sum(p, axis=0)
++            acc = acc * alpha + tl.sum(p * v, axis=0)
++            m_max = new_max
++        tl.store(
++            out_n_ptr + row * dim + d,
++            (acc / l_sum).to(out_n_ptr.dtype.element_ty),
++            mask=d_mask,
++        )
++
++
++@torch.library.custom_op("enveda::projected_edge_attn", mutates_args=())
++def projected_edge_attn(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    edges: torch.Tensor,
++    multiply_weight: torch.Tensor,
++    multiply_bias: torch.Tensor,
++    add_weight: torch.Tensor,
++    add_bias: torch.Tensor,
++    out_weight: torch.Tensor,
++    out_bias: torch.Tensor,
++    scale: torch.Tensor,
++    shift: torch.Tensor,
++    mask: torch.Tensor,
++    head_dim: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    batch_size, size, dim = q.shape
++    out_e = out_bias.float().repeat(batch_size, size, size, 1)
++    out_n = torch.empty((batch_size, size, dim), device=q.device, dtype=q.dtype)
++    _projected_edge_attn_kernel[(batch_size * size,)](
++        q.contiguous(),
++        k.contiguous(),
++        v.contiguous(),
++        edges.contiguous(),
++        multiply_weight.T.contiguous(),
++        multiply_bias.contiguous(),
++        add_weight.T.contiguous(),
++        add_bias.contiguous(),
++        out_weight.T.contiguous(),
++        scale.contiguous(),
++        shift.contiguous(),
++        mask.to(torch.uint8).contiguous(),
++        out_e,
++        out_n,
++        size,
++        dim,
++        out_bias.shape[0],
++        1.0 / math.sqrt(head_dim),
++        float(MASKED_SCORE),
++        block_j=EDGE_BLOCK_PAIRS,
++        block_d=EDGE_BLOCK_CHANNELS,
++        num_warps=4,
++    )
++    return out_e, out_n
++
++
++@projected_edge_attn.register_fake
++def projected_edge_shapes(
++    q,
++    k,
++    v,
++    edges,
++    multiply_weight,
++    multiply_bias,
++    add_weight,
++    add_bias,
++    out_weight,
++    out_bias,
++    scale,
++    shift,
++    mask,
++    head_dim,
++):
++    batch_size, size, dim = q.shape
++    return (
++        torch.empty(
++            (batch_size, size, size, out_bias.shape[0]),
++            device=q.device,
++            dtype=torch.float32,
++        ),
++        torch.empty((batch_size, size, dim), device=q.device, dtype=q.dtype),
++    )
++
++
+ def summarise(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+     dims = tuple(range(1, values.dim() - 1))
+     total = (values * mask).sum(dim=dims)
+@@ -346,6 +520,7 @@
+         self.edge_feed_norm = nn.LayerNorm(edge_dim)
+         self.global_feed_norm = nn.LayerNorm(dim)
+         self.dropout = nn.Dropout(dropout)
++        self.fused_edges = False
+ 
+     def split(self, values: torch.Tensor) -> torch.Tensor:
+         return values.view(*values.shape[:2], self.heads, self.head_dim)
+@@ -370,21 +545,40 @@
+             and q_proj.dtype in (torch.float16, torch.bfloat16)
+         ):
+             dtype = q_proj.dtype
+-            new_edges, attended = fused_edge_attn(
+-                q_proj,
+-                k_proj.to(dtype),
+-                v_proj.to(dtype),
+-                self.edge_multiply(edges).to(dtype),
+-                self.edge_add(edges).to(dtype),
+-                self.global_edge_multiply(globals_).to(dtype),
+-                self.global_edge_add(globals_).to(dtype),
+-                mask,
+-                self.head_dim,
+-            )
++            if self.fused_edges:
++                projected, attended = projected_edge_attn(
++                    q_proj,
++                    k_proj.to(dtype),
++                    v_proj.to(dtype),
++                    edges,
++                    self.edge_multiply.weight.to(dtype),
++                    self.edge_multiply.bias.to(dtype),
++                    self.edge_add.weight.to(dtype),
++                    self.edge_add.bias.to(dtype),
++                    self.edge_out.weight.to(dtype),
++                    self.edge_out.bias.to(dtype),
++                    self.global_edge_multiply(globals_).to(dtype),
++                    self.global_edge_add(globals_).to(dtype),
++                    mask,
++                    self.head_dim,
++                )
++            else:
++                new_edges, attended = fused_edge_attn(
++                    q_proj,
++                    k_proj.to(dtype),
++                    v_proj.to(dtype),
++                    self.edge_multiply(edges).to(dtype),
++                    self.edge_add(edges).to(dtype),
++                    self.global_edge_multiply(globals_).to(dtype),
++                    self.global_edge_add(globals_).to(dtype),
++                    mask,
++                    self.head_dim,
++                )
++                projected = self.edge_out(new_edges)
+             ends = self.endpoint_sum(nodes)
+             products = self.endpoint_product(nodes)
+             new_edges = (
+-                self.edge_out(new_edges)
++                projected
+                 + ends.unsqueeze(1)
+                 + ends.unsqueeze(2)
+                 + products.unsqueeze(1) * products.unsqueeze(2)
+@@ -522,6 +716,11 @@
+             "maxima", torch.from_numpy(MAX_VALENCES).long(), persistent=False
+         )
+ 
++    def fuse_edges(self) -> None:
++        fused = fused_kernels(self.atom.weight.device)
++        for layer in self.layers:
++            layer.fused_edges = fused
++
+     def prepare(self, tokens: SpectrumTokens) -> CrossCondition:
+         projected = [layer.project(tokens) for layer in self.layers]
+         return CrossCondition(

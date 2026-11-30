@@ -11,28 +11,63 @@ from torch.utils.checkpoint import checkpoint
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import load_bond_marginals
 from enveda_casmi.mist.model import Mist
-from enveda_casmi.modeling.encoder import PRIOR_RANGE
 from enveda_casmi.modeling.memory import STRUCTURE_BUFFERS
-from enveda_casmi.modeling.model import LOG_VARIANCE_RANGE, MoleculeModel
+from enveda_casmi.modeling.model import MoleculeModel
 from enveda_casmi.modeling.tokens import SpectrumTokens
 from enveda_casmi.modular.fingerprints import FRAGMENT_SPECTRA
-from enveda_casmi.modular.formulas import candidate_scores
+from enveda_casmi.modular.formulas import FormulaState, formula_state
 from enveda_casmi.provenance import MANIFEST, sha256_file
 from enveda_casmi.training.pretraining import DECODER_PREFIXES, bit_tokens
 
 REBUILT_BUFFERS = (*STRUCTURE_BUFFERS, "memory.embeddings")
+RETRIEVAL_OMITTED_PREFIXES = ("denoiser.", "diffusion.")
+REMOVED_CONFIG_FIELDS = {
+    "model": (
+        "bit_candidates",
+        "detector_layers",
+        "bit_queries",
+        "formula_film",
+        "bit_readout",
+    ),
+    "trainer": ("isomer_weight", "isomer_detached", "fingerprint_loss"),
+    "paths": (
+        "isomer_training",
+        "peak_targets",
+        "frigid_checkpoint",
+        "frigid_tokenizer",
+        "frigid_lengths",
+        "gems_labels",
+    ),
+    "generation": ("frigid_samples", "refine_start"),
+    "encoder_pretraining": ("formula_weight", "validate_every"),
+}
 UNCHUNKED_TOKENS = 21
 PAIR_BUDGET = 300_000
 NOVEL_DROP_RATE = 0.2
 NOVEL_INJECT_RATE = 0.25
 MEMORY_EMBEDDINGS = "memory_embeddings.npy"
 MEMORY_OWNERS = "memory_owners.npy"
+MIST_WEIGHT = 0.5
+
+
+def strip_removed_config(resolved: dict) -> dict:
+    cleaned = dict(resolved)
+    for section, names in REMOVED_CONFIG_FIELDS.items():
+        if section in cleaned and isinstance(cleaned[section], dict):
+            cleaned[section] = {
+                key: value
+                for key, value in cleaned[section].items()
+                if key not in names
+            }
+    return cleaned
 
 
 def mist_weights(path: Path) -> Mist:
     saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     device = torch.device("cpu")
-    return Mist.load(path, device) if "mist" in saved else Mist.released(path, device)
+    if "mist" in saved or "fingerprint_settings" in saved:
+        return Mist.load(path, device)
+    return Mist.released(path, device)
 
 
 def load_memory(
@@ -46,8 +81,8 @@ def load_memory(
     memory.owners.copy_(torch.from_numpy(np.load(folder / MEMORY_OWNERS)))
 
 
-def blend(bits: torch.Tensor, mist: torch.Tensor, weight: float) -> torch.Tensor:
-    return (1 - weight) * bits.float() + weight * mist.float()
+def blend(bits: torch.Tensor, mist: torch.Tensor) -> torch.Tensor:
+    return (1 - MIST_WEIGHT) * bits.float() + MIST_WEIGHT * mist.float()
 
 
 def noised_bits(
@@ -76,7 +111,6 @@ class FragmentedTokens(SpectrumTokens):
 @dataclass(frozen=True)
 class Switches:
     fragment_cap: int | None
-    mist_weight: float
     frozen_encoder: bool
     detach_encoder_bits: bool
     detach_mist: bool
@@ -93,12 +127,12 @@ class FragmentStates:
 
 @dataclass(frozen=True)
 class EncoderOutputs:
-    mean: torch.Tensor
-    log_variance: torch.Tensor
+    formula: FormulaState
     retrieval: torch.Tensor
     votes: list | None
     logits: torch.Tensor | None
     bits: torch.Tensor
+    own_logits: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -120,8 +154,10 @@ class JointModel(nn.Module):
     ):
         super().__init__()
         self.model = model
+        self.tolerance_ppm = model.tolerance_ppm
         self.fingerprint = fingerprint
         self.prior_only = prior_only
+        self.retrieval_only = False
         self.fragments = None
         if fragment_tokens:
             self.fragments = nn.Linear(
@@ -156,13 +192,43 @@ class JointModel(nn.Module):
             raise ValueError(f"unknown weights: {loaded.unexpected_keys[:5]}")
         model.diffusion.marginals.copy_(load_bond_marginals(config.pretraining_dir))
         model.encoder.memory.load_structures(config.structures_dir)
-        return cls(model, mist_weights(fingerprint), prior_only, fragment_tokens)
+        mist = mist_weights(fingerprint)
+        if config.model.cross_residuals:
+            mist = mist.with_cross_residuals()
+        return cls(model, mist, prior_only, fragment_tokens)
 
     @classmethod
     def load(
         cls, path: Path, config: ExperimentConfig, prior_only: bool
     ) -> "JointModel":
         saved = torch.load(path, map_location="cpu", weights_only=False)
+        saved_config = (saved.get("hyper_parameters") or {}).get("config") or {}
+        saved_model = saved_config.get("model") or {}
+        cross_residuals = saved_model.get("cross_residuals")
+        if cross_residuals is None:
+            cross_residuals = any(
+                name.startswith("joint.model.") and ".mixers." in name
+                for name in saved["state_dict"]
+            )
+        cross_own = saved_model.get("cross_own")
+        if cross_own is None:
+            cross_own = any(
+                ".predictor.cross_own." in name for name in saved["state_dict"]
+            )
+        if (
+            bool(cross_residuals) != config.model.cross_residuals
+            or bool(cross_own) != config.model.cross_own
+        ):
+            config = config.model_copy(
+                update={
+                    "model": config.model.model_copy(
+                        update={
+                            "cross_residuals": bool(cross_residuals),
+                            "cross_own": bool(cross_own),
+                        }
+                    )
+                }
+            )
         joint = cls(
             MoleculeModel(config),
             Mist(**saved["fingerprint_settings"]),
@@ -176,8 +242,16 @@ class JointModel(nn.Module):
             },
             strict=False,
         )
+        retrieval_only = bool(saved.get("retrieval_only", False))
+        joint.retrieval_only = retrieval_only
         missing = [
-            name for name in loaded.missing_keys if not name.endswith(REBUILT_BUFFERS)
+            name
+            for name in loaded.missing_keys
+            if not name.endswith(REBUILT_BUFFERS)
+            and not (
+                retrieval_only
+                and name.removeprefix("model.").startswith(RETRIEVAL_OMITTED_PREFIXES)
+            )
         ]
         if missing or loaded.unexpected_keys:
             raise ValueError(
@@ -186,34 +260,17 @@ class JointModel(nn.Module):
         joint.model.encoder.memory.load_structures(config.structures_dir)
         return joint
 
-    def formula(self, batch: dict, formula_only: bool = False) -> EncoderOutputs:
+    def formula(self, batch: dict) -> EncoderOutputs:
         encoder = self.model.encoder
-        tokens, padding, strengths, precursor = encoder.backbone_tokens(batch)
-        spectrum, readout = encoder.mixed_memory(
-            tokens,
-            padding,
-            strengths,
-            batch["spectrum_molecule"],
-            batch["molecules"],
-            batch["token_width"],
+        spectrum, own_logits, logits, votes, retrieval = encoder.encode_molecule(
+            batch,
+            prior_only=self.prior_only,
         )
-        mean, log_variance = self.model.formula(spectrum.summary()).chunk(2, dim=-1)
-        log_variance = log_variance.clamp(*LOG_VARIANCE_RANGE)
-        if formula_only:
-            return EncoderOutputs(mean, log_variance, None, None, None, None)
-        prior, votes, retrieval = encoder.neighbour_prior(batch, precursor)
+        state = formula_state(self.model, spectrum, self.tolerance_ppm)
         if self.prior_only:
-            return EncoderOutputs(mean, log_variance, retrieval, votes, None, prior)
-        logits = encoder.predictor.logits(
-            readout,
-            padding,
-            batch["spectrum_molecule"],
-            torch.logit(prior.clamp(*PRIOR_RANGE)),
-            batch["peak_tokens"],
-            spectrum,
-        )
+            return EncoderOutputs(state, retrieval, votes, None, logits)
         return EncoderOutputs(
-            mean, log_variance, retrieval, votes, logits, logits.float().sigmoid()
+            state, retrieval, votes, logits, logits.float().sigmoid(), own_logits
         )
 
     def candidate_fingerprints(
@@ -244,17 +301,10 @@ class JointModel(nn.Module):
     def forward(self, batch: dict, switches: Switches) -> JointOutputs:
         fragment_cap = switches.fragment_cap
         with torch.no_grad() if switches.frozen_encoder else nullcontext():
-            encoded = self.formula(
-                batch, switches.frozen_encoder and switches.mist_weight == 1
+            encoded = self.formula(batch)
+            scores = encoded.formula.scores(
+                batch["candidates"], batch["candidate_valid"], batch["neutral_masses"]
             )
-        valid = batch["candidate_valid"]
-        scores = candidate_scores(
-            batch["candidates"],
-            valid,
-            encoded.mean,
-            encoded.log_variance,
-            batch["neutral_masses"],
-        )
         weights = scores.softmax(dim=1)
         tokens, intensities = batch["mist_tokens"], batch["mist_intensities"]
         adducts = batch["mist_adducts"]
@@ -284,16 +334,8 @@ class JointModel(nn.Module):
             mixed = mixed.detach()
             if fragments is not None:
                 fragments = replace(fragments, states=fragments.states.detach())
-        if encoded.bits is None:
-            return JointOutputs(encoded, weights, truth, mixed, fragments)
         bits = encoded.bits.detach() if switches.detach_encoder_bits else encoded.bits
-        return JointOutputs(
-            encoded,
-            weights,
-            truth,
-            blend(bits, mixed, switches.mist_weight),
-            fragments,
-        )
+        return JointOutputs(encoded, weights, truth, blend(bits, mixed), fragments)
 
     def fragment_pass(self, batch: dict) -> tuple[list, FragmentStates]:
         tokens, intensities = batch["mist_tokens"], batch["mist_intensities"]

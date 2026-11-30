@@ -1,6 +1,7 @@
 import html
 import io
 import json
+import re
 import socket
 import threading
 import time
@@ -24,6 +25,7 @@ LEDGER = Path("docs/validation/submissions.yaml")
 REFRESH_SECONDS = 300
 RETRY_SECONDS = 60
 MATCH_SECONDS = 30
+NOTEBOOKS = 5
 PLOTLY = "https://cdnjs.cloudflare.com/ajax/libs/plotly.js/3.0.1/plotly.min.js"
 TEMPLATE = Path(__file__).with_name("dashboard.html")
 
@@ -53,20 +55,30 @@ class DashboardCLI(CLISettings):
         api.authenticate()
         page = Page(api, self.output)
         page.get()
+        threading.Thread(target=page.poll, daemon=True).start()
         servers = [serve(host, self.port, page) for host in self.hosts]
         for server in servers[1:]:
             threading.Thread(target=server.serve_forever, daemon=True).start()
         for host in self.hosts:
-            print(f"http://{f'[{host}]' if ':' in host else host}:{self.port}/", flush=True)
+            print(
+                f"http://{f'[{host}]' if ':' in host else host}:{self.port}/",
+                flush=True,
+            )
         servers[0].serve_forever()
 
 
 def stamp(value) -> str:
-    return value.strftime("%Y-%m-%d %H:%M:%S") if isinstance(value, datetime) else str(value)[:19]
+    return (
+        value.strftime("%Y-%m-%d %H:%M:%S")
+        if isinstance(value, datetime)
+        else str(value)[:19]
+    )
 
 
 def clock_gap(ledger: str, kaggle: str) -> float | None:
-    seconds = (datetime.fromisoformat(ledger) - datetime.fromisoformat(kaggle)).total_seconds()
+    seconds = (
+        datetime.fromisoformat(ledger) - datetime.fromisoformat(kaggle)
+    ).total_seconds()
     hours = round(seconds / 3600)
     gap = abs(seconds - hours * 3600)
     return gap if abs(hours) <= 2 and gap <= MATCH_SECONDS else None
@@ -80,17 +92,27 @@ def kaggle_state(api) -> tuple[list[dict], dict]:
             "score": float(item.public_score) if item.public_score else None,
             "description": item.description,
             "error": item.error_description or "",
+            "ref": str(item.ref),
         }
         for item in api.competition_submissions(COMPETITION, page_size=100)
     ]
     with TemporaryDirectory() as folder:
         api.competition_leaderboard_download(COMPETITION, folder, quiet=True)
         archive = zipfile.ZipFile(next(Path(folder).glob("*.zip")))
-        board = pl.read_csv(io.BytesIO(archive.read(archive.namelist()[0])), encoding="utf8-lossy")
+        board = pl.read_csv(
+            io.BytesIO(archive.read(archive.namelist()[0])), encoding="utf8-lossy"
+        )
     board = board.rename({name: name.lstrip("\ufeff") for name in board.columns})
     board = board.filter(pl.col("Rank") > 0).sort("Rank")
+    try:
+        notebook = best_notebook(api)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        traceback.print_exc()
+        notebook = None
     user = api.get_config_value(api.CONFIG_NAME_USER)
-    ours = board.filter(pl.col("TeamMemberUserNames").str.split(",").list.contains(user))
+    ours = board.filter(
+        pl.col("TeamMemberUserNames").str.split(",").list.contains(user)
+    )
     return submissions, {
         "scores": board["Score"].to_list(),
         "teams": board.height,
@@ -99,12 +121,78 @@ def kaggle_state(api) -> tuple[list[dict], dict]:
         "median": board["Score"].median(),
         "rank": ours["Rank"][0] if ours.height else None,
         "ours": ours["Score"][0] if ours.height else None,
+        "notebook": notebook,
     }
 
 
-def payload(api) -> dict:
+def best_notebook(api) -> dict | None:
+    from kagglesdk.search.types.search_api_service import (
+        ListEntitiesFilters,
+        ListEntitiesRequest,
+    )
+    from kagglesdk.search.types.search_enums import DocumentType
+
+    found = []
+    with api.build_kaggle_client() as client:
+        for kernel in api.kernels_list(
+            competition=COMPETITION, sort_by="scoreDescending", page_size=NOTEBOOKS
+        ):
+            owner = kernel.ref.split("/")[0]
+            filters = ListEntitiesFilters()
+            filters.query = kernel.title
+            filters.document_types = [DocumentType.KERNEL]
+            request = ListEntitiesRequest()
+            request.filters = filters
+            request.page_size = 20
+            for document in client.search.search_api_client.list_entities(
+                request
+            ).documents:
+                if (
+                    document.title == kernel.title
+                    and document.owner_user
+                    and document.owner_user.user_name == owner
+                ):
+                    score = document.kernel_document.best_public_score
+                    if score is not None:
+                        found.append(
+                            {"score": score, "title": kernel.title, "ref": kernel.ref}
+                        )
+                    break
+    return max(found, key=lambda item: item["score"], default=None)
+
+
+def track(submissions: list[dict], path: Path) -> dict:
+    state = (
+        json.loads(path.read_text())
+        if path.exists()
+        else {"polled": None, "pending": [], "minutes": {}}
+    )
+    now = datetime.now(UTC).replace(tzinfo=None)
+    late = (
+        state["polled"] is None
+        or (now - datetime.fromisoformat(state["polled"])).total_seconds()
+        > 2 * REFRESH_SECONDS
+    )
+    pending = set(state["pending"])
+    for item in submissions:
+        if item["status"] == "pending":
+            pending.add(item["ref"])
+        elif item["ref"] in pending:
+            pending.discard(item["ref"])
+            minutes = (
+                now - datetime.fromisoformat(item["submitted"])
+            ).total_seconds() / 60
+            state["minutes"][item["ref"]] = [round(minutes), late]
+    state |= {"polled": now.isoformat(timespec="seconds"), "pending": sorted(pending)}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=1))
+    return state["minutes"]
+
+
+def payload(api, timings: Path) -> dict:
     ledger = yaml.safe_load(LEDGER.read_text(encoding="utf-8"))
     submissions, board = kaggle_state(api)
+    measured = track(submissions, timings)
     for entry in ledger:
         entry["submitted"] = stamp(entry["submitted"])
     pairs = sorted(
@@ -118,14 +206,43 @@ def payload(api) -> dict:
         if i not in matched and j not in matched.values():
             matched[i] = j
     entries = [
-        {**entry, **(submissions[matched[i]] if i in matched else {"status": "missing", "score": None})}
+        {
+            **entry,
+            **(
+                submissions[matched[i]]
+                if i in matched
+                else {"status": "missing", "score": None}
+            ),
+        }
         for i, entry in enumerate(ledger)
     ]
-    entries += [
-        {"number": None, "kind": "unannotated", "title": "Not in the ledger", "adds": item["description"], **item}
-        for j, item in enumerate(submissions)
-        if j not in matched.values()
-    ]
+    number = max(
+        (entry["number"] for entry in ledger if entry.get("number") is not None),
+        default=0,
+    )
+    for j, item in sorted(
+        enumerate(submissions), key=lambda pair: pair[1]["submitted"]
+    ):
+        if j in matched.values():
+            continue
+        failed = item["status"] == "error" or bool(item["error"])
+        number += not failed
+        title, _, adds = (item["description"] or "Unnamed submission").partition(": ")
+        parent = re.search(r"\bsub (\d+)\b", adds)
+        entries.append(
+            {
+                "number": number + failed,
+                "kind": "failed" if failed else "main",
+                "auto": True,
+                "title": title[:80],
+                "adds": adds or title,
+                "parent": int(parent[1]) if parent else None,
+                **item,
+            }
+        )
+    for entry in entries:
+        if entry.get("score_minutes") is None and entry.get("ref") in measured:
+            entry["score_minutes"], entry["score_bound"] = measured[entry["ref"]]
     entries.sort(key=lambda item: item["submitted"])
     return {
         "generated": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
@@ -137,12 +254,16 @@ def payload(api) -> dict:
 
 def render(data: dict) -> bytes:
     page = TEMPLATE.read_text(encoding="utf-8")
-    page = page.replace("__PLOTLY__", PLOTLY).replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
+    page = page.replace("__PLOTLY__", PLOTLY).replace(
+        "__DATA__", json.dumps(data).replace("</", "<\\/")
+    )
     return page.encode("utf-8")
 
 
 def banner(error: str, since: str | None) -> bytes:
-    shown = f"Showing the page built {since}." if since else "No page has been built yet."
+    shown = (
+        f"Showing the page built {since}." if since else "No page has been built yet."
+    )
     return (
         '<div style="background:#3a1f1f;color:#ffd7d7;border-left:6px solid #f07a7a;border-radius:8px;'
         'padding:10px 12px;margin:0 0 12px;font:13px/1.45 system-ui,sans-serif">'
@@ -161,33 +282,57 @@ class Page:
         self.body = b""
         self.since = None
         self.error = None
+        self.data = None
+        self.template = 0.0
 
     def get(self) -> bytes:
         with self.lock:
             if time.monotonic() - self.built > REFRESH_SECONDS:
                 self.refresh()
+            elif self.data is not None and TEMPLATE.stat().st_mtime != self.template:
+                self.publish()
             if self.error is None:
                 return self.body
             if not self.body:
-                return b'<!doctype html><meta charset="utf-8"><body style="background:#1a1a19;padding:16px">' + banner(
-                    self.error, None
+                return (
+                    b'<!doctype html><meta charset="utf-8"><body style="background:#1a1a19;padding:16px">'
+                    + banner(self.error, None)
                 )
-            return self.body.replace(b"<body>", b"<body>" + banner(self.error, self.since), 1)
+            return self.body.replace(
+                b"<body>", b"<body>" + banner(self.error, self.since), 1
+            )
+
+    def poll(self) -> None:
+        while True:
+            time.sleep(REFRESH_SECONDS + 1)
+            self.get()
 
     def refresh(self) -> None:
         try:
-            data = payload(self.api)
-        except Exception as error:
+            data = payload(self.api, self.output.with_name("score_times.json"))
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            yaml.YAMLError,
+        ) as error:
             traceback.print_exc()
             self.error = "\n".join(f"{type(error).__name__}: {error}".splitlines()[:6])
             self.built = time.monotonic() - REFRESH_SECONDS + RETRY_SECONDS
             return
-        self.body = render(data)
+        self.data = data
         self.since = data["generated"]
         self.error = None
+        self.publish()
+        self.built = time.monotonic()
+
+    def publish(self) -> None:
+        self.template = TEMPLATE.stat().st_mtime
+        self.body = render(self.data)
         self.output.parent.mkdir(parents=True, exist_ok=True)
         self.output.write_bytes(self.body)
-        self.built = time.monotonic()
 
 
 class Handler(BaseHTTPRequestHandler):

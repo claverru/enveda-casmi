@@ -32,14 +32,25 @@ def configure_process(threads: int) -> None:
     tempfile.tempdir = None
     torch.set_num_threads(threads)
     if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
         torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
 
 
-def cooldown_start(module: L.LightningModule, path: Path) -> dict:
+def cooldown_start(module: L.LightningModule, path: Path) -> tuple[dict, int]:
     saved = torch.load(path, map_location="cpu", weights_only=False)
     module.on_load_checkpoint(saved)
     module.load_state_dict(saved["state_dict"])
-    return saved["optimizer_states"][0]
+    return saved["optimizer_states"][0], int(saved["global_step"])
+
+
+def resumed_optimizer(optimizer: torch.optim.Optimizer, state: dict) -> None:
+    configured = [
+        (group["lr"], group["weight_decay"]) for group in optimizer.param_groups
+    ]
+    optimizer.load_state_dict(state)
+    for group, (rate, decay) in zip(optimizer.param_groups, configured, strict=True):
+        group["lr"] = group["initial_lr"] = rate
+        group["weight_decay"] = decay
 
 
 def cooldown_steps(per_epoch: int, fraction: float) -> int:
@@ -106,12 +117,18 @@ def compile_denoiser(model: nn.Module) -> None:
     configure_compiler()
     denoiser = model.denoiser
     denoiser.forward = torch.compile(denoiser.forward, dynamic=True)
+    if hasattr(model, "diffusion"):
+        model.diffusion._step_previous_tensors = torch.compile(
+            model.diffusion._step_previous_tensors, dynamic=True
+        )
 
 
 class ClippedModule(L.LightningModule):
     def configure_gradient_clipping(
         self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
     ) -> None:
+        if gradient_clip_val is None:
+            return
         parameters = [p for group in optimizer.param_groups for p in group["params"]]
         torch.nn.utils.clip_grad_norm_(parameters, gradient_clip_val)
 
@@ -141,6 +158,11 @@ def write_run(
         )
         + "\n"
     )
+
+
+def resumed_step(checkpoint: Path) -> int:
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
+    return int(state["global_step"])
 
 
 def keep_metrics(run_dir: Path) -> None:

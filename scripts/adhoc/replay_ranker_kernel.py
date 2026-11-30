@@ -8,10 +8,18 @@ from pydantic_settings import CliApp
 
 from enveda_casmi.chemistry import metric_key
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.crossencoder import batches
+from enveda_casmi.crossencoder import batches, matching
 from enveda_casmi.crossencoder.batches import TOKEN_BUDGET
-from enveda_casmi.crossencoder.store import MEASURED_SPECTRA, MOLECULES
-from scripts.pipeline.predict_ranker import PredictRankerCLI, ranker_lists
+from enveda_casmi.crossencoder.store import (
+    DEPTH_LISTED,
+    MEASURED_SPECTRA,
+    MOLECULES,
+)
+from scripts.pipeline.predict_ranker import (
+    PredictRankerCLI,
+    checkpoint_options,
+    ranker_lists,
+)
 
 TIMSTOF = Path("data/prepared/timstof-eval")
 KERNEL_NOVO = Path("outputs/kaggle/ranker-inference/held-full-e4/result-check")
@@ -51,6 +59,10 @@ class ReplayCLI(CLISettings):
     references: Path = Field(
         default=Path("outputs/kaggle/ranker-inference/bank-references"),
         description="Bank measured-peak store folder (bank-references)",
+    )
+    priors: Path = Field(
+        default=Path("outputs/experiments/one-model-ranker/priors"),
+        description="Folder with depositors.parquet and adducts.npz for candidate priors",
     )
     novo: tuple[Path, ...] = Field(
         default=(
@@ -101,6 +113,7 @@ def staged(cli: ReplayCLI) -> Path:
         novo=tuple(novo),
         glacier=cli.glacier,
         references=cli.references,
+        priors=cli.priors,
         output=cli.work / "submission-first.csv",
         work=run_dir,
         data_root=data,
@@ -130,17 +143,24 @@ def run(cli: ReplayCLI) -> None:
     summary = {}
     rows = []
     for name, checkpoint in cli.checkpoints.items():
-        batches.MEASURED_SPECTRA = cli.spectra.get(name, MEASURED_SPECTRA)
-        ranked = ranker_lists(run_dir, checkpoint, TOKEN_BUDGET, torch.device("cpu"))
+        batches.MEASURED_SPECTRA = matching.MEASURED_SPECTRA = cli.spectra.get(
+            name, MEASURED_SPECTRA
+        )
+        options = checkpoint_options(checkpoint)
+        depth = options.get("depth", DEPTH_LISTED)
+        ranked = ranker_lists(
+            run_dir, checkpoint, options, depth, TOKEN_BUDGET, torch.device("cpu")
+        )
         for molecule, answer in answers.items():
+            item = ranked.get(molecule)
             guesses = []
-            for smiles in ranked.get(molecule, [])[:GUESSES]:
+            for smiles in (item.smiles if item is not None else [])[:GUESSES]:
                 if smiles not in keys:
                     keys[smiles] = metric_key(smiles)
                 guesses.append(keys[smiles])
             rank = guesses.index(answer) + 1 if answer in guesses else 0
             rows.append({"run": name, "molecule_id": molecule, "rank": rank})
-    batches.MEASURED_SPECTRA = MEASURED_SPECTRA
+    batches.MEASURED_SPECTRA = matching.MEASURED_SPECTRA = MEASURED_SPECTRA
     table = (
         pl.DataFrame(rows)
         .join(sources, on="molecule_id")

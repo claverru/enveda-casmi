@@ -1,138 +1,144 @@
+import math
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 
-from enveda_casmi.modeling.attention import PackedLayout, decoder_layer
-
 TOP_BITS = 64
-LOSS_SIDE_BIAS = -10.0
-OBSOLETE = ("gate_slope", "gate_centre", "detection.weight", "detection.bias")
+OWN_SLOTS = 8
+OWN_SLOT_DIM = 128
+OWN_BIAS_INIT = -4.5
+FUSION_KNN_INIT = 0.25
+FUSION_SMOOTH_INIT = -1.4
+FUSION_EPS = 1e-5
+
+
+class OwnBitHead(nn.Module):
+    def __init__(self, bits: int, dim: int, heads: int):
+        super().__init__()
+        self.heads = heads
+        head_dim = dim // heads
+        self.norm_kv = nn.LayerNorm(dim)
+        self.kv_proj = nn.Linear(dim, 2 * dim)
+        self.seed_queries = nn.Parameter(
+            torch.randn(1, heads, OWN_SLOTS, head_dim) * 0.02
+        )
+        self.q_norm = nn.LayerNorm(head_dim)
+        self.k_norm = nn.LayerNorm(head_dim)
+        bound = 1.0 / math.sqrt(dim)
+        self.slot_weight = nn.Parameter(
+            torch.empty(OWN_SLOTS, dim, OWN_SLOT_DIM).uniform_(-bound, bound)
+        )
+        self.slot_bias = nn.Parameter(torch.zeros(OWN_SLOTS, OWN_SLOT_DIM))
+        self.mid_norm = nn.LayerNorm(OWN_SLOTS * OWN_SLOT_DIM)
+        self.head = nn.Linear(OWN_SLOTS * OWN_SLOT_DIM, bits)
+        nn.init.constant_(self.head.bias, OWN_BIAS_INIT)
+
+    def forward(self, peaks: torch.Tensor, padding: torch.Tensor) -> torch.Tensor:
+        batch, length, dim = peaks.shape
+        head_dim = dim // self.heads
+        kv = self.kv_proj(self.norm_kv(peaks)).view(
+            batch, length, 2, self.heads, head_dim
+        )
+        keys, values = kv.permute(2, 0, 3, 1, 4).unbind(0)
+        queries = (
+            self.q_norm(self.seed_queries)
+            .expand(batch, -1, -1, -1)
+            .to(values.dtype)
+        )
+        keys = self.k_norm(keys).to(values.dtype)
+        mask = (~padding)[:, None, None, :]
+        attended = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
+        slots = attended.permute(0, 2, 1, 3).reshape(batch, OWN_SLOTS, dim)
+        compressed = (
+            torch.bmm(slots.transpose(0, 1), self.slot_weight.to(slots.dtype)).transpose(
+                0, 1
+            )
+            + self.slot_bias.to(slots.dtype)
+        ).reshape(batch, OWN_SLOTS * OWN_SLOT_DIM)
+        hidden = F.gelu(self.mid_norm(compressed))
+        return self.head(hidden).float()
+
+    def molecule_logits(
+        self,
+        peaks: torch.Tensor,
+        padding: torch.Tensor,
+        owners: torch.Tensor,
+        molecules: int,
+    ) -> torch.Tensor:
+        spectrum_logits = self(peaks, padding)
+        total = spectrum_logits.new_zeros(
+            molecules, spectrum_logits.shape[-1]
+        ).index_add(0, owners, spectrum_logits)
+        ones = spectrum_logits.new_ones(len(owners))
+        sizes = spectrum_logits.new_zeros(molecules).index_add(0, owners, ones)
+        return total / sizes.clamp(min=1).unsqueeze(1)
+
+
+class BitFusion(nn.Module):
+    def __init__(self, cos_gate: bool = False):
+        super().__init__()
+        self.raw_knn = nn.Parameter(torch.tensor(FUSION_KNN_INIT))
+        self.raw_smooth = nn.Parameter(torch.tensor(FUSION_SMOOTH_INIT))
+        self.cos_gate = cos_gate
+        if cos_gate:
+            self.cos_scale = nn.Parameter(torch.tensor(0.0))
+            self.smooth_cos_scale = nn.Parameter(torch.tensor(0.0))
+
+    def forward(
+        self,
+        own_logits: torch.Tensor,
+        spectrum_prior: torch.Tensor,
+        empty: torch.Tensor,
+        owners: torch.Tensor,
+        molecules: int,
+        marginal: torch.Tensor,
+        cos_max: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        valid = (~empty).float()
+        prior_f = spectrum_prior.float()
+        weighted = prior_f.new_zeros(molecules, prior_f.shape[-1]).index_add(
+            0, owners, valid.unsqueeze(-1) * prior_f
+        )
+        counts = valid.new_zeros(molecules).index_add(0, owners, valid)
+        has_knn = (counts > 0).float()
+        knn_raw = weighted / counts.clamp(min=1.0).unsqueeze(-1)
+        marg = marginal.float().clamp(FUSION_EPS, 1.0 - FUSION_EPS)[None, :]
+        if self.cos_gate and cos_max is not None:
+            cos_sum = valid.new_zeros(molecules).index_add(
+                0, owners, valid * cos_max.float()
+            )
+            mol_cos = cos_sum / counts.clamp(min=1.0)
+            centered = mol_cos - 0.5
+            tau = torch.sigmoid(
+                self.raw_smooth.float() + self.smooth_cos_scale.float() * centered
+            ).unsqueeze(-1)
+            w_knn = (
+                F.softplus(self.raw_knn.float() + self.cos_scale.float() * centered)
+                * has_knn
+            )
+        else:
+            tau = torch.sigmoid(self.raw_smooth.float())
+            w_knn = F.softplus(self.raw_knn.float()) * has_knn
+        knn_prob = ((1.0 - tau) * knn_raw + tau * marg).clamp(
+            FUSION_EPS, 1.0 - FUSION_EPS
+        )
+        delta = torch.logit(knn_prob) - torch.logit(marg)
+        return own_logits.float() + w_knn.unsqueeze(-1) * delta
 
 
 class BitPredictor(nn.Module):
-    def __init__(
-        self,
-        bits: int,
-        dim: int,
-        heads: int,
-        candidates: int,
-        layers: int,
-        queries: int,
-        loss_side: bool,
-    ):
+    def __init__(self, bits: int, dim: int, heads: int, cross_own: bool = False):
         super().__init__()
-        self.candidates = candidates
-        self.norm = nn.LayerNorm(dim)
-        self.head = nn.Linear(dim, bits)
-        self.loss_head = None
-        if loss_side:
-            self.loss_head = nn.Linear(dim, bits)
-            nn.init.zeros_(self.loss_head.weight)
-            nn.init.constant_(self.loss_head.bias, LOSS_SIDE_BIAS)
+        self.own = OwnBitHead(bits, dim, heads)
+        self.cross_own = OwnBitHead(bits, dim, heads) if cross_own else None
+        if self.cross_own is not None:
+            nn.init.zeros_(self.cross_own.head.weight)
+            nn.init.zeros_(self.cross_own.head.bias)
+        self.fusion = BitFusion(cos_gate=cross_own)
         self.embedding = nn.Embedding(bits, dim)
         self.strength = nn.Linear(1, dim)
-        self.detector = nn.TransformerDecoder(
-            nn.TransformerDecoderLayer(
-                d_model=dim,
-                nhead=heads,
-                dim_feedforward=4 * dim,
-                dropout=0.0,
-                activation="gelu",
-                batch_first=True,
-                norm_first=True,
-            ),
-            layers,
-        )
-        if queries:
-            self.queries = nn.Embedding(queries, dim)
-            self.block_inputs = nn.Linear(bits // queries, dim)
-            self.residual = nn.Linear(dim, bits // queries)
-        else:
-            self.queries = None
-            self.residual = nn.Linear(dim, 1)
-        nn.init.zeros_(self.residual.weight)
-        nn.init.zeros_(self.residual.bias)
         self.register_buffer("teacher", torch.zeros(()), persistent=False)
-
-    def _load_from_state_dict(self, state_dict: dict, prefix: str, *args) -> None:
-        for name in OBSOLETE:
-            state_dict.pop(prefix + name, None)
-        if prefix + "head.weight" in state_dict:
-            for name, value in self.residual.state_dict().items():
-                state_dict.setdefault(
-                    prefix + "residual." + name, torch.zeros_like(value)
-                )
-        super()._load_from_state_dict(state_dict, prefix, *args)
-
-    def logits(
-        self,
-        peaks: torch.Tensor,
-        padding: torch.Tensor,
-        owners: torch.Tensor,
-        prior: torch.Tensor,
-        total: int,
-        spectrum,
-    ) -> torch.Tensor:
-        return self.refined(
-            self.base_logits(peaks, padding, owners, prior, total), spectrum
-        )
-
-    def base_logits(
-        self,
-        peaks: torch.Tensor,
-        padding: torch.Tensor,
-        owners: torch.Tensor,
-        prior: torch.Tensor,
-        total: int,
-    ) -> torch.Tensor:
-        keep = ~padding
-        layout = PackedLayout.of(keep, total)
-        packed = peaks.flatten(0, 1)[layout.flat]
-        normed = self.norm(packed.to(self.head.weight.dtype))
-        ones = normed.new_ones(len(owners))
-        sizes = normed.new_zeros(len(prior)).index_add(0, owners, ones).unsqueeze(1)
-        counts = keep.sum(dim=1, keepdim=True).clamp(min=1)
-        spectrum_scores = self.pooled(self.head, normed, layout, keep, counts)
-        if self.loss_head is not None:
-            spectrum_scores = torch.logaddexp(
-                spectrum_scores,
-                self.pooled(self.loss_head, normed, layout, keep, counts),
-            )
-        molecule_scores = spectrum_scores.new_zeros(prior.shape).index_add(
-            0, owners, spectrum_scores
-        )
-        return molecule_scores / sizes + prior
-
-    @staticmethod
-    def pooled(head, normed, layout, keep, counts) -> torch.Tensor:
-        scores = layout.unpack(head(normed)).float()
-        scores = scores.masked_fill(~keep.unsqueeze(-1), -torch.inf)
-        return scores.logsumexp(dim=1) - counts.log()
-
-    def peak_logits(
-        self, peaks: torch.Tensor, spectra: torch.Tensor, positions: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        normed = self.norm(peaks[spectra, positions].to(self.head.weight.dtype))
-        return self.head(normed).float(), self.loss_head(normed).float()
-
-    def refined(self, base: torch.Tensor, spectrum) -> torch.Tensor:
-        if self.queries is not None:
-            return self.grouped(base, spectrum)
-        candidates = base.detach().topk(self.candidates, dim=1).indices
-        dtype = spectrum.values.dtype
-        strengths = base.detach().gather(1, candidates).sigmoid().unsqueeze(-1)
-        context = self.embedding(candidates) + self.strength(strengths.to(dtype))
-        for layer in self.detector.layers:
-            context = decoder_layer(layer, context, spectrum.values, spectrum.padding)
-        residual = self.residual(context).squeeze(-1).float()
-        return base.float().scatter_add(1, candidates, residual)
-
-    def grouped(self, base: torch.Tensor, spectrum) -> torch.Tensor:
-        dtype = spectrum.values.dtype
-        blocks = base.detach().sigmoid().view(len(base), len(self.queries.weight), -1)
-        context = self.queries.weight + self.block_inputs(blocks.to(dtype))
-        for layer in self.detector.layers:
-            context = decoder_layer(layer, context, spectrum.values, spectrum.padding)
-        return base.float() + self.residual(context).flatten(1).float()
 
     def tokens(
         self, logits: torch.Tensor, batch: dict, spectrum

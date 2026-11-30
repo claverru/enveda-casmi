@@ -167,7 +167,7 @@ inferred test adducts).
   6,853: REFRAME is the GNPS REFRAME-CCS library already in train `gnps` (`ToF`), reprocessed. The plasma and plant
   spectra are not in train.
 
-**Use as a test-like evaluation set.** Built on 2026-11-11 as the [timsTOF evaluation set](evaluation/timstof-eval-set.md).
+**Use as a test-like evaluation set.** Built on 2026-11-11 as the [timsTOF evaluation set](evaluation/timstof-eval-set/INDEX.md).
 
 - Class 1 at test conditions: the 787 plasma spectra (60 structures) and 72 plant spectra (21 structures) whose
   structures are in train only through non-timsTOF spectra. Query them against the train reference library and score
@@ -205,7 +205,7 @@ inferred test adducts).
 Checked and not useful: MassSpecGym (about 99% in ours); NPLIB1/CANOPUS (GNPS subset and SIRIUS-group data,
 probably banned); MIST and MSNovelist training sets and the NIST-trained ICEBERG and GLACIER weights (NIST20, banned, including
 simulations from NIST-trained models; the MassSpecGym-trained ICEBERG and GLACIER weights are MIT and allowed, checked
-at the source in [forward models](encoder/forward-models.md#1-licences-and-weights)); MSnLib MS2 (already `pluskal_ms2`); GNPS-CONJUGATED-METABOLOME (no SMILES, see below);
+at the source in [forward models](encoder/forward-models/assessment.md#1-licences-and-weights)); MSnLib MS2 (already `pluskal_ms2`); GNPS-CONJUGATED-METABOLOME (no SMILES, see below);
 GNPS-DRUG-ANALOG, GNPS-IIMN-PROPOGATED and ALL_GNPS with propagated annotations (inferred labels); FragHub (a
 harmonisation tool, CeCILL-2.1, no new spectra); HMDB experimental MS/MS (from MoNA and MassBank, rest predicted);
 CASMI (already a GNPS library); BMDMS-NP (almost certainly in ours via gnps or riken, unverified); NIST26, mzCloud

@@ -1,6 +1,6 @@
 # Data splits plan, adversarial review, 2026-11-20
 
-Challenge of [data splits](../../ongoing/data-splits.md). Read-only: docs, code, the two probe scripts and their
+Challenge of [data splits](../../data/data-splits.md). Read-only: docs, code, the two probe scripts and their
 `summary.json`; nothing run, no parquet opened. Tags: **[code]**, **[local]** our docs and logs, **[inference]**,
 **[est.]**. Counts taken from the background reports are their estimates, not mine.
 

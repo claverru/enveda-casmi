@@ -111,7 +111,7 @@ Checked in `scripts/pipeline/predict.py`, `src/enveda_casmi/inference/retrieval.
    re-ranker plus COCONUT/CID priors lifts fingerprint hit@1 from .431 to .630 but never reached the inference.
    *Check:* put the candidate-reranking scorer and the COCONUT and CID priors (and a rebuilt `ln(1+SID) + ln(1+PMID)`
    from PubChem's CID-SID and CID-PMID files) into the fingerprint list, then score the
-   [timsTOF set](evaluation/timstof-eval-set.md), reading the 59 held-out `enveda-np-examples` molecules (class 2
+   [timsTOF set](evaluation/timstof-eval-set/INDEX.md), reading the 59 held-out `enveda-np-examples` molecules (class 2
    for this checkpoint; .327 today) separately.
 2. **Rank-1 policy.** *Check (CPU, seconds, saved `probe-unified-list-s3` rows):* replace the fusion by a gate: if the
    best spectral cosine ≥ τ, the spectral leader takes rank 1 and the other lists fill 2-25; otherwise the re-ranked
@@ -159,3 +159,22 @@ It is the .489 notebook with its private datasets now public (`heliosli/casmi26-
 - **For us:** the same lever as our class-2 loss (rank 1 against same-formula isomers inside the top 25,
   [class-2 board gap](review/2026-11-16-class2-board-gap.md)), done as a gated pairwise judge with forward-model
   evidence per candidate rather than one listwise logit.
+
+## State on 2026-11-22
+
+From the [public pass of 2026-11-22](review/2026-11-22-public-pass.md); figures are the authors' board reports.
+`D/<id>` is the competition forum thread `…/discussion/<id>`.
+
+- **Best public notebook .501** (goodpjw2008, the same code on a second account). The lineage since .494 is
+  guhongbin v589 (.487) → taeyangg4 (.495: rebuilt external library, learned fragment re-ranker on ranks 3-25,
+  generated-analogue tail, test-set neighbour network λ .35 with train anchors) → goodpjw2008 (.498: adduct-pattern
+  prior on ranks 2-25, one structure per test molecule) → omerfarukmerey (.500: fragment re-ranker after the tail)
+  → `enveda-180` non-natural-product structures moved last (.501). No step exceeds +.004.
+- **External reference spectra are the largest separable piece:** overlay off costs .007 on two bases, and keeping
+  only matches at cosine ≥ .95 costs the same. Their library is 198,581 spectra, 194,652 from GNPS
+  MULTIPLEX-SYNTHESIS-LIBRARY-ALL.
+- **Host rulings:** Multiplex ALL as an inference-time reference library is fine (D/757307, 2026-11-21); a PubChem
+  depositor flag that includes the NIST depositor is allowed (D/760328); non-commercial data is prize-eligible
+  (D/744470).
+- **Board:** 5,801 teams; rank 1 .552, gold line .511, top 5% .500, top 10% .496. The top 60 teams publish no
+  notebooks.

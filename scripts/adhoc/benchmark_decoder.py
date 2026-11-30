@@ -11,7 +11,7 @@ from rdkit.Chem import rdMolDescriptors
 from tqdm import tqdm
 
 from enveda_casmi.chemistry import molecule_from_graph
-from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.config import load_config
 from enveda_casmi.data.dataset import STRUCTURES, batch_to
 from enveda_casmi.inference.generation import Collector, sample_graphs
 from enveda_casmi.inference.plausibility import implausible
@@ -20,7 +20,6 @@ from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.modeling.tokens import SpectrumTokens
 from enveda_casmi.training.lightning import (
     LARGE_ATOMS,
-    NATURAL_PRODUCT_LIBRARY,
     SMALL_ATOMS,
     MoleculeDataModule,
     MoleculeModule,
@@ -33,8 +32,7 @@ LARGE_RING = 7
 SIZES = ("small", "medium", "large")
 PAIR_BUDGET = 128 * 80 * 80
 SPECTRUM_MOLECULES = 1280
-SELECTION_FOLD = 1
-ENCODER_FOLD = 0
+BASE_CONFIG = Path("configs/baseline.yaml")
 WORKERS = 16
 ROWS_DIRECTORY = Path("outputs/benchmark/rows")
 
@@ -107,13 +105,17 @@ def describe_graph(graph):
 
 
 predicted_mode = "--predicted" in sys.argv
-paths = [Path(argument) for argument in sys.argv[2:] if argument != "--predicted"]
-checkpoint = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
-resolved = checkpoint["hyper_parameters"]["config"]
-resolved["trainer"]["num_workers"] = 4
-if not predicted_mode:
-    resolved["validation"]["molecules"] = SPECTRUM_MOLECULES
-config = ExperimentConfig.model_validate(resolved)
+positional = [argument for argument in sys.argv[1:] if argument != "--predicted"]
+paths = [Path(argument) for argument in positional[1:]]
+checkpoint = torch.load(positional[0], map_location="cpu", weights_only=False)
+config = load_config(
+    BASE_CONFIG,
+    overrides={
+        "trainer": {"num_workers": 4},
+        "validation": {"subset": "deciding", "molecules": SPECTRUM_MOLECULES},
+    },
+)
+resolved = config.model_dump(mode="json")
 describer = Collector(np.zeros(0), config)
 pool = multiprocessing.get_context("fork").Pool(WORKERS)
 module = MoleculeModule(resolved)
@@ -128,8 +130,7 @@ load_strict(
 device = torch.device("cuda")
 module.to(device).eval()
 reference = module.model
-fold = ENCODER_FOLD if predicted_mode else SELECTION_FOLD
-data = MoleculeDataModule(config, fold)
+data = MoleculeDataModule(config)
 data.setup("fit")
 dataset = data.validation_set
 smiles = pl.read_parquet(config.structures_dir / STRUCTURES, columns=["smiles"])[
@@ -138,11 +139,11 @@ smiles = pl.read_parquet(config.structures_dir / STRUCTURES, columns=["smiles"])
 if predicted_mode:
     reference.encoder.memory.load_structures(config.structures_dir)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        refresh_memory(reference.encoder, data.train_set)
+        refresh_memory(reference.encoder, data.bank_set)
 
 structures, formulas, truths, predictions = [], [], [], []
 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-    for batch in data.val_dataloader():
+    for batch in data.val_dataloader()[0]:
         batch = batch_to(batch, device)
         predicted = torch.zeros_like(batch["fingerprints"], dtype=torch.float32)
         if predicted_mode:
@@ -163,15 +164,15 @@ predictions = torch.stack(predictions[:MOLECULES]).to(device)
 structures = structures[:MOLECULES]
 answers = [data.metric_keys[structure] for structure in structures]
 sizes = [size_class(int(counts[1:].sum())) for counts in formulas]
-natural_structures = {
-    int(dataset.group_structures[group])
-    for group, library in enumerate(dataset.group_libraries)
-    if library == NATURAL_PRODUCT_LIBRARY
-}
-natural = np.array([structure in natural_structures for structure in structures])
+natural = np.array(
+    [
+        data.flags[structure]["np_examples"] or data.flags[structure]["coconut"]
+        for structure in structures
+    ]
+)
 true_rings = np.array([ring_flags(smiles[structure]) for structure in structures])
 print(
-    f"fold {fold}  molecules {len(structures)}  truth: large rings {true_rings[:, 0].mean():.1%}  "
+    f"deciding slice  molecules {len(structures)}  truth: large rings {true_rings[:, 0].mean():.1%}  "
     f"bridged {true_rings[:, 1].mean():.1%}  sizes "
     + "  ".join(f"{name} {sizes.count(name)}" for name in SIZES)
     + f"  natural products {natural.sum()}",
@@ -194,6 +195,10 @@ for path in paths:
     label = path.parents[2].name if path.suffix == ".ckpt" else path.parent.name
     model = copy.deepcopy(reference)
     load_strict(model, decoder_state(path))
+    if path.suffix != ".ckpt":
+        from enveda_casmi.data.dataset import load_bond_marginals
+
+        model.diffusion.marginals.copy_(load_bond_marginals(config.pretraining_dir))
     for condition, fingerprints in conditions:
         torch.manual_seed(config.seed)
         collectors = [Collector(formula[None], config) for formula in formulas]

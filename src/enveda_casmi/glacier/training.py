@@ -1,4 +1,5 @@
 import re
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -107,15 +108,15 @@ class ConditionedGlacier(Glacier):
         states = self.root_module(graph)
         return states[0].unsqueeze(1), states[1:].transpose(0, 1)
 
-    def fragments(self, root, nodes, batch) -> tuple[torch.Tensor, torch.Tensor]:
+    def fragments(self, root, nodes, batch) -> tuple[torch.Tensor, torch.Tensor, int]:
         with torch.no_grad(), torch.autocast(nodes.device.type, enabled=False):
             breakpoints = self.breakpoints(root.float(), nodes.float(), batch)
             return patterns(breakpoints, batch["adj_matrices"], batch["num_atoms"])
 
     def spectra(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         root, nodes = self.embedding(batch)
-        fragments, counts = self.fragments(root, nodes, batch)
-        return self.intensities(root, nodes, fragments, counts, batch)
+        fragments, counts, slots = self.fragments(root, nodes, batch)
+        return self.intensities(root, nodes, fragments, counts, slots, batch)
 
 
 def conditioned_collate(
@@ -157,31 +158,31 @@ def cosine_loss(
     size = masses.shape[0]
     values = values.float()
     target_heights = target_heights.float()
+    spare = size * NUM_BINS
     predicted = binned_keys(masses, values > 0)
     measured = binned_keys(target_mzs, target_heights > 0)
-    keys = torch.cat([predicted.reshape(-1), measured.reshape(-1)])
-    kept = keys >= 0
-    unique, inverse = torch.unique(keys[kept], return_inverse=True)
-    split = predicted.numel()
-    left = torch.zeros(len(unique), device=values.device)
-    right = torch.zeros(len(unique), device=values.device)
-    count = int(kept[:split].sum())
-    left = left.scatter_reduce(
-        0, inverse[:count], values.reshape(-1)[kept[:split]], "amax", include_self=False
-    )
-    right = right.scatter_reduce(
+    left = values.new_zeros(spare + 1).scatter_reduce(
         0,
-        inverse[count:],
-        target_heights.reshape(-1)[kept[split:]],
+        torch.where(predicted >= 0, predicted, spare).reshape(-1),
+        torch.where(predicted >= 0, values, 0).reshape(-1),
         "amax",
-        include_self=False,
-    )
-    owners = torch.div(unique, NUM_BINS, rounding_mode="floor")
-    dot = torch.zeros(size, device=values.device).index_add(0, owners, left * right)
-    left_norm = torch.zeros(size, device=values.device).index_add(0, owners, left**2)
-    right_norm = torch.zeros(size, device=values.device).index_add(0, owners, right**2)
-    norm = torch.sqrt(left_norm) * torch.sqrt(right_norm)
-    return torch.where(norm > 0, 1 - dot / (norm + 1e-22), torch.ones_like(norm))
+    )[:spare]
+    right = values.new_zeros(spare + 1).scatter_reduce(
+        0,
+        torch.where(measured >= 0, measured, spare).reshape(-1),
+        torch.where(measured >= 0, target_heights, 0).reshape(-1),
+        "amax",
+    )[:spare]
+    left = left.view(size, NUM_BINS)
+    right = right.view(size, NUM_BINS)
+    dot = (left * right).sum(dim=1)
+    left_sq = (left**2).sum(dim=1)
+    right_sq = (right**2).sum(dim=1)
+    positive = (left_sq > 0) & (right_sq > 0)
+    norm = torch.sqrt(
+        torch.where(positive, left_sq.clamp(min=1e-24), 1.0)
+    ) * torch.sqrt(torch.where(positive, right_sq.clamp(min=1e-24), 1.0))
+    return torch.where(positive, 1 - dot / (norm + 1e-22), torch.ones_like(norm))
 
 
 def load_finetuned(
@@ -204,6 +205,21 @@ def load_finetuned(
     return model.to(device).eval().requires_grad_(False)
 
 
+def rows_collate(
+    energies: list[float],
+    adducts: list[str],
+    instruments: list[str],
+    items: list,
+    rows: list[int],
+) -> dict:
+    return conditioned_collate(
+        items,
+        [energies[row] for row in rows],
+        [adducts[row] for row in rows],
+        [instruments[row] for row in rows],
+    )
+
+
 def predict_conditioned(
     model: ConditionedGlacier,
     smiles: list[str],
@@ -222,12 +238,7 @@ def predict_conditioned(
         model,
         smiles,
         order,
-        lambda items, rows: conditioned_collate(
-            items,
-            [energies[row] for row in rows],
-            [adducts[row] for row in rows],
-            [instruments[row] for row in rows],
-        ),
+        partial(rows_collate, energies, adducts, instruments),
         batch,
         device,
         workers,

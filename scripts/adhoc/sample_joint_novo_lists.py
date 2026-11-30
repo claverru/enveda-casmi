@@ -16,9 +16,17 @@ from enveda_casmi.inference.generation import rank_by_count
 from enveda_casmi.mist.annotation import annotate
 from enveda_casmi.mist.model import Mist
 from enveda_casmi.modeling.memory import refresh_memory
-from enveda_casmi.modular.fingerprints import mist_fingerprints, mist_fragments
-from enveda_casmi.modular.formulas import FORMULA_TOP, FormulaList, encoder_formulas
-from enveda_casmi.modular.joint import FragmentStates, JointModel, blend
+from enveda_casmi.modular.fingerprints import (
+    apply_blend,
+    filtered_mist_fingerprints,
+    mist_fragments,
+)
+from enveda_casmi.modular.formulas import FORMULA_TOP, FormulaList
+from enveda_casmi.modular.joint import (
+    FragmentStates,
+    JointModel,
+    strip_removed_config,
+)
 from enveda_casmi.modular.refiner import BitRefiner, refined_fingerprints
 from enveda_casmi.modular.structures import sample_structures
 from enveda_casmi.training.lightning import bank_rows, role_rows
@@ -64,10 +72,6 @@ class SampleCLI(CLISettings):
         default=None,
         description="Evenly spaced subset of distinct structures instead of every row",
     )
-    mist_weight: float = Field(
-        default=0.5,
-        description="Weight of MIST in the fingerprint blend with the encoder (0: encoder only)",
-    )
     prior_only: bool = Field(
         default=False,
         description="Encoder fingerprint = its kNN prior alone (a --prior-only run)",
@@ -75,12 +79,12 @@ class SampleCLI(CLISettings):
     refiner: Path | None = Field(
         default=None,
         description="refiner.pt of train_bit_refiner.py: the decoder reads the refined "
-        "fingerprint (top-1 formula of each list) in place of the blend",
+        "fingerprint (top-1 formula of each list) in place of the 0.5/0.5 blend",
     )
     fingerprints: Path | None = Field(
         default=None,
         description="npz as the fingerprints.npz this script writes, same rows: the "
-        "decoder reads these probabilities in place of the blend",
+        "decoder reads these probabilities in place of the 0.5/0.5 blend",
     )
     seed: int | None = Field(
         default=None, description="Sampling seed (default: the config's)"
@@ -97,9 +101,9 @@ class SampleCLI(CLISettings):
 
 def encoder_config(path: Path) -> ExperimentConfig:
     saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    resolved = saved["hyper_parameters"]["config"]
-    resolved["validation"]["molecules"] = MOLECULES
-    resolved["trainer"]["num_workers"] = 0
+    resolved = strip_removed_config(saved["hyper_parameters"]["config"])
+    resolved["validation"] = resolved["validation"] | {"molecules": MOLECULES}
+    resolved["trainer"] = resolved["trainer"] | {"num_workers": 0}
     return ExperimentConfig.model_validate(resolved)
 
 
@@ -141,7 +145,7 @@ def scored(ranked, results, answers, molecules, output: Path, count: int) -> Non
         name: {
             "molecules": part.height,
             **{
-                column: round(part[column].mean(), 4)
+                column: round(part[column].mean(), 4) if part.height else None
                 for column in ("found", "truth_rate", "reciprocal_rank")
             },
         }
@@ -165,6 +169,7 @@ def given_fingerprints(path: Path, structures: np.ndarray) -> torch.Tensor:
 def judged_lists(path: Path, lists: list, spectra, device) -> list[FormulaList]:
     saved = torch.load(path, map_location="cpu", weights_only=False)
     model = Mist.load(path, device).eval()
+    model.require_annotation_rule()
     judge = torch.nn.Linear(model.settings["hidden"], 1)
     judge.load_state_dict(saved["judge"])
     judge = judge.to(device).eval()
@@ -238,21 +243,16 @@ def run(cli: SampleCLI) -> None:
     structures = dataset.group_structures[groups].astype(np.int64)
     timings["load"] = synced() - started
     started = synced()
-    *formula_outputs, bits = encoded(joint, dataset, items, device)
-    lists = encoder_formulas(
-        *formula_outputs, config.generation.mass_tolerance_ppm, FORMULA_TOP
-    )
+    lists, bits = encoded(joint, dataset, items, device, FORMULA_TOP)
     if cli.formula_judge is not None:
         lists = judged_lists(cli.formula_judge, lists, spectra, device)
-    fingerprints = mist_fingerprints(
+    fingerprints, has_mist = filtered_mist_fingerprints(
         joint.fingerprint, spectra, lists, MIST_BATCH, device
     )
     if cli.fingerprints is not None:
         probabilities = given_fingerprints(cli.fingerprints, structures).to(device)
     elif cli.refiner is None:
-        probabilities = blend(
-            bits, torch.from_numpy(fingerprints).to(device), cli.mist_weight
-        )
+        probabilities = apply_blend(bits, fingerprints, has_mist)
     else:
         refiner = BitRefiner.load(cli.refiner, device)
         probabilities = refined_fingerprints(

@@ -6,10 +6,10 @@ queued GPU inference job (the radius-split oracle). Nothing trained, nothing sub
 environment counts, `recall.py` / `cut.py` / `nn.py` recall by environment, `post.py` / `verify.py` / `posterior.py`
 decoder-sample posteriors, `reserve.py` reserved radius 0-1 token slots, `ident.py` isomer identity by radius; run from the repository root with the probe folder as argument).
 Builds on the [MIST bottleneck review](2026-11-15-mist-bottleneck.md) and the
-[oracle ladder](../../validation/runs/modular-pipeline.md#0-oracle-ladder-and-sample-curve-on-joint-finetune-2329-2357-missing-bits-dominate).
+[oracle ladder](../../validation/runs/modular-pipeline/overnight-frozen-encoder.md#0-oracle-ladder-and-sample-curve-on-joint-finetune-2329-2357-missing-bits-dominate).
 The fingerprint-level metric for every experiment below is the isomer reciprocal rank (`probe_mist_isomers.py`,
 `probe_identity.py`; bars in [encoder identity objective](../encoder/encoder-identity-objective.md) and
-[MIST fine-tune](../../validation/runs/mist-finetune.md)), with recall of true bits in the top 64 by radius as the diagnostic.
+[MIST fine-tune](../../validation/runs/mist-finetune/INDEX.md)), with recall of true bits in the top 64 by radius as the diagnostic.
 
 ## Verdict
 
@@ -90,7 +90,7 @@ training structures, about 30 radius-2 environments a folded bit.
 | Truth not among the samples: input / samples | .956 / .943 | .684 / .616 | .328 / .264 |
 
 `verify.py`, the 480 oracle-ladder molecules, `ranked-1024` lists with the cross-fitted rerank `score` of
-[inference-time scaling](../../validation/runs/modular-pipeline.md#inference-time-scaling) (`probe_joint_scaled_rerank.py`:
+[inference-time scaling](../../validation/runs/modular-pipeline/overnight-frozen-encoder.md#inference-time-scaling) (`probe_joint_scaled_rerank.py`:
 listwise softmax over the fine-tuned GLACIER's five match statistics against the measured spectra, log sample share
 and 1 / count rank, 5-fold by molecule), truth removed, recall averaged per molecule:
 
@@ -158,7 +158,7 @@ the hardest bits]; radius 2 about +.0014 per point.
 
 ### Measured: radius-split oracle (was lever 3)
 
-Rows and table in [modular pipeline](../../validation/runs/modular-pipeline.md#0b-radius-split-oracle-on-joint-finetune-2026-11-15-1210-1221-radius-0-1-carries-the-gap).
+Rows and table in [modular pipeline](../../validation/runs/modular-pipeline/overnight-frozen-encoder.md#0b-radius-split-oracle-on-joint-finetune-2026-11-15-1210-1221-radius-0-1-carries-the-gap).
 Decision taken: the target is radius 0-1 recall within the existing 4,096 bits. Radius-1 environments are nearly
 unhashed (5,372 in 4,096 bits, 1.3 a bit), so the decoder already reads them and no new target or decoder
 pretraining is needed; an unfolded radius 0-1 head only makes sense if lever 2 shows hashing costs radius-1 recall.

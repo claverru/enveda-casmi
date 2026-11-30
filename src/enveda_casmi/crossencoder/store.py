@@ -3,6 +3,26 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from enveda_casmi.crossencoder.analogue_match import (
+    ANALOGUE_MATCH_FILE,
+    ANALOGUE_MATCH_WIDTH,
+    analogue_match_features,
+)
+from enveda_casmi.crossencoder.derivatives import (
+    DERIV_WIDTH,
+    derivative_features,
+)
+from enveda_casmi.crossencoder.library_match import (
+    LIBRARY_MATCH_FILE,
+    LIBRARY_MATCH_WIDTH,
+    library_match_features,
+)
+from enveda_casmi.crossencoder.priors import (
+    EXTRA_WIDTH,
+    V3_WIDTH,
+    SetPriors,
+    has_v3_priors,
+)
 from enveda_casmi.glacier.training import ADDUCT_POSITIONS, INSTRUMENT_IDS
 
 BITS = 4096
@@ -49,6 +69,21 @@ SCALARS = (
 )
 ABSENT_PRIORS = (0.0, 9.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 PRIOR_SCALE = np.array([1.0, 10.0, 10.0, 10.0, 1.0, 1.0, 10.0, 1.0], np.float32)
+DEFAULT_PRIOR_WIDTH = len(PRIORS) + EXTRA_WIDTH
+FAMILIES = ("predicted", "flags", "encoder", "priors", "analogues")
+PREDICTED_FAMILY = FAMILIES.index("predicted")
+FLAGS_FAMILY = FAMILIES.index("flags")
+ENCODER_FAMILY = FAMILIES.index("encoder")
+PRIORS_FAMILY = FAMILIES.index("priors")
+ANALOGUES_FAMILY = FAMILIES.index("analogues")
+EXCLUDABLE = (
+    *FAMILIES,
+    "novo",
+    "match",
+    "library_match",
+    "analogue_match",
+    "derivatives",
+)
 MASS_ERROR_RANGE = 10.0
 EXACTNESS_FLOOR = 0.001
 MATCHED_SHARE = 0.3
@@ -61,7 +96,7 @@ BIT_WORLDS = (0, 1, 1)
 CLASS_WEIGHTS = (0.17, 0.45, 0.38)
 EXTRA_SPLIT = "multiplex"
 EXTRA_WORLD = 1
-TRAINING_SPLITS = ("train", EXTRA_SPLIT)
+READ_FOLD = 0
 GUESSES = 25
 DEPTH_LISTED = 100
 OVERFETCH = 1.5
@@ -87,13 +122,17 @@ RAW_CLASS = "raw_class.npy"
 MATCH_MZ = "match_mz.npy"
 MATCH_HEIGHT = "match_height.npy"
 MATCH_CLASS = "match_class.npy"
+MATCH_BAND_MZ = "match_band_mz.npy"
+MATCH_BAND_HEIGHT = "match_band_height.npy"
+BAND_SPLIT = 30.0
 CONDITION_SLOTS = "condition_slots.npy"
 CONDITION_VECTOR = "condition_vector.npy"
 PAIR_ROWS = "pair_rows.npy"
 PREDICTED_MZ = "predicted_mz.npy"
 PREDICTED_HEIGHT = "predicted_height.npy"
 PREDICTED_DIR = "predicted"
-FORWARD_DIRS = {"glacier": PREDICTED_DIR, "iceberg": "predicted-iceberg"}
+GLACIER = "glacier"
+FORWARD_DIRS = {GLACIER: PREDICTED_DIR, "iceberg": "predicted-iceberg"}
 FORWARD_SOURCES = tuple(FORWARD_DIRS)
 PACKS = "packs"
 PEAK_TOKENS = "peaks.npy"
@@ -136,8 +175,37 @@ def pack_directory(root: Path, name: str) -> Path:
     return root / PACKS / name
 
 
-def condition_class(adduct: int, instrument: int) -> int:
+def condition_class(adduct, instrument):
     return adduct * len(INSTRUMENTS) + instrument
+
+
+def prior_width_of(source: Path) -> int:
+    return DEFAULT_PRIOR_WIDTH + (V3_WIDTH if has_v3_priors(source) else 0)
+
+
+def validate_prior_width(available: int, required: int, source: str = "batch") -> None:
+    if available < required:
+        raise ValueError(
+            f"{source} priors width {available} is smaller than ranker prior_width {required}"
+        )
+
+
+def validate_exclude(names, label: str = "exclude") -> tuple[str, ...]:
+    resolved = tuple(names)
+    unknown = [name for name in resolved if name not in EXCLUDABLE]
+    if unknown:
+        raise ValueError(f"unknown {label} entries: {', '.join(unknown)}")
+    return resolved
+
+
+def channel_enabled(enabled: bool, name: str, exclude: tuple[str, ...]) -> bool:
+    return enabled and name not in exclude
+
+
+def require_parquet(path: Path, stage: str) -> pl.DataFrame:
+    if not path.exists():
+        raise ValueError(f"{path} missing: run build_crossencoder_caches.py {stage}")
+    return pl.read_parquet(path)
 
 
 def check_analogues(pack: Path, molecules: int) -> None:
@@ -182,7 +250,7 @@ def unlabelled_truths(frame: pl.DataFrame, molecules: np.ndarray) -> pl.DataFram
 
 def unreferenced_molecules(own_rows: np.ndarray, slots: np.ndarray) -> np.ndarray:
     valid = slots[..., 0] >= 0
-    classes = np.where(valid, slots[..., 0] * len(INSTRUMENTS) + slots[..., 1], 0)
+    classes = np.where(valid, condition_class(slots[..., 0], slots[..., 1]), 0)
     own = np.take_along_axis(own_rows, classes.astype(np.int64), axis=1)
     return np.flatnonzero(~((own >= 0) & valid).any(axis=1))
 
@@ -197,23 +265,36 @@ class Lists:
         analogues: bool = False,
         margin: bool = False,
         unreferenced: np.ndarray | None = None,
+        library_match: bool = False,
+        analogue_match: bool = False,
+        analogue_table: pl.DataFrame | None = None,
+        derivatives: bool = False,
+        library_table: pl.DataFrame | None = None,
     ):
         frame = pl.read_parquet(pack / candidate_file(world))
         if unreferenced is not None:
             frame = unlabelled_truths(frame, unreferenced)
-        frame = frame.filter(
+        keep_expr = (
             ((pl.col("fingerprint_rank") >= 0) & (pl.col("fingerprint_rank") < depth))
             | (pl.col("spectral_rank") >= 0)
             | (pl.col("novo_rank") >= 0)
         )
+        if "deriv_rank" in frame.columns:
+            keep_expr = keep_expr | (pl.col("deriv_rank") >= 0)
+        frame = frame.filter(keep_expr)
         owners = frame["molecule"].to_numpy()
         self.starts = np.searchsorted(owners, np.arange(molecules + 1))
         self.sids = frame["sid"].to_numpy()
         self.truth = frame["truth"].to_numpy()
         self.novo = frame["novo"].to_numpy()
-        special = (
+        special_expr = (
             (frame["spectral_rank"] >= 0) | (frame["novo_rank"] >= 0) | frame["truth"]
-        ).to_numpy()
+        )
+        if derivatives and world != 0 and "deriv_rank" in frame.columns:
+            special_expr = special_expr | (
+                (frame["deriv_rank"] >= 0) & (frame["deriv_rank"] < 4)
+            )
+        special = special_expr.to_numpy()
         spectral = frame["spectral_rank"].to_numpy().astype(np.float32)
         fingerprint = frame["fingerprint_rank"].to_numpy().astype(np.float32)
         novo_rank = frame["novo_rank"].to_numpy().astype(np.float32)
@@ -230,7 +311,11 @@ class Lists:
                 novo_rank >= 0,
                 frame["novo_share"].to_numpy(),
                 np.where(novo_rank >= 0, 1 / np.maximum(novo_rank + 1, 1), 0.0),
-                np.minimum(frame["mass_error"].to_numpy() / MASS_ERROR_RANGE, 1.0),
+                np.minimum(
+                    np.nan_to_num(frame["mass_error"].to_numpy(), nan=np.inf)
+                    / MASS_ERROR_RANGE,
+                    1.0,
+                ),
                 frame["formula_match"].to_numpy(),
                 frame["neighbour"].to_numpy(),
             ],
@@ -270,6 +355,24 @@ class Lists:
         self.bank = frame["bank"].to_numpy()
         if analogues:
             self.analogue = frame["analogue"].to_numpy()
+        if library_match:
+            if library_table is None:
+                library_table = require_parquet(
+                    pack / LIBRARY_MATCH_FILE, "library-match"
+                )
+            self.library_match = library_match_features(frame, library_table)
+        if analogue_match:
+            if analogue_table is None:
+                analogue_table = require_parquet(
+                    pack / ANALOGUE_MATCH_FILE, "analogue-match"
+                )
+            self.analogue_match = analogue_match_features(frame, analogue_table)
+        if derivatives:
+            if "deriv_rank" not in frame.columns:
+                raise ValueError(
+                    f"{pack / candidate_file(world)} missing deriv_rank: rebuild candidates after derivatives"
+                )
+            self.derivatives = derivative_features(frame)
         self.masked = frame["prior_masked"].to_numpy()
         self.special = special
         self.special_counts = np.bincount(
@@ -295,17 +398,39 @@ class Cache:
         own_reference: bool = False,
         reference_peaks: bool = False,
         forward_models: tuple[str, ...] = ("glacier",),
+        energy_bands: bool = False,
+        library_match: bool = False,
+        analogue_match: bool = False,
+        derivatives: bool = False,
     ):
-        if reference_peaks and tuple(forward_models) != ("glacier",):
-            raise ValueError("reference_peaks needs GLACIER peaks alone")
-        self.forward_models = tuple(forward_models)
+        exclude = validate_exclude(exclude)
+        if (
+            reference_peaks
+            and "predicted" not in exclude
+            and GLACIER not in forward_models
+        ):
+            raise ValueError("reference_peaks needs GLACIER peaks")
+        if not forward_models and "predicted" not in exclude:
+            raise ValueError(
+                "forward_models is empty but predicted peaks are not excluded"
+            )
+        self.forward_models = () if "predicted" in exclude else tuple(forward_models)
+        self.predicted_family = "predicted" not in exclude or reference_peaks
+        self.predicted_blocks = len(self.forward_models) or int(reference_peaks)
         self.root = root
         self.analogues = analogues
         self.own_reference = own_reference
         self.reference_peaks = reference_peaks
+        self.energy_bands = energy_bands
+        self.library_match = channel_enabled(library_match, "library_match", exclude)
+        self.library_match_width = LIBRARY_MATCH_WIDTH
+        self.analogue_match = channel_enabled(analogue_match, "analogue_match", exclude)
+        self.analogue_match_width = ANALOGUE_MATCH_WIDTH
+        self.derivatives = channel_enabled(derivatives, "derivatives", exclude)
+        self.derivatives_width = DERIV_WIDTH
         self.pack = pack
         self.depth = depth
-        self.exclude = tuple(exclude)
+        self.exclude = exclude
         self.molecules = pl.read_parquet(root / MOLECULES)
         self.size = self.molecules.height
         if analogues or own_reference:
@@ -330,11 +455,31 @@ class Cache:
             .to_numpy()
             .astype(np.float32)
         )
+        self.extra = (
+            None
+            if "priors" in self.exclude
+            else SetPriors(root, self.structures, self.molecules)
+        )
+        self.prior_width = (
+            DEFAULT_PRIOR_WIDTH
+            if self.extra is None
+            else len(PRIORS) + self.extra.width
+        )
         self.masses = self.structures["mass"].to_numpy()
         self.documentation = self.priors[:, [0, 2, 3, 4, 5, 6]].sum(axis=1)
         missing = unreferenced_molecules(self.own_rows, self.slots)
         self.same_adduct = ~np.isin(np.arange(self.size), missing)
         unreferenced = missing if reference_peaks else None
+        library_table = (
+            require_parquet(pack / LIBRARY_MATCH_FILE, "library-match")
+            if self.library_match
+            else None
+        )
+        analogue_table = (
+            require_parquet(pack / ANALOGUE_MATCH_FILE, "analogue-match")
+            if self.analogue_match
+            else None
+        )
         self.lists = [
             Lists(
                 pack,
@@ -344,6 +489,11 @@ class Cache:
                 analogues,
                 margin,
                 unreferenced if world == 0 else None,
+                self.library_match,
+                self.analogue_match,
+                analogue_table,
+                self.derivatives,
+                library_table,
             )
             for world in range(len(WORLDS))
         ]
@@ -364,7 +514,13 @@ class Cache:
             self.match_mz = np.load(root / MATCH_MZ, mmap_mode="r")
             self.match_height = np.load(root / MATCH_HEIGHT, mmap_mode="r")
             self.match_class = np.load(root / MATCH_CLASS, mmap_mode="r")
-            if "predicted" not in self.exclude:
+            self.match_band_mz = self.match_band_height = None
+            if self.energy_bands:
+                self.match_band_mz = np.load(root / MATCH_BAND_MZ, mmap_mode="r")
+                self.match_band_height = np.load(
+                    root / MATCH_BAND_HEIGHT, mmap_mode="r"
+                )
+            if self.forward_models:
                 self.forward = [
                     tuple(
                         np.load(root / FORWARD_DIRS[name] / part, mmap_mode="r")
@@ -392,6 +548,14 @@ class Cache:
 
     def split(self, name: str) -> np.ndarray:
         return np.flatnonzero((self.molecules["split"] == name).to_numpy())
+
+    def fold(self, number: int) -> np.ndarray:
+        return np.flatnonzero((self.molecules["inner_fold"] == number).to_numpy())
+
+    def outside(self, number: int) -> np.ndarray:
+        if number < 0 or "inner_fold" not in self.molecules.columns:
+            return np.arange(self.size, dtype=np.int64)
+        return np.flatnonzero((self.molecules["inner_fold"] != number).to_numpy())
 
     def eligible(self, world: int, molecules: np.ndarray) -> np.ndarray:
         lists = self.lists[world]

@@ -19,6 +19,7 @@ from enveda_casmi.crossencoder.batches import (
     stream_tokens,
 )
 from enveda_casmi.crossencoder.model import Ranker
+from enveda_casmi.crossencoder.priors import EXTRA_WIDTH
 from enveda_casmi.crossencoder.store import (
     ABSENT_PRIORS,
     ANALOGUES,
@@ -27,11 +28,17 @@ from enveda_casmi.crossencoder.store import (
     DEPTH_LISTED,
     ENCODER_TOKENS,
     ENCODER_WIDTH,
+    ENERGIES,
     GLACIER_ADDUCTS,
     INSTRUMENTS,
+    MATCH_PEAKS,
+    MEASURED_SPECTRA,
     PACKED,
+    PREDICTED_EACH,
     PREDICTED_PEAKS,
     RAW_PEAKS,
+    READ_FOLD,
+    REFERENCE_SPECTRA,
     SCALARS,
     Cache,
     pack_directory,
@@ -100,6 +107,9 @@ class ProfileCLI(CLISettings):
         description="Profile the reference-peaks arm (measured blocks); reports how "
         "far the measured energy row moved over the timed steps",
     )
+    energy_bands: bool = Field(
+        default=False, description="Profile the energy-bands arm"
+    )
     trace: Path | None = Field(
         default=None, description="Chrome trace of a few steps, with a summary table"
     )
@@ -114,6 +124,7 @@ class ProfileCLI(CLISettings):
             analogues=self.analogues,
             own_reference=self.own_reference,
             reference_peaks=self.reference_peaks,
+            energy_bands=self.energy_bands,
         ).to(device)
         report["parameters"] = sum(item.numel() for item in model.parameters())
         cache = None
@@ -125,6 +136,7 @@ class ProfileCLI(CLISettings):
                 analogues=self.analogues,
                 own_reference=self.own_reference,
                 reference_peaks=self.reference_peaks,
+                energy_bands=self.energy_bands,
             )
             attach_inputs(model, cache)
             model.to(device)
@@ -155,7 +167,9 @@ class ProfileCLI(CLISettings):
                 report["memory_gib"] = peak_memory(shared, batch)
             report["step"] = time_step(shared, batches, self.warmup, self.steps)
         else:
-            dataset, shares = training_set(cache, self.tokens, 1, 0, 0.3, True)
+            dataset, shares = training_set(
+                cache, self.tokens, 1, 0, 0.3, True, READ_FOLD
+            )
             report["world_shares"] = shares.tolist()
             plan = plan_shapes(cache, dataset)
             report["plan"] = plan["summary"]
@@ -281,23 +295,69 @@ def synthetic_batch(cli: ProfileCLI, device: torch.device) -> dict:
     generator = torch.Generator(device).manual_seed(0)
     probabilities = torch.rand(size, BITS, device=device, generator=generator)
     probabilities = (probabilities * (probabilities < BIT_DENSITY)).half()
+    predicted_mz = 50 + 450 * torch.rand(
+        size, count, conditions, PREDICTED_PEAKS, device=device
+    )
     heights = torch.rand(size, count, conditions, PREDICTED_PEAKS, device=device)
+    slots = torch.stack(
+        [
+            torch.randint(0, len(GLACIER_ADDUCTS), (size, conditions), device=device),
+            torch.randint(0, len(INSTRUMENTS), (size, conditions), device=device),
+        ],
+        dim=-1,
+    )
+    match_mz = (
+        (50 + 450 * torch.rand(size, conditions, MATCH_PEAKS, device=device))
+        .sort(dim=-1)
+        .values
+    )
+    match_height = torch.rand(size, conditions, MATCH_PEAKS, device=device).half()
+    match_class = slots[..., 0] * len(INSTRUMENTS) + slots[..., 1]
     raw_slot = torch.arange(RAW_PEAKS, device=device) // 32
     raw_slot = raw_slot.expand(size, -1).clone().to(torch.int8)
     raw_slot[:, 100:] = -1
-    analogues = {}
+    extra = {}
     if cli.analogues or cli.own_reference:
         numbers = torch.rand(size, ANALOGUES, 3, device=device, generator=generator)
         numbers[..., 1] = 100 * numbers[..., 1] - 50
         numbers[..., 2] = numbers[..., 2] < 0.5
-        analogues = {
+        extra |= {
             "analogue_numbers": numbers,
             "analogue_bits": torch.randint(
                 0, 256, (size, ANALOGUES, PACKED), device=device
             ).byte()
             & (torch.rand(size, ANALOGUES, PACKED, device=device) < 0.2).byte() * 255,
         }
-    return analogues | {
+    if cli.energy_bands:
+        extra |= {
+            "band_mz": (
+                50
+                + 450
+                * torch.rand(
+                    size, conditions, len(ENERGIES), MATCH_PEAKS, device=device
+                )
+            )
+            .sort(dim=-1)
+            .values,
+            "band_height": torch.rand(
+                size, conditions, len(ENERGIES), MATCH_PEAKS, device=device
+            ).half(),
+        }
+    if cli.reference_peaks:
+        measured = torch.rand(size, count, conditions, device=device) < 0.2
+        kept = MEASURED_SPECTRA * PREDICTED_EACH
+        predicted_mz[measured, kept:] = 0.0
+        heights[measured, kept:] = 0.0
+        extra |= {
+            "measured": measured,
+            "measured_instrument": torch.randint(
+                0,
+                len(INSTRUMENTS),
+                (size, count, conditions, REFERENCE_SPECTRA),
+                device=device,
+            ),
+        }
+    return extra | {
         "fingerprints": torch.randint(
             0, 256, (size, count, PACKED), device=device
         ).byte()
@@ -305,19 +365,15 @@ def synthetic_batch(cli: ProfileCLI, device: torch.device) -> dict:
         "listed": torch.ones(size, count, dtype=torch.bool, device=device),
         "truth": torch.randint(0, count, (size,), device=device),
         "scalars": torch.rand(size, count, len(SCALARS), device=device),
-        "priors": torch.rand(size, count, len(ABSENT_PRIORS), device=device),
-        "predicted_mz": 50
-        + 450 * torch.rand(size, count, conditions, PREDICTED_PEAKS, device=device),
-        "predicted_height": heights.half(),
-        "slots": torch.stack(
-            [
-                torch.randint(
-                    0, len(GLACIER_ADDUCTS), (size, conditions), device=device
-                ),
-                torch.randint(0, len(INSTRUMENTS), (size, conditions), device=device),
-            ],
-            dim=-1,
+        "priors": torch.rand(
+            size, count, len(ABSENT_PRIORS) + EXTRA_WIDTH, device=device
         ),
+        "predicted_mz": predicted_mz,
+        "predicted_height": heights.half(),
+        "slots": slots,
+        "match_mz": match_mz,
+        "match_height": match_height,
+        "match_class": match_class,
         "drops": torch.rand(size, FAMILY_COUNT, device=device) < FAMILY_DROP,
         "peaks": torch.randn(size, ENCODER_TOKENS, ENCODER_WIDTH, device=device).half(),
         "peak_pad": torch.arange(ENCODER_TOKENS, device=device)

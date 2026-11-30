@@ -7,7 +7,7 @@
 <script src="__PLOTLY__"></script>
 <style>
 :root { color-scheme: dark; --bg: #1a1a19; --card: #262624; --ink: #ffffff; --ink2: #c3c2b7; --grid: #383835;
-  --other: #75746e; --s1: #3987e5; --s2: #d95926; --bad: #e66767; --up: #3cc68f; --down: #f07a7a; --tint: #23324a; }
+  --other: #75746e; --s1: #3987e5; --s2: #d95926; --lead: #c9a3f5; --bad: #e66767; --up: #3cc68f; --down: #f07a7a; --tint: #23324a; }
 * { box-sizing: border-box; }
 body { margin: 0 auto; max-width: 1280px; padding: 12px 16px 40px; background: var(--bg); color: var(--ink);
   font: 14px/1.45 system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
@@ -33,6 +33,7 @@ h2 .note { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .chart { padding: 6px 4px 0; }
 .chart .caption { font-weight: 600; font-size: 13px; padding: 4px 8px 0; }
 .chart .caption .sub { font-weight: 400; }
+.split.wide { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
 .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-top: 12px; }
 .up { color: var(--up); font-weight: 600; } .down { color: var(--down); font-weight: 600; } .flat { color: var(--ink2); }
 .table { overflow-x: auto; padding: 0; }
@@ -59,7 +60,7 @@ tr.detail code { font-size: 11.5px; overflow-wrap: anywhere; }
 .filters label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
 footer { margin-top: 28px; }
 @media (max-width: 900px) { .tiles { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .split { grid-template-columns: minmax(0, 1fr); } }
+  .split, .split.wide { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) { th.hide, td.hide { display: none; } .tile .value { font-size: 22px; } }
 </style>
 </head>
@@ -73,7 +74,10 @@ footer { margin-top: 28px; }
 <section data-tab="submissions">
   <div class="tiles" id="tiles"></div>
   <h2>Public score evolution <span class="note">· hover a point for what it adds, click to open its row</span></h2>
-  <div class="card chart"><div id="evolution"></div></div>
+  <div class="split wide">
+    <div class="card chart"><div class="caption">By submission</div><div id="evolution"></div></div>
+    <div class="card chart"><div class="caption">Best score over time <span class="sub">· each point a new best</span></div><div id="record"></div></div>
+  </div>
   <div class="split">
     <div class="card chart"><div class="caption">Gain over the submission it builds on <span class="sub">· public score</span></div><div id="gains"></div></div>
     <div class="card chart"><div class="caption">Where we stand <span class="sub">· public leaderboard, teams per .01</span></div><div id="board"></div></div>
@@ -127,6 +131,13 @@ entries.forEach(e => {
   e.bestSoFar = best ? best.score : null;
 });
 const board = DATA.board;
+const notebook = board.notebook;
+const ceiling = Math.max(board.leader, best.score, notebook ? notebook.score : 0) + 0.03;
+const notebookLine = () => notebook ? [{type: "line", xref: "paper", x0: 0, x1: 1, y0: notebook.score, y1: notebook.score,
+  line: {color: css("--s2"), width: 1.2, dash: "dot"}}] : [];
+const notebookLabel = (x, xanchor) => notebook ? [{xref: "paper", x, y: notebook.score, xanchor, yanchor: "bottom", showarrow: false,
+  text: `Best public notebook ${fmt(notebook.score)}`, hovertext: `${esc(notebook.title)} · ${esc(notebook.ref)}`,
+  font: {size: 11.5, color: css("--s2")}}] : [];
 
 document.getElementById("generated").textContent =
   "Updated " + DATA.generated + " · " + entries.filter(e => e.score != null).length + " scored submissions";
@@ -184,18 +195,43 @@ function evolution() {
   const layout = base(narrow.matches ? 340 : 400);
   layout.xaxis = {...layout.xaxis, tickmode: "array", tickvals: scored.map(e => at.get(e)), ticktext: scored.map(e => e.id),
     range: [-0.6, last], title: {text: "submission", standoff: 6, font: {size: 11.5}}, showgrid: false};
-  layout.yaxis = {...layout.yaxis, range: [Math.min(...scored.map(e => e.score)) - 0.03, Math.max(board.leader, best.score) + 0.03], title: {text: "public MRR@25", font: {size: 11.5}}};
+  layout.yaxis = {...layout.yaxis, range: [Math.min(...scored.map(e => e.score)) - 0.03, ceiling], title: {text: "public MRR@25", font: {size: 11.5}}};
   layout.margin = {l: 56, r: 16, t: 12, b: 48};
   const ink2 = css("--ink2");
-  const reference = (y, text) => ({type: "line", xref: "paper", x0: 0, x1: 1, y0: y, y1: y,
-    line: {color: css("--other"), width: 1.2, dash: "dash"}});
-  layout.shapes = [reference(board.leader), reference(board.median)];
+  const reference = (y, color) => ({type: "line", xref: "paper", x0: 0, x1: 1, y0: y, y1: y,
+    line: {color, width: 1.2, dash: "dash"}});
+  layout.shapes = [reference(board.leader, css("--lead")), reference(board.median, css("--other")), ...notebookLine()];
   layout.annotations = [
-    {xref: "paper", x: 0, y: board.leader, text: `Leader ${fmt(board.leader)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: ink2}},
+    {xref: "paper", x: 0, y: board.leader, text: `Leader ${fmt(board.leader)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: css("--lead")}},
     {xref: "paper", x: 0, y: board.median, text: `Median team ${fmt(board.median)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: ink2}},
     {x: at.get(best), y: best.score, text: `<b>${fmt(best.score)}</b>`, showarrow: false, yshift: 16, font: {size: 12.5, color: css("--ink")}},
+    ...notebookLabel(0, "left"),
   ];
   Plotly.react("evolution", traces, layout, CONFIG);
+}
+
+function record() {
+  const records = [];
+  entries.forEach(e => { if (e.kind === "main" && e.score != null && (!records.length || e.score > records[records.length - 1].score)) records.push(e); });
+  const when = e => e.submitted.slice(0, 16);
+  const now = DATA.generated.slice(0, 16);
+  const traces = [
+    {x: records.map(when).concat(now), y: records.map(e => e.score).concat(best.score), mode: "lines",
+      line: {color: css("--s1"), width: 2, shape: "hv"}, hoverinfo: "skip"},
+    {x: records.map(when), y: records.map(e => e.score), mode: "markers+text", customdata: records.map(e => e.index),
+      text: records.map((e, i) => i === records.length - 1 || (i > 0 && e.score - records[i - 1].score >= 0.01) ? "#" + e.id : ""), textposition: "top left", textfont: {size: 11, color: css("--ink2")},
+      marker: {size: 10, color: css("--s1"), line: {color: css("--bg"), width: 2}},
+      hovertemplate: records.map(e => hover(e) + "<extra></extra>")},
+  ];
+  const layout = base(narrow.matches ? 340 : 400);
+  layout.margin = {l: 48, r: 16, t: 12, b: 48};
+  layout.xaxis = {...layout.xaxis, type: "date", showgrid: false, tickformat: "%b %d", dtick: 86400000};
+  layout.yaxis = {...layout.yaxis, range: [records[0].score - 0.03, ceiling]};
+  layout.shapes = [{type: "line", xref: "paper", x0: 0, x1: 1, y0: board.leader, y1: board.leader,
+    line: {color: css("--lead"), width: 1.2, dash: "dash"}}, ...notebookLine()];
+  layout.annotations = [...notebookLabel(1, "right"), {xref: "paper", x: 1, y: board.leader, text: `Leader today ${fmt(board.leader)}`, showarrow: false,
+    xanchor: "right", yanchor: "bottom", font: {size: 11.5, color: css("--lead")}}];
+  Plotly.react("record", traces, layout, CONFIG);
 }
 
 function gains() {
@@ -224,9 +260,10 @@ function standing() {
   layout.xaxis = {...layout.xaxis, range: [0, Math.max(board.leader, 0.5) + 0.02], tickformat: ".1f", showgrid: false};
   layout.yaxis = {...layout.yaxis, tickformat: ",d"};
   const marks = [[best.score, css("--s1"), `us ${fmt(best.score)}` + (board.rank ? ` · #${board.rank.toLocaleString()}` : "")],
-    [board.leader, css("--ink2"), `leader ${fmt(board.leader)}`]];
-  layout.shapes = marks.map(([x, color]) => ({type: "line", x0: x, x1: x, yref: "paper", y0: 0, y1: 1, line: {color, width: 2}}));
-  layout.annotations = marks.map(([x, color, text], i) => ({x, yref: "paper", y: i === 0 ? 1 : 0.9, text, showarrow: false,
+    [board.leader, css("--lead"), `leader ${fmt(board.leader)}`]]
+    .concat(notebook ? [[notebook.score, css("--s2"), `best public notebook ${fmt(notebook.score)}`]] : []);
+  layout.shapes = marks.map(([x, color, , dash]) => ({type: "line", x0: x, x1: x, yref: "paper", y0: 0, y1: 1, line: {color, width: 2, dash: dash || "solid"}}));
+  layout.annotations = marks.map(([x, color, text], i) => ({x, yref: "paper", y: 1 - 0.1 * i, text, showarrow: false,
     xanchor: "right", xshift: -4, yanchor: "top", bgcolor: css("--card"), font: {size: 11.5, color: css("--ink")}}));
   Plotly.react("board", traces, layout, CONFIG);
 }
@@ -268,7 +305,8 @@ function rows() {
   body.innerHTML = entries.slice().reverse().filter(e => showAll || e.kind === "main").map(e => {
     const chip = e.kind === "failed" ? '<span class="chip failed">✕ failed</span>'
       : e.pending ? '<span class="chip pending">pending</span>'
-      : e.kind !== "main" ? `<span class="chip">${esc(e.kind)}</span>` : "";
+      : e.kind !== "main" ? `<span class="chip">${esc(e.kind)}</span>`
+      : e.auto ? '<span class="chip">from Kaggle, not annotated</span>' : "";
     const gainClass = e.gain == null ? "flat" : e.gain > 0.0005 ? "up" : e.gain < -0.0005 ? "down" : "flat";
     const parent = e.parentEntry ? `#${esc(e.parentEntry.id)} <span class="sub">${esc(e.parentEntry.title)}</span>` : "–";
     return `<tr class="row${e === best ? " best" : ""}" data-index="${e.index}">
@@ -302,8 +340,8 @@ document.getElementById("rows").addEventListener("click", event => {
 document.getElementById("show-diagnostics").addEventListener("change", rows);
 
 function draw() {
-  tiles(); evolution(); gains(); standing(); times();
-  ["evolution", "gains", "times"].forEach(id => { const gd = document.getElementById(id); gd.removeAllListeners("plotly_click"); gd.on("plotly_click", event => {
+  tiles(); evolution(); record(); gains(); standing(); times();
+  ["evolution", "record", "gains", "times"].forEach(id => { const gd = document.getElementById(id); gd.removeAllListeners("plotly_click"); gd.on("plotly_click", event => {
     const index = event.points[0].customdata;
     if (index == null) return;
     if (!document.querySelector(`tr.row[data-index="${index}"]`)) {

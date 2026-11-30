@@ -4,8 +4,65 @@ Ideas not yet run, with the evidence behind each. Built, measured or dropped ide
 [Closed ideas](closed-ideas.md); active work is in [Ongoing work](../ongoing/INDEX.md). Board values are public
 leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../research/evaluation/board-like-metric.md).
 
+## High priority: one-model ranker gap-closing queue (2026-11-25)
+
+Ordered levers adapted from the top public notebooks (real board ceiling .509 vs our best ranker submission 53 at .449; [public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)) to our one-model deep ranker. None requires retraining the joint model, encoder, decoder, MIST, or GLACIER; all sit downstream of the joint pack and retrain only the ranker (~25 min).
+
+| # | Lever | Est. board ↑ | Component(s) affected | Retrain / new store needed |
+|---|---|---:|---|---|
+| 1 | Direct raw peak-to-peak library matching (`train + ExtLib`) — **validated on fold 0 (2026-11-25): `+1.5 ± 0.2` unbiased, `+0.9 ± 0.4` truly clean vs sub 53; pending board** | +.020 to +.035 | `crossencoder/` (`library_match.py`, `model.py`), `predict_ranker.py`, Kaggle `bank_peaks` | Done on `fold0` (`fold0-libmatch-cool-e3-0.5`; [ranker queue](../ongoing/ranker-queue.md)); remaining: visible replay + Kaggle `bank_peaks` upload. |
+| 2 | Cross-mass library analogue propagation (±200 Da) — **validated on fold 0 (2026-11-25): `+0.4 ± 0.1` over `libmatch`, `+1.9 ± 0.2` over baseline, `+1.6 ± 0.5` truly clean vs sub 53** | +.010 to +.025 | `crossencoder/analogue_match.py`, `build_crossencoder_caches.py`, `predict_ranker.py` (reuses `bank_peaks/`, zero new Kaggle datasets) | Done on `fold0` (`fold0-libmatch-anamatch-constant/checkpoints/epoch-6.ckpt`; [ranker queue](../ongoing/ranker-queue.md)); ready for board or Wave B. |
+| 3 | 1-step biosynthetic derivatives (`Virtual NPs` / `P5 Tail`) as a 4th candidate channel — **CPU recall gate PASSED (2026-11-25): 41.6% strict 1-step recall on missing class-3 novel COCONUT truths (`16.7% → 51.4%` upper bound)** | +.006 to +.020 | Candidate generation (`Candidates` + derivative store/generator), `predict_ranker.py`, shared GLACIER store (`predict_missing`) | Gate passed; next: derivative store + rebuild `candidates` + incremental GLACIER + Wave B ranker fit (~25 min). No joint or de novo rebuild. |
+| 4 | Natural-product source priors (`NPX`, LOTUS, NPAtlas, `enveda-180`) + NP-aligned training / decoupled prior head (+ signed −1.5 ppm mass error) | +.005 to +.015 | `crossencoder/priors.py` (sidecar prior table + LightGBM `NPX`), `training.py` (NP reweighting or decoupled prior head), `predict_ranker.py`, Kaggle priors dataset | Ranker retrain (~25 min) + rebuild `priors/` (~30–60 min CPU) + update Kaggle `casmi-ranker-priors` dataset. *(Only needs `candidates`/de novo/incremental GLACIER if un-banning `massspecgym_train` NPs from class 2/3.)* |
+| 5 | Two-pass transductive test-set neighbour network (`Omni-Adduct N-1c`) | ≤ +.005 | `crossencoder/` (`batches.py`, `model.py` analogue/network inputs), `predict_ranker.py` (two-pass inference loop over `test.parquet`) | Ranker retrain (~25 min) + within-fold spectral graph & Pass-1 OOF cache on `fold0` (~15–30 min). No new Kaggle reference store (computed live on `test.parquet`). |
+
+1. **Direct raw peak-to-peak library matching (`train + ExtLib`) inside the ranker — stop demoting exact library matches (2026-11-22 → 2026-11-25).** Submission 41 (`fold0-full-e4`, public .442) scored visible .822 against .957 for sub 31 (76 of 238 visible exact hits at ranks 2-5); submission 53 (`fold0-priors-e4`, public .449) is still .830 against the stack's .998. On fold 0 (`fold0-priors-e4`), exact copies score rank-1 .704 / MRR .823 against the base's .950 (timsTOF −20.5); on the 305 lost exact copies, 99.7% had `spectral_rank == 0` (median `spectral_score` .962) yet lost to a non-bank candidate 94.4% of the time. Simultaneously, on clean class-2 COCONUT losses (`54 / 437`), 59.3% are beaten by a labelled `bank` decoy from the spectral list, and `--bank-extra` through encoder cosine gave +.000 (sub 52) while public `ExtLib` raw-peak matching gives +.007. Earlier attempts: `own-timstof-reference-e4` on tier A (.978 against .453 on those lists, losses elsewhere), and `--reference-peaks` (lifted fold-0 exact copies .849 → .906, but failed on visible in sub 47: .809, .910 when truths' blocks were blanked; [fold-0 fits](../validation/runs/one-model-ranker/fold0-arms.md#first-fold-0-fits-queued-2026-11-22), [lookup arms](../validation/runs/one-model-ranker/lookup-arms.md), [fold-0 kernel](../validation/runs/one-model-ranker/fold0-kernel.md#reference-peaks-in-the-kernels-class-2-world-2026-11-23-0905)). Root cause in `references.py` / `batches.py`: `--reference-peaks` overwrote GLACIER's 32 peaks with 16 peaks of one static bank spectrum picked by peak count (`MEASURED_SPECTRA = 1`), and `measured=True` was a negative in 83% of training lists. Next form: full-resolution raw-peak match scalars per candidate (`max_direct_entropy`, `max_shifted_entropy`, `matched_peaks`, `n_ref_spectra`, gap to list best) computed across all allowed `train + bank-extra` spectra, identically in worlds 0/1/2 and the kernel, **without** overwriting GLACIER peaks. On tier A the leader's raw-peak similarity is median 1.000 for copy truths and at most .978 for class-2 decoy leaders; on fold 0 exact-copy AUC is .9998 (.935 non-copy class 1).
+2. **Cross-mass library analogue propagation (±200 Da) in the ranker (2026-11-25).** `fold0-priors-e4` trains and serves with `analogues = False`, seeing only `neighbour` (max Tanimoto to same-mass ±10 ppm top-5 spectral hits). In the public stack, ±200 Da precursor-shifted modified-cosine / entropy analogue propagation against the reference library is the single strongest class-2 NP witness (.521 class-2 NP MRR alone against .468 for fingerprints; [public gap ranking](../research/review/2026-11-16-public-gap-ranking.md)). Most of the code already exists (`inference/analogues.py` and `model.py`'s `analogue_inputs`, never run on `fold0/holdout/packs/roles`); run the `analogues` cache stage on fold 0 and enrich with summary scalars (`max sim³·Tanimoto`, `sim⁶·Tanimoto`, `sim¹·Tanimoto`, polarity-matched forms, and 23-edit chemical mass-difference plausibility) alongside the analogue memory tokens. Also creates the interface reused by item 5.
+3. **1-step biosynthetic derivatives (`Virtual NPs` / `P5 Tail`) as a 4th candidate channel (2026-11-25, consolidates rule-based analogues).** On `fold0-priors-e4`, class-3 novel COCONUT truths (`n = 395`) have only **16.7%** `listed` recall from our diffusion decoder (`MRR@25 = .105`), against 47.4% on `enveda-180` synthetics (`.385`); yet when a class-3 COCONUT truth *is* listed, our ranker scores it at **.665 MRR** (`.627` novel). In the public line, the only clean paired gain above .505 is 47.7M 1-step biosynthetic derivatives of the 710k COCONUT/LOTUS/train pool (`casmi26-vt0`, ~45 single-step edits `±Me, ±OH, ±O, ±Ac, ±sugar, ±H2`: .505 → .509 `+.004` paired, and `+.008` on .492 → .500), plus Engine-1 transformable-first analog derivation (`P5 Tail`, `+.002`; [public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)). Earlier unverified reports on ~34 edits / 46 one-step rules gave 39–65% candidate recall and .175–.37 MRR@25 on close-relative hidden NPs (median nearest Tanimoto .80), though standalone replacement scored .451 vs .472 on an earlier board. First step (10-min CPU gate): measure what fraction of our 83.3% missing fold-0 class-3 novel COCONUT truths are 1-step biosynthetic derivatives of another COCONUT/LOTUS/train structure. If recall jumps, shortlist top derivatives by predicted-fingerprint `f·z` + leave-one-out plausibility prior and inject them into `Candidates` so GLACIER + our one-model ranker score them natively alongside pool and diffusion candidates.
+4. **Natural-product source priors (`NPX`, LOTUS, NPAtlas, `enveda-180`) + NP-aligned training or decoupled prior head (2026-11-24 → 2026-11-25).** Add LOTUS, NPAtlas and `enveda-180` membership plus a learned stereo-free natural-product likeness logit (`NPX`, LightGBM on NP registries vs `enveda-180` synthetics) as candidate prior columns beside `coconut` (`store.PRIORS` / `crossencoder/priors.py`), plus signed / timsTOF-calibrated ppm error (timsTOF offset about −1.5 ppm; today `mass_error` is unsigned, median `|ppm|` 2.02 on `enveda-180` vs 0.19 on MassBank). Public evidence: the 710k train ∪ COCONUT ∪ LOTUS pool + `NPX` (about +.004 across pages) + `E180X` (`enveda-180` non-NPs demoted, +.001) ([public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)); depositor classes read mostly redundant locally ([depositor priors](../research/encoder/depositor-priors.md)) yet gained +.007 on the board (sub 53). Earlier local read: NP-likeness and COCONUT fields no gain ([data rules](../data/data-rules.md)). **Anti-inversion requirement (2026-11-25):** on `fold0/holdout`, because `massspecgym_train` removes most GNPS/MoNA/RIKEN/MassBank NPs from class 2/3, only **9.3%** of class-2 truths (`985 / 10,595`) and **2.7%** of class-3 truths (`164 / 6,102`) are COCONUT while **66%–79%** are `enveda-180` synthetics. Naive fitting on unweighted `fold0` will invert `NPX` and `enveda-180` weights; pair these columns with NP-reweighted training (or restoring `massspecgym_train` NPs under `--mask-seen-forward` / role-split GLACIER) or an explicit decoupled additive prior head.
+5. **Two-pass transductive test-set neighbour network (`Omni-Adduct N-1c`) (2026-11-25).** The one remaining external information source our ranker lacks: other test molecules' candidates from the same biological extract (`≤ +.005` public board across `Omni-Adduct N-1c` + `D-L1`; [public pass](../research/review/2026-11-22-public-pass.md)). Native form: Pass 1 scores all test molecules with network features dropped; build a same-adduct modified-cosine graph over `test.parquet` (`≥ .60`, `≥ 6` matched peaks, down-weighted `0.5×` off the 23 NP edit masses); Pass 2 feeds each candidate's Pass-1 neighbor-propagated Tanimoto support (`Σ w_ij⁴ Σ_k p_j(k) Tan(c, k)`) into item 2's analogue channel (trained on fold 0 with a within-fold spectral graph, self-structure masked, and family dropout so Pass 1 stays in-distribution). Lowest priority of the five: small ceiling for 1–2 days of code, cleanest after item 2 lands.
+
 ## Retrieval
 
+- **Fold-0 ranker: Multiplex's class-1 gain without its class-2 loss in one training (user, 2026-11-22).** Adding the
+  fold-0 Multiplex set (`fold0-multiplex-e4`, `--extra-root fold0/multiplex`) gave, paired against `fold0-full-e4`, class 1
+  novel +2.2 ± .2 and class 2 novel undocumented −1.9 ± .2, so board-like stayed level (public .440 against .442). The
+  aim is one training that keeps both. The fix must change what the model sees, not a share or weight knob
+  ([fold-0 fits](../validation/runs/one-model-ranker/fold0-arms.md#first-fold-0-fits-queued-2026-11-22)).
+  Flip read (CPU, 2026-11-22, saved fold-0 scores): the Multiplex lists are easy. Their truth is a de novo candidate in
+  75% (hold-out class 2: 58%), with a de novo share of .38 against .20, and it is the Bernoulli leader (median rank 1
+  against 2), because isomer-free molecules have no same-formula rivals. So the Multiplex ranker moves score towards de
+  novo candidates and high Bernoulli in every world: within-list correlation of the score shift with `novo` is .19 /
+  .35 / .42 and with `bernoulli` .19 / .38 / .46 for classes 1 / 2 / 3. In class 1 that lifts `enveda-180` (+3.3 on
+  2,474 lists), where the truth is often the top de novo sample. In class 2 it loses 616 lists, mostly `enveda-180`
+  (−2.0 on 4,804). There the new winner is a de novo candidate in 81% of the lost lists; the truth is in 38%.
+  Candidate fixes: Multiplex molecules as class-1 lists only, where the gain is; or Multiplex class-2 lists given
+  same-formula rivals, so they stop teaching that the de novo leader wins.
+  The second fix is built as arm 2: the label's close isomers are no longer masked
+  ([ranker queue](../validation/runs/one-model-ranker/fold0-multiplex-priors.md#arm-2-multiplex-without-the-de-novo-lesson)). It moves the leader shares
+  by only 1-2 points of a 20-point gap: Bernoulli leader .609 → .603 against .414 on the hold-out, top de novo .550 →
+  .529 against .341. The lists already hold about 100 same-formula rivals (hold-out 104). The rivals are there; they
+  lose because the joint's draw and bits are surer on Multiplex chemistry (truth Bernoulli +4.6 over the best rival,
+  hold-out −4.6). The class-1-only fix needs Multiplex spectra in the bank export, so it is not built.
+  A third route, de novo scalars zeroed on Multiplex lists (`--extra-novo-blind`), is built and queued under arm 2.
+  Read 2026-11-23 (before the 2026-11-24 fixes): `fold0-combined-multiplex-blind-e4` lost class 2 novel undocumented
+  −1.8 ± .2 against the combination, so Multiplex lists cost class 2 even without the de novo inputs; the rivals arm was
+  the night's filler and has no read ([fold-0 results](../validation/runs/one-model-ranker/fold0-arms.md#results)).
+- **Own collision energy for the ranker's predicted peaks (held for later by the user, 2026-11-22).** Submission 36
+  gained +.001 on the stack by predicting GLACIER and ICEBERG at each spectrum's own mean energy, rounded to 1 eV, in
+  place of the nearer of 20 and 40 eV. On the fold-0 hold-out, 14% of spectra have no energy and 40% sit at 20 or 40 eV.
+  79% of molecules have a spectrum elsewhere: 60 eV (49.6k spectra), then 10-14 and 24-30 eV. Exact own energy adds
+  about 0.96× the current ICEBERG pairs, about 15 h [est.], because ICEBERG builds one tree per energy. A 60 eV pair for
+  molecules with a spectrum at 50 eV or more adds 0.32×, about 5 h. GLACIER at exact energy costs under an hour. The
+  stores key pairs by structure and condition class, so the energy has to join the key, and the kernel needs the same
+  rule.
+- **Distil ICEBERG into GLACIER (2026-11-24).** Fine-tune the role-table GLACIER on ICEBERG's predicted spectra for
+  structures outside fold 0 (bank and pool candidates), beside its measured targets. ICEBERG's chemistry then reaches
+  the ranker through the GLACIER peaks it already reads, so neither the ranker nor the kernel needs an ICEBERG store or
+  stage. Evidence: ICEBERG as an inference-only rerank lost .011 (submission 49) and as ranker tokens .032 (46, a
+  leaked fit), while on the stack it gained +.018. The ranker on GLACIER peaks alone (41, .442) already matches the
+  stack with ICEBERG (29, .442), so ICEBERG adds little beside GLACIER at inference. It may still teach GLACIER.
+  Leak rule: no fold-0 structure may appear among the distillation targets.
 - **One-model ranker as rank, then rerank the top 25 (user's idea, 2026-11-19).** One training with two heads. Head 1
   scores the whole list from the spectral match, fingerprint and priors. Head 2, the cross-encoder with predicted-peak
   tokens, sees only head 1's top 25 and adds a residual starting at zero. The cut is detached, and each head has its own
@@ -13,56 +70,66 @@ leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../re
   spectral order by default (.963 plain spectral order against .968 for the fast base on the class-1 replay), while the
   one-model ranker re-decides every list and steps over true leaders at about the rate of its training draw.
   Submission 31 scored .412, against .431 for the fast base
-  ([review](../research/review/2026-11-19-ranker-vs-champion.md), [board](../ongoing/ranker-external-truths.md)).
+  ([review](../research/review/2026-11-19-ranker-vs-champion.md), [board](../validation/runs/one-model-ranker/external-truths.md)).
   The ranker sees GLACIER peaks only; ICEBERG tokens are a candidate input for head 2. Fine-tuned ICEBERG moved the
   board on the fast base: submission 29 .442 against .431 ([ICEBERG submissions](../validation/submissions/iceberg-submissions.md)).
   GLACIER is cached for every list candidate; ICEBERG needs a new cache, about 12 h on the local GPU for tier A [est.,
-  not profiled]; fold 0 of [data splits](../ongoing/data-splits.md) is about 2.5× tier A, because it builds each fragment tree step by step.
+  not profiled]; fold 0 of [data splits](../data/data-splits.md) is about 2.5× tier A, because it builds each fragment tree step by step.
 - **Ring-system head read on its own, bias at the label prior.** The topology oracle says a perfect ring-system
   predictor lifts the 1,925 held-out class-2 lists from MRR .569 to .734. The overnight multitask (2026-11-18) left
   the ring head underfit: zero-bias start, recall@1 .25. It also cost bits (`[M+H]+` isomer RR .758 → .745). First
   read: a ring head on frozen carrier-MIST embeddings, bias initialised at log(prior), judged on recall@k and then on
   the unfitted candidate term ([overnight 2026-11-17](../validation/runs/overnight-2026-11-17.md#mist-topology-fine-tune-results-0431-0450-no-go)).
-- **Prior-free reading far from the library.** With the prior-dropout encoder, the truth's Bernoulli median rank
-  without the prior beats the prior below nearest Tanimoto .6: 6,941 vs 19,157 (<.4), 768 vs 1,375 (.4-.6). The
-  prior wins above .6. Needs a prior-dropout encoder off the simulated line and a gate on the best-neighbour cosine,
-  which I1's fusion already conditions on
-  ([overnight](../validation/runs/overnight-2026-11-17.md#e4-prior-dropout-by-distance-band-0055)).
 - **Ranker inside the joint fine-tune.** Train the one-model ranker in the same run as the joint encoder → MIST →
   decoder model, so the ranking loss teaches the encoder to separate isomers. Lists are refreshed every few epochs
   (structure-keyed GLACIER cache stays valid); leakage of training structures is the decoder's problem too and gets
   the same answer (bit noise). Only ICEBERG's intensity network could join end to end; its fragment generator cannot.
-- **Fragment-match score as a scorer feature.** The graph-free fragment scorer gave +.037 [+.017, +.058] on 359 board
-  class-2 rows as a feature of the gated scorer (board-like .342 → .352 outside MassSpecGym training), but was never
-  checked on top of the GLACIER rerank, on the timsTOF set or on the visible test
-  ([fragment scorer](../validation/runs/fragment-scorer.md)).
 - **External and newer public spectra as bank references** (data fix C2). Strong matches from libraries outside
   `train.parquet` promoted late gave about +.003 to +.009 in the public notebooks. Sources: MassBank 2026.03 (about
   3.1k CyanoMetDB plus 1.4k other spectra), the GNPS export delta (1.0M against our 220,849), and the Multiplex
   Synthesis Library (211,818 spectra of 77,177 new passing structures, positional labels often wrong;
-  [audit](../research/external-spectra.md#multiplex-synthesis-library)), pending a forum answer on Multiplex.
+  [audit](../research/external-spectra.md#multiplex-synthesis-library)). The host allows Multiplex as an inference-time reference library (D/757307, 2026-11-21).
   2026-11-14 [key audit](../research/external-spectra.md#massbank-202603-and-multiplex-against-our-labelled-structures-2026-11-14):
   MassBank 2026.03 adds only 2,880 new test-adduct spectra; Multiplex 203,175, unmeasurable on validation.
   0.5-2.2 GB of downloads, bank refresh only, no training
   ([data audit](../research/review/2026-11-12-data-audit.md)).
-- **Depositor priors** (data fix C3). PubChem `SID-Map` depositor classes (never the NIST depositor). ChEBI and
-  PubChemLite membership already gave +1.1 board-like in the open-regime union
-  ([version 5](../research/encoder/forward-models.md#version-5-database-memberships-2026-11-14)); depositor classes are
-  the untried remainder.
-- **Protected candidate merge.** Keep generated candidates below a protected database list. Participants report
-  generated parents lowering .464 to .456, and the oracle agrees that de novo adds little above a database list
-  ([retrieval next steps](../research/encoder/retrieval-next-steps.md)); today one scorer ranks all lists.
-- **Rule-based analogues: search, edit, rank.** Natural products come in families, so a new one is often a known one
-  plus or minus a sugar (162.05 Da), a hydroxyl (16.00), a methyl (14.02), an acetyl and similar. For each of about
-  34 common edits of mass Δ, look up pool structures of mass M − Δ, keep the ~20 whose fingerprint best matches the
-  predicted one, apply the edit at every possible site with about 46 one-step reaction rules (~40 candidates of the
-  right mass), and rank them on fragment explanation, fingerprint match and similarity. Reported elsewhere
-  (unverified): on natural products hidden from library and pool, the truth reaches the candidate set for 39-65% and
-  MRR@25 is .175-.37 against .10-.26 without it; fingerprint match alone as the ranker added only .016. Those
-  benchmark molecules almost all have a close pool relative (median nearest Tanimoto .80), and on the leaderboard the
-  approach scored .451 against .472 without it, so try it as evidence or for close relatives only.
+- **Depositor priors** (data fix C3). PubChem `SID-Map` depositor classes; a flag including the NIST depositor is allowed (D/760328, 2026-11-22). A candidate
+  prior for the one-model ranker. ChEBI and PubChemLite membership gave +1.1 board-like as features
+  ([version 5](../research/encoder/forward-models/glacier-rerank.md#version-5-database-memberships-2026-11-14)). Table built and read
+  on fold 0 without a fit (2026-11-22, [depositor priors](../research/encoder/depositor-priors.md)): with the SID-count
+  bin held, the natural-product and metabolome classes match ChEBI and PubChemLite, and holding those flags too takes
+  them to chance. What remains is small and of doubtful transfer: spectral (likely leak), vendors +.03, patents −.03,
+  medchem. Low priority for a fit.
+  Fitted 2026-11-23 as `--extra-priors` with the adduct-pattern prior (arms 4 and 4b): class 2 novel undocumented +.9 ±
+  .2 on fold 0 against the ICEBERG parent, before the 2026-11-24 fixes; ranker B (energy bands plus these priors) is
+  unread ([fold-0 results](../validation/runs/one-model-ranker/fold0-arms.md#results)).
+- **GLACIER: keep the natural-product gain past pass 1 (2026-11-23).** In the role-table GLACIER run
+  ([GLACIER fine-tune](../validation/runs/glacier-finetune.md)) novel COCONUT truths peak at
+  pass 1 and fall after it, paired against pass 1 on 1,688 molecules: 1.5 passes −.019 ± .006, 2.0 −.011 ± .006, and a
+  tenth-of-a-pass cooldown from pass 1 −.017 ± .005 (the same sign in both random halves each time); all COCONUT is
+  flat, and non-COCONUT truths keep rising (+.014 ± .010 at 2.0). COCONUT is 30% of the training rows but 9% of the
+  distinct structures (about 19k of 212k; RIKEN, GNPS, MoNA hold many spectra a structure, `enveda-180` is 656k rows
+  of synthetic chemistry), so later passes and the cooldown fit the training chemistry at the expense of new natural
+  products. Candidates: weight averaging with the pass-1 or released weights, weight decay, or more distinct natural
+  products in training (external spectra); decide on novel COCONUT. *(Update 2026-11-28: `WiSE-FT`, checkpoint averaging, `--per-structure 9`, uncapped `--per-group`, and `--np-weight 2.0` all lost in [GLACIER fine-tune](../validation/runs/glacier-finetune.md) and `glacier-np-fold0`; active fix in [48-hour queue](../validation/runs/post-phase-3-queue/glacier-fold0-clean.md) restores `batch_size = 32, lr = 1e-4` with `0.5`-pass cooldowns and replaces Orbitrap-heavy `list_read.py` with external `GlacierOODEvaluator`.)*
 
 ## Decoder training
+
+- **Refresh the joint's kNN memory every epoch.** Both `joint-roles` runs (2026-11-21) blew up their formula
+  loss early in epoch 6 after a stable stretch: at 2e-4 from step 9,509 (.010 → .03-.11, retrieval up, epoch-6 encoder
+  formula top-1 .686), at 1e-4 from step 9,760 (.005 → .085 within 50 steps). Same seed and batch order but 250 steps
+  apart, and the joint has no epoch schedule (teacher fade off, constant rate). The joint only updates the memory
+  online for the rows a batch visits (`modeling/encoder.py:143`), while the encoder screen re-embeds the whole bank each
+  epoch (`refresh_memory`, `training/lightning.py:360`) and stayed stable at 2e-4; stale keys for unvisited rows as the
+  encoder drifts is the hypothesis (unverified). Test: `refresh_memory` at each joint epoch start, read on the loss
+  watcher and the epoch reads.
+
+- **Third decoder pretraining pass.** Pass 2 of `pretrain-full-t512` was still rising at its last reads (novel p̂
+  with the true fingerprint and formula, 1,024 deciding molecules × 16: pass-1 end .719, 1,100k .784, 1,300k .798,
+  1,400k .807, 1,500k .812), about +.007 a 100k steps, with no plateau
+  ([training length](../validation/length-recipe.md)). About 13 GPU hours from `pass-2.ckpt` at constant rate with
+  the same stop rule. Check first how much of pass 2's gain survives cooldown (pass-2 + cooldown against pass-1 +
+  cooldown in the night chain's pick). Deferred by the user 2026-11-21.
 
 - **Joint fine-tune with the encoder's fingerprint at full weight.** The joint fine-tunes (v4, v5) weight the
   encoder's bit BCE at 0.1, against 1.0 in `ft-512-b3`, and let the decoder's gradient reach the encoder bits through
@@ -88,11 +155,6 @@ leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../re
   - **Rejection audit's de novo items.** The MIST formula judge, the simulated-fragment encoder stage, simulated-COCONUT
     MIST, rank-loss MIST, the bit refiner and isomer-contrastive MIST, each on merged-64
     ([rejection audit](../research/review/2026-11-16-rejection-audit.md)).
-- **Second full-cache pass at token width 512.** `pretrain-full-t512 --resume --pretraining.epochs 2`, then a
-  `-cool2` branch from `pass-2.ckpt`. Pass 1 was still falling at its end (graph .0957 → .0935 over the last 175k
-  steps, .0919 after the cooldown), and the full cache against 5M is worth p̂ +.0214 ± .0042. About 12.6 h plus 1.3 h;
-  taken off the queue on 2026-11-12 for encoder passes
-  ([full-cache pretraining](../validation/runs/full-cache-pretraining.md)).
 - **Decoder input and loss simplification.** On the 2026-11-04 short pretrainings, dropping the per-atom cycle counts
   and six-walk, dropping the pair walk counts, and RRWP (K = 16) in place of four structural feature groups all came
   out level, RRWP also on the best decoder; none was ported, and `src` still computes the adjacency powers twice
@@ -113,28 +175,31 @@ leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../re
 
 ## Sampling and inference
 
-- **ICEBERG at each spectrum's own collision energy.** Rule 6 predicts at the nearer of 20 and 40 eV to the list's
-  mean energy. In `enveda-np-examples`, 26% of spectra are at 60 or 80 eV and 34% are stepped (20/50, 20/40/60,
-  20/40/60/80), and the generator-tuned ICEBERG trains on energies rounded to 1 eV. It changes scores, not reach,
-  so it belongs with whichever rank-1 setup wins
-  ([setups](../research/review/2026-11-20-iceberg-submission-setups.md)).
+- **Speed up the de novo draw's large-molecule tail.** The fold-0 masked draw (`sample_crossencoder_novo.py --world
+  masked`, 417 batches in molecule-size order, 2026-11-21) ran at 100% GPU and 333 W of 350 W, so it is compute-bound,
+  and its batch time grew from about 19 s to about 150 s at the largest molecules (about 5.5 h in all), consistent with
+  the denoiser's atom-pair attention growing with the square of the atom count. Profile the tail batches, then try the
+  output-identical levers first: fused attention (SDPA or flash) in the denoiser, bf16 through the sampling loop,
+  batches cut by an atom budget. Fewer diffusion steps or samples change the draws and need a paired read.
+- **Speed up the ranker pack's `candidates` stage.** On the `w24` hold-out (2026-11-28) about 23 of 25 min went to
+  RDKit work (decoding 521k new pool names, 5.5M cached, and parsing de novo draws) on 8 workers of 32 cores: the cap
+  is RAM, because the parent holds 23 GB before it forks. `world_frame` (about 100 s per world) and `finished` are
+  single-threaded Python loops (`crossencoder/candidates.py`), and the pool-name cache is per set, so benches do not
+  share decoded rows. Levers: fork before loading the big tables (or load them in the workers) to lift the worker
+  cap, one shared name cache across sets, vectorised `finished`. Profile first; py-spy needs ptrace permission here.
 
-Evidence for the first five items is the [generation audit](../research/evaluation/generation-audit.md) of 2026-11-04
+Evidence for the next four items is the [generation audit](../research/evaluation/generation-audit.md) of 2026-11-04
 on `unfold-e5` (CPU probes on the 256 validation molecules under 30 heavy atoms, 64 samples for small and 32 for
 medium molecules). For molecules of about 25 heavy atoms, the bulk of the hidden test, inference changes give 1-2%
 found at best: the gains there come from training the decoder. Since retrieval, de novo matters mostly for class 3.
 
-- **Rank fusion.** Rank by rank score + 2·ln(sample count) + 0.02·(log-likelihood of the candidate's bits under the
-  predicted bit probabilities). At 64 samples MRR .122 to .146 under 30 atoms and .203 to .246 on small molecules,
-  cross-validated on two halves; neutral at 16 samples. Weights rest on 52 found molecules. Today the de novo list is
-  ranked by count inside the candidate scorer.
 - **Validate at the Kaggle setting.** Validation uses 16 samples and Kaggle 64, and the better ranking flips between
   them (count ranking hurts at 16, helps at 64). Score at least the final epoch with 64 samples and the submitted
-  ranking, or fusion cannot be tuned.
+  ranking.
 - **Fewer steps, more samples.** 25 steps with the exact two-step posterior (the noise kernels compose): found from
   noise 23.4% at both 50 and 25 steps. Found on small molecules 24.8%, 30.0% and 34.7% at 16, 32 and 64 samples;
   medium 1.3% to 1.8% from 16 to 32. Spend the saved steps on samples (up to about 500), weighted toward small
-  molecules, after rank fusion so MRR follows.
+  molecules.
 - **Formula-kept repair.** 4.1% of valid samples lose their formula; in all 62 of 62 mismatches one atom ends 2 bond
   orders short after the greedy upgrades (C 49, N 13) and RDKit adds 2 H. A hydrogen-transfer repair fixed 60 of 62.
   None was the truth, so the gain is about 4% more usable samples. Recheck on the joint solver, whose fallback keeps
@@ -189,7 +254,7 @@ found at best: the gains there come from training the decoder. Since retrieval, 
     It holds at 64 samples.
 
   Next:
-  1. Rebuild the validation and mined tables with it and refit. The formula weights also change MIST's
+  1. Rebuild the one-model ranker's sets with it and refit. The formula weights also change MIST's
      retrieval fingerprint, so the ranker must be fitted on judged inputs.
   2. Ship the judge checkpoint as a dataset, with the re-weighting in the kernel's joint step.
 
@@ -197,6 +262,11 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   fine-tuned MIST-CF ranking the full candidate list, with a listwise objective, could pass the 95.5% ceiling.
   Never tried: the 2026-11-14 probe used released weights only ([MIST-CF](../research/encoder/mist-cf.md)).
 
+- **Autoregressive formula head.** A chain over the 8 hetero counts with prefix masks from the enumerated list
+  replaces the Gaussian head, the 512 sampled negatives and `chosen_nll`; exact likelihood, proper top-4 weights, a
+  sampler without votes. Expected 0 to +1.5 points of top-1 [est.], a likely tie at one screen's resolution: 324 of
+  382 roles-screen errors are rare-element isobaric swaps and the full-list softmax gave no gain. Design and screen in
+  [formula decoding head](../research/encoder/formula-decoding-head.md#6-screen).
 - **Formula scoring from fragments.** SIRIUS and its derivatives are banned; MIST-CF is named on the data page.
   Measured 2026-11-03 on frigid-e5 (503 molecules, top 256 candidates): the share of MS2 intensity explained by
   protonated or deprotonated closed-shell subformulas raised top-1 from 80.7% to 82.1% (cross-validated +0.8 and
@@ -209,8 +279,20 @@ found at best: the gains there come from training the decoder. Since retrieval, 
 
 ## Representation
 
+- **Encoder fingerprint losses** (user, 2026-11-21). Every encoder screen kept the per-bit BCE
+  (`src/enveda_casmi/training/lightning.py:392`, weight 1.0, `certain`-weighted); no fingerprint-loss variant was
+  screened. MIST's fine-tune trains its sigmoid bits on cosine distance + 0.1 Tanimoto distance + 0.4 iterative
+  cosine on the intermediate outputs (`scripts/adhoc/finetune_mist.py:394`), with weighted, rank and isomer
+  variants available, and it beats the encoder on isomer ranking (.672 against the encoder bar .518), though part of
+  that gap is its subformula-annotated input. Explore the loss family on the encoder-screen recipe (2e-4): MIST's
+  set loss in place of BCE, the listwise and isomer-decoy terms, and weighted bits. Read bit recall and precision,
+  the timsTOF retrieval loss and isomer RR, and check calibration: the bit probabilities feed the decoder's bit
+  tokens and the Bernoulli likelihood terms, so a cosine-trained head needs a fitted scale before those reads, and
+  the .5 blend with MIST may gain less from a MIST-like encoder. About 1 h a screen; a new encoder means a new
+  joint and new fold-0 lists.
+
 - **Distillation as encoder pretraining** (set aside 2026-11-08 by the user;
-  [pretraining alternatives](../research/encoder/pretraining-alternatives.md)). Noisy-student on GeMS-A (option 1): a
+  [pretraining alternatives](../research/encoder/pretraining-alternatives/INDEX.md)). Noisy-student on GeMS-A (option 1): a
   frozen fine-tuned encoder with its kNN memory labels clean GeMS spectra with its query and bit probabilities, and a
   new backbone regresses both from noised copies; the only option that trains the kNN query and the readout on the
   real task's targets; needs a teacher-init control. DreaMS-embedding distillation (option 4): a one-minute probe,
@@ -228,22 +310,9 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   −.036. On the 332 held-out timsTOF molecules only the 60 natural products ordered sub 16 and 18 as the board did;
   GNPS and Enveda-180 queries did not ([held-out replay](../validation/submissions/sub18-diagnosis.md#held-out-timstof-replay-six-kernels-1505)).
   Joint models trained on 5 folds would make all 250 `enveda-np-examples` structures held-out natural-product queries
-  for an encoder retrieval read, and give the ranker out-of-fold training rows. [Data splits](../ongoing/data-splits.md#roadmap-user-2026-11-20) keeps it open as a later, optional
+  for an encoder retrieval read, and give the ranker out-of-fold training rows. [Data splits](../data/data-splits.md#roadmap-user-2026-11-20) keeps it open as a later, optional
   preranking K-fold.
-- **One `refit_ranker` command per retrieval bundle.** Sub 18 shipped a scorer fitted on another encoder's features.
-  Today's refit chain (`outputs/experiments/joint-retrieval/v4blend`) took validation lists, mined lists, tables,
-  GLACIER union features and fits by hand. One command from the kernel's own code would run after every encoder
-  export, about an hour.
-- **Shared content-keyed caches.** GLACIER statistics, member names, Morgan bits, MIST spectrum outputs and fragments
-  live in each run's work folder, so new runs recompute them unless seeded by hand. On 2026-11-17 that cost about
-  45 GPU minutes plus two name decodes of 450k structures. One cache under `outputs/cache/`, keyed by spectra,
-  candidate and checkpoint hashes, removes the step.
 
-- **No-de-novo diagnostic submission.** The current bundle without the de novo list reads what the decoder line is
-  worth on the board (expected .012-.018); the other two diagnostics ran (submissions 5 and 6,
-  [gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)). Locally, dropping the de
-  novo list costs validation weighted .440 → .369 (class 3 → 0) and the timsTOF set .862 → .849
-  ([feature ablation](../research/evaluation/timstof-eval-set.md#feature-ablation-of-the-linear-scorer)).
 - **Scaffold split.** Hold out whole Murcko scaffolds as a class-3 proxy, because a random split leaves close
   analogues in training.
 - **Hidden natural products by distance.** Hide natural products from the reference library and every candidate pool,

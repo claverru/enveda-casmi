@@ -1,4 +1,5 @@
 import json
+import operator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,10 +8,16 @@ import polars as pl
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from enveda_casmi.chemistry import FORMULA_ELEMENTS, graph_hydrogens
+from enveda_casmi.chemistry import (
+    ADDUCTS,
+    FORMULA_ELEMENTS,
+    MULTIPLES,
+    graph_hydrogens,
+)
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.spectra import SpectrumArrays, mass_corrections
 from enveda_casmi.formulas import EXACT_MASSES, candidate_formulas
+from enveda_casmi.modeling.formula_chain import CHAINS, chain_masks
 
 MZS = "mzs.npy"
 INTENSITIES = "intensities.npy"
@@ -42,7 +49,6 @@ PARENT_CODES = PARENT_REACH * BOND_KINDS + 1
 INDEX_BITS = 7
 INDEX_MASK = 2**INDEX_BITS - 1
 GAP_STEP = 255
-PEAK_TARGET_SLOTS = 64
 MANIFEST = "manifest.json"
 MAX_SPECTRA = 16
 SET_SIZE_SUCCESS = 0.25
@@ -52,6 +58,9 @@ MIN_BATCH = 2
 MAX_FORMULA_CANDIDATES = 512
 HASH_CHUNK = 100_000
 HASH_SEED = 20261102
+PEAK_INTENSITY_FLOOR = 0.005
+GRASS_AUGMENT_HIGH = 0.015
+PROTECTED_PEAKS = 5
 
 
 class OnBits:
@@ -224,6 +233,21 @@ class Stacked:
 
     def __getitem__(self, key):
         index, rest = (key[0], key[1:]) if isinstance(key, tuple) else (key, ())
+        if (
+            index is None
+            or index is Ellipsis
+            or isinstance(index, (bool, np.bool_))
+            or (
+                isinstance(index, np.ndarray)
+                and index.ndim == 0
+                and index.dtype.kind not in "iu"
+            )
+        ):
+            raise IndexError(f"unsupported row index {index!r}")
+        if isinstance(index, slice) and any(np.ndim(item) > 0 for item in rest):
+            return np.asarray(self[index])[(slice(None), *rest)]
+        if isinstance(index, slice) and index.step not in (None, 1):
+            index = np.arange(*index.indices(len(self)))
         if isinstance(index, slice):
             start, stop, _ = index.indices(len(self))
             if stop <= self.split:
@@ -239,11 +263,27 @@ class Stacked:
                 ]
             )
         if np.ndim(index) == 0:
-            index = int(index)
+            index = operator.index(index)
+            if not -len(self) <= index < len(self):
+                raise IndexError(f"index {index} out of range for {len(self)} rows")
+            if index < 0:
+                index += len(self)
             if index < self.split:
                 return self.first[(index, *rest)]
             return self.second[(index - self.split, *rest)]
         index = np.asarray(index)
+        if index.size == 0 and index.dtype != bool:
+            index = index.astype(np.int64)
+        if index.dtype == bool:
+            if index.shape != (len(self),):
+                raise IndexError(f"mask of shape {index.shape} for {len(self)} rows")
+            index = np.flatnonzero(index)
+        if ((index < -len(self)) | (index >= len(self))).any():
+            raise IndexError(f"index out of range for {len(self)} rows")
+        index = np.where(index < 0, index + len(self), index)
+        if index.ndim != 1 or any(np.ndim(item) > 0 for item in rest):
+            unique, inverse = np.unique(index, return_inverse=True)
+            return self[unique][(inverse.reshape(index.shape), *rest)]
         low = index < self.split
         part = np.asarray(self.first[(index[:0], *rest)])
         found = np.empty((len(index), *part.shape[1:]), dtype=part.dtype)
@@ -283,12 +323,41 @@ def peak_tokens(mzs: torch.Tensor, precursors: np.ndarray) -> int:
     return int((mzs > 0).sum()) + int((precursors > 0).sum())
 
 
+def filter_grass(
+    mzs: np.ndarray,
+    intensities: np.ndarray,
+    augment: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    valid = mzs > 0
+    peak_max = np.maximum(intensities.max(axis=1, keepdims=True), np.float32(1e-9))
+    relative = intensities / peak_max
+    if augment:
+        floor = np.random.uniform(
+            PEAK_INTENSITY_FLOOR, GRASS_AUGMENT_HIGH, size=(len(mzs), 1)
+        ).astype(np.float32)
+    else:
+        floor = np.float32(PEAK_INTENSITY_FLOOR)
+    protected = np.arange(mzs.shape[1])[None, :] < PROTECTED_PEAKS
+    keep = valid & (protected | (relative >= floor))
+    mzs = np.where(keep, mzs, np.float32(0.0))
+    intensities = np.where(keep, intensities, np.float32(0.0))
+    active = np.flatnonzero(keep.any(axis=0))
+    width = int(active[-1]) + 1 if len(active) else 1
+    return mzs[:, :width], intensities[:, :width]
+
+
 def spectrum_tensors(
-    arrays: SpectrumArrays, indices: np.ndarray, positions: np.ndarray
+    arrays: SpectrumArrays,
+    indices: np.ndarray,
+    positions: np.ndarray,
+    augment: bool = False,
 ) -> dict:
     counts = arrays.counts[indices].astype(np.int64)
     width = max(int(counts.max()), 1)
-    mzs = torch.from_numpy(np.array(arrays.mzs[positions, :width]))
+    raw_mzs = np.array(arrays.mzs[positions, :width], dtype=np.float32)
+    raw_intensities = np.array(arrays.intensities[positions, :width], dtype=np.float32)
+    raw_mzs, raw_intensities = filter_grass(raw_mzs, raw_intensities, augment=augment)
+    mzs = torch.from_numpy(raw_mzs)
     shifts = torch.from_numpy(arrays.peak_shifts[indices]).unsqueeze(1)
     mzs = mzs + shifts * (mzs > 0)
     return {
@@ -300,9 +369,7 @@ def spectrum_tensors(
         "timstof": torch.from_numpy(arrays.timstof[indices]),
         "adducts": torch.from_numpy(arrays.adducts[indices].astype(np.int64)),
         "mzs": mzs,
-        "intensities": torch.from_numpy(
-            np.array(arrays.intensities[positions, :width])
-        ),
+        "intensities": torch.from_numpy(raw_intensities),
     }
 
 
@@ -336,60 +403,6 @@ def hash_peaks(directory: Path) -> np.ndarray:
     return hashes
 
 
-@dataclass(frozen=True)
-class PeakTargets:
-    structure_offsets: np.ndarray
-    structure_bits: np.ndarray
-    row_offsets: np.ndarray
-    columns: np.ndarray
-    masks: np.ndarray
-
-    @staticmethod
-    def load(directory: Path) -> "PeakTargets":
-        return PeakTargets(
-            *(
-                np.load(directory / f"{name}.npy", mmap_mode="r")
-                for name in (
-                    "structure_offsets",
-                    "structure_bits",
-                    "row_offsets",
-                    "columns",
-                    "masks",
-                )
-            )
-        )
-
-    def batch(self, rows: np.ndarray, structures: np.ndarray) -> dict:
-        starts, stops = self.row_offsets[rows], self.row_offsets[rows + 1]
-        counts = stops - starts
-        spectra = np.repeat(np.arange(len(rows)), counts)
-        flat = np.concatenate(
-            [np.arange(start, stop) for start, stop in zip(starts, stops, strict=True)]
-            or [np.zeros(0, np.int64)]
-        )
-        owners = structures[spectra]
-        first, last = self.structure_offsets[owners], self.structure_offsets[owners + 1]
-        slots = np.arange(PEAK_TARGET_SLOTS)
-        places = first[:, None] + slots[None]
-        bits = np.where(
-            places < last[:, None],
-            np.asarray(self.structure_bits)[
-                np.minimum(places, len(self.structure_bits) - 1)
-            ],
-            -1,
-        )
-        return {
-            "peak_spectra": torch.from_numpy(spectra.astype(np.int64)),
-            "peak_positions": torch.from_numpy(
-                np.asarray(self.columns[flat]).astype(np.int64) + 1
-            ),
-            "peak_bits": torch.from_numpy(bits.astype(np.int64)),
-            "peak_masks": torch.from_numpy(
-                np.asarray(self.masks[flat]).view(np.int64).copy()
-            ),
-        }
-
-
 class MoleculeDataset(Dataset):
     def __init__(
         self,
@@ -401,6 +414,7 @@ class MoleculeDataset(Dataset):
         self.training = training
         self.tolerance = config.generation.mass_tolerance_ppm
         self.formula_cache = {}
+        self.chain = CHAINS.get(config.model.formula_head, CHAINS["chain"])
         candidate_formulas(300.0, self.tolerance)
         self.bits = config.fingerprint.bits
         self.graphs = load_graphs(config.structures_dir)
@@ -421,7 +435,12 @@ class MoleculeDataset(Dataset):
         rows = mass_corrections(rows)
         self.row_positions = rows["row"].to_numpy()
         shifts = rows["precursor_shift"].to_numpy()
-        self.neutral_masses = rows["neutral_mass"].to_numpy() + shifts
+        multiples = np.array([*(MULTIPLES[name] for name in ADDUCTS), 1.0])
+        adducts = rows["adduct_id"].to_numpy().astype(np.int64)
+        self.neutral_masses = (
+            rows["neutral_mass"].to_numpy()
+            + shifts / multiples[np.minimum(adducts, len(ADDUCTS))]
+        )
         self.arrays = SpectrumArrays(
             mzs=mzs,
             intensities=intensities,
@@ -447,11 +466,25 @@ class MoleculeDataset(Dataset):
         self.group_weights = np.array(
             [weights.get(library, 1.0) for library in self.group_libraries]
         )
+        if training and config.trainer.np_weight != 1.0:
+            roles_path = config.roles_dir / "roles.parquet"
+            np_ids = (
+                pl.read_parquet(
+                    roles_path,
+                    columns=["source", "structure", "coconut", "np_examples"],
+                )
+                .filter(
+                    pl.col("source") == "labelled",
+                    pl.col("coconut") | pl.col("np_examples"),
+                )["structure"]
+                .to_numpy()
+            )
+            is_np = np.isin(self.group_structures, np_ids)
+            self.group_weights = np.where(
+                is_np, self.group_weights * config.trainer.np_weight, self.group_weights
+            )
         self.offsets = np.cumsum([0, *groups["position"].list.len().to_list()])
         self.positions = groups["position"].explode().to_numpy()
-        self.peak_targets = None
-        if training and config.paths.peak_targets is not None:
-            self.peak_targets = PeakTargets.load(config.paths.peak_targets)
         if training:
             changes = np.flatnonzero(np.diff(self.group_structures)) + 1
             self.starts = np.concatenate([[0], changes, [groups.height]])
@@ -486,28 +519,31 @@ class MoleculeDataset(Dataset):
             spectra = random.choice(spectra, limit, replace=False)
         return {"group": group, "spectra": np.sort(spectra)}
 
-    def formula_choices(self, truth: np.ndarray) -> np.ndarray:
+    def formula_choices(self, truth: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         key = truth.tobytes()
-        others = self.formula_cache.get(key)
-        if others is None:
-            others = candidate_formulas(float(truth @ EXACT_MASSES), self.tolerance)
-            others = others[(others != truth).any(axis=1)]
+        cached = self.formula_cache.get(key)
+        if cached is None:
+            found = candidate_formulas(float(truth @ EXACT_MASSES), self.tolerance)
+            masks = chain_masks(self.chain, found, truth)
+            others = found[(found != truth).any(axis=1)]
             if len(others) > MAX_FORMULA_CANDIDATES:
                 chosen = np.random.choice(len(others), MAX_FORMULA_CANDIDATES, False)
                 others = others[chosen]
-            self.formula_cache[key] = others
-        return np.concatenate([truth[None], others]).astype(np.float32)
+            cached = self.formula_cache[key] = (others, masks)
+        others, masks = cached
+        return np.concatenate([truth[None], others]).astype(np.float32), masks
 
     def collate(self, items: list[dict]) -> dict:
         spectra = np.concatenate([item["spectra"] for item in items])
         sizes = [len(item["spectra"]) for item in items]
         positions = self.row_positions[spectra]
-        batch = spectrum_tensors(self.arrays, spectra, positions)
+        batch = spectrum_tensors(self.arrays, spectra, positions, augment=self.training)
         batch["spectrum_molecule"] = torch.from_numpy(
             np.repeat(np.arange(len(items)), sizes)
         )
         owners = batch["spectrum_molecule"].numpy()
-        batch |= token_layout(self.arrays.counts[spectra], owners, len(items))
+        filtered_counts = (batch["mzs"] > 0).sum(dim=1).numpy()
+        batch |= token_layout(filtered_counts, owners, len(items))
         batch["spectrum_rows"] = torch.from_numpy(positions.astype(np.int64))
         batch["neutral_masses"] = torch.tensor(
             [np.median(self.neutral_masses[item["spectra"]]) for item in items],
@@ -525,15 +561,36 @@ class MoleculeDataset(Dataset):
         batch["spectrum_structures"] = torch.from_numpy(
             structures[owners].astype(np.int64)
         )
-        choices = [self.formula_choices(formula) for formula in formulas]
+        choices, masks = zip(*[self.formula_choices(formula) for formula in formulas])
+        batch["formula_chain_masks"] = torch.from_numpy(np.stack(masks))
+        batch["formula_chain_truth"] = torch.from_numpy(self.chain.counts(formulas))
         batch["formula_choices"] = torch.from_numpy(np.concatenate(choices))
         batch["formula_sizes"] = torch.tensor([len(item) for item in choices])
         batch["formula_owners"] = torch.from_numpy(
             np.repeat(np.arange(len(choices)), [len(item) for item in choices])
         )
-        if self.peak_targets is not None:
-            batch |= self.peak_targets.batch(positions, structures[owners])
         return batch
+
+
+def isomer_lists(folder: Path | None) -> tuple[dict, np.ndarray] | None:
+    if folder is None:
+        return None
+    candidates = (
+        pl.read_parquet(folder / "candidates.parquet", columns=["structure", "slot"])
+        .with_row_index("position")
+        .sort("structure", "slot")
+        .group_by("structure", maintain_order=True)
+        .agg("position")
+        .filter(pl.col("position").list.len() > 1)
+    )
+    lists = dict(
+        zip(
+            candidates["structure"].to_list(),
+            [np.asarray(item) for item in candidates["position"].to_list()],
+            strict=True,
+        )
+    )
+    return lists, np.load(folder / "fingerprints.npy", mmap_mode="r")
 
 
 def pad_graphs(

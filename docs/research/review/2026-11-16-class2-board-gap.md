@@ -5,7 +5,7 @@ probes on saved tables only (`outputs/experiments/class2-coconut`, `outputs/expe
 nothing trained on GPU, nothing submitted. Code: the class-2 COCONUT refit code copy plus the two scripts below. Tags:
 **[board]** public leaderboard, **[local]** our tables, **[est.]** arithmetic or estimate. Context:
 [channel audit](2026-11-15-channel-audit.md), [class-2 COCONUT refit](../../validation/runs/class2-ranking/class2-coconut-refit.md),
-[gap to the top, 11-15](2026-11-15-gap-to-top.md), [submissions](../evaluation/timstof-eval-set.md#submissions).
+[gap to the top, 11-15](2026-11-15-gap-to-top.md), [submissions](../evaluation/timstof-eval-set/kaggle-readiness.md#submissions).
 
 ## Verdict
 

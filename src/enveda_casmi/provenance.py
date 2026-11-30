@@ -55,3 +55,23 @@ def write_manifest(
         "git_dirty": git_dirty(),
     }
     (directory / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def manifest_rule_version(directory: Path) -> int:
+    return json.loads((directory / MANIFEST).read_text()).get("rule_version") or 1
+
+
+def require_inputs(directory: Path, *expected: Path, check_rule: bool = True) -> None:
+    manifest = json.loads((directory / MANIFEST).read_text())
+    if check_rule and manifest.get("rule_version") != RULE_VERSIONS.get(
+        manifest.get("kind")
+    ):
+        raise ValueError(
+            f"{directory} was built under rule version {manifest.get('rule_version')}"
+        )
+    built = {Path(item).name for item in manifest["inputs"]}
+    missing = [path.name for path in expected if path.name not in built]
+    if missing:
+        raise ValueError(
+            f"{directory} was not built on {missing}; its row numbers belong to other tables"
+        )

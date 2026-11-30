@@ -53,6 +53,7 @@ ATOM_NUMBERS = [Chem.Atom(symbol).GetAtomicNum() for symbol in ELEMENTS]
 TABLE = Chem.GetPeriodicTable()
 MASSES = {symbol: TABLE.GetMostCommonIsotopeMass(symbol) for symbol in ELEMENTS}
 ELECTRON_MASS = 0.00054858
+DEGREES = 8
 PROTON_SHIFT = MASSES["H"] - ELECTRON_MASS
 BOND_STEREO = (
     BondStereo.STEREONONE,
@@ -267,13 +268,15 @@ def graphormer_input(molecule, walk_steps: int, max_hops: int) -> dict:
         dtype=torch.float32,
     )
     degrees = [
-        atom.GetTotalDegree() - atom.GetTotalNumHs() for atom in molecule.GetAtoms()
+        min(atom.GetTotalDegree() - atom.GetTotalNumHs(), DEGREES - 1)
+        for atom in molecule.GetAtoms()
     ]
     walk = random_walk(Chem.GetAdjacencyMatrix(molecule, useBO=True), walk_steps)
     x = torch.cat((x, walk), -1).float()
     distances, parents = shortest_paths(
         Chem.GetAdjacencyMatrix(molecule, useBO=False).astype(np.bool_)
     )
+    unreached = torch.from_numpy(distances >= SPATIAL_MAX)
     spatial = torch.from_numpy(np.clip(distances, 0, SPATIAL_MAX - 1)).long()
     edges = np.zeros((count, count, EDGE_FEATURES), dtype=np.int64)
     for bond in molecule.GetBonds():
@@ -281,9 +284,7 @@ def graphormer_input(molecule, walk_steps: int, max_hops: int) -> dict:
         values = bond_features(bond, bond_rings.get(tuple(sorted((first, second))), 0))
         edges[first, second] = edges[second, first] = values
     paths = hop_paths(distances, parents, edges, max_hops)
-    attn_bias = F.pad(
-        torch.where(spatial >= SPATIAL_MAX, -99999, 0.0), (1, 0, 1, 0), value=0.0
-    )
+    attn_bias = F.pad(torch.where(unreached, -99999, 0.0), (1, 0, 1, 0), value=0.0)
     return {
         "x": x,
         "attn_bias": attn_bias,

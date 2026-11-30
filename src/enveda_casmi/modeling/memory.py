@@ -29,7 +29,12 @@ REFRESH_WORKERS = 6
 REFRESH_PREFETCH = 4
 TARGET_TEMPERATURE = 0.05
 MASKED_LOGIT = -1e4
-STRUCTURE_BUFFERS = ("memory.fingerprints", "memory.formulas", "memory.owners")
+STRUCTURE_BUFFERS = (
+    "memory.embeddings",
+    "memory.fingerprints",
+    "memory.formulas",
+    "memory.owners",
+)
 
 
 def without_structures(state: dict) -> dict:
@@ -68,6 +73,10 @@ class EmbeddingMemory(nn.Module):
             torch.zeros(0, self.bits // PACKED_BITS, dtype=torch.uint8),
             persistent=False,
         )
+
+    def reset(self) -> None:
+        self.embeddings.zero_()
+        self.owners.fill_(-1)
 
     def load_structures(self, directory: Path) -> None:
         self.fingerprints.copy_(torch.from_numpy(np.load(directory / FINGERPRINTS)))
@@ -133,6 +142,7 @@ class EmbeddingMemory(nn.Module):
         self.spare_row = spare_row
 
     def truth_fingerprints(self, structures: torch.Tensor) -> torch.Tensor:
+        structures = structures.clamp(min=0)
         if not len(self.side_fingerprints):
             return self.fingerprints[structures]
         count = len(self.fingerprints)
@@ -175,6 +185,21 @@ class EmbeddingMemory(nn.Module):
         losses = -(targets * log_probabilities).sum(dim=1)
         return (losses * anchors).sum() / anchors.sum().clamp(min=1)
 
+    def spectrum_prior(
+        self, found: torch.Tensor, scores: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        weights = (scores * SHARPNESS).exp().masked_fill(found < 0, 0.0)
+        totals = weights.sum(dim=1, keepdim=True)
+        empty = totals.squeeze(1) == 0
+        weights = weights / totals.masked_fill(empty.unsqueeze(1), 1.0)
+        bits = self.unpack(found.clamp(min=0))
+        spectra = (weights.unsqueeze(-1) * bits).sum(dim=1)
+        spectra = torch.where(
+            empty.unsqueeze(1), self.marginal().to(spectra.dtype), spectra
+        )
+        cos_max = scores[:, 0].masked_fill(empty, 0.0)
+        return spectra, cos_max, empty
+
     def prior(
         self,
         found: torch.Tensor,
@@ -182,13 +207,7 @@ class EmbeddingMemory(nn.Module):
         owners: torch.Tensor,
         molecules: int,
     ) -> torch.Tensor:
-        weights = (scores * SHARPNESS).exp().masked_fill(found < 0, 0.0)
-        totals = weights.sum(dim=1, keepdim=True)
-        empty = totals == 0
-        weights = weights / totals.masked_fill(empty, 1.0)
-        bits = self.unpack(found.clamp(min=0))
-        spectra = (weights.unsqueeze(-1) * bits).sum(dim=1)
-        spectra = torch.where(empty, self.marginal().to(spectra.dtype), spectra)
+        spectra, _, _ = self.spectrum_prior(found, scores)
         total = spectra.new_zeros(molecules, self.bits).index_add(0, owners, spectra)
         ones = spectra.new_ones(len(owners))
         sizes = spectra.new_zeros(molecules).index_add(0, owners, ones)
@@ -277,6 +296,7 @@ class RefreshBatches(torch.utils.data.Dataset):
 @torch.inference_mode()
 def refresh_memory(encoder: nn.Module, dataset: MoleculeDataset) -> None:
     device = encoder.memory.embeddings.device
+    encoder.memory.reset()
     loader = torch.utils.data.DataLoader(
         RefreshBatches(dataset),
         batch_size=None,
@@ -284,9 +304,14 @@ def refresh_memory(encoder: nn.Module, dataset: MoleculeDataset) -> None:
         pin_memory=device.type == "cuda",
         prefetch_factor=REFRESH_PREFETCH,
     )
-    for batch in loader:
-        batch = batch_to(batch, device)
-        with torch.autocast(device.type, dtype=torch.bfloat16):
-            _, _, _, precursor = encoder.backbone_tokens(batch)
-            queries = encoder.memory.encode(precursor)
-        encoder.memory.update(batch["rows"], queries, batch["structures"])
+    was_training = encoder.training
+    encoder.eval()
+    try:
+        for batch in loader:
+            batch = batch_to(batch, device)
+            with torch.autocast(device.type, dtype=torch.bfloat16):
+                _, _, _, precursor = encoder.backbone_tokens(batch)
+                queries = encoder.memory.encode(precursor)
+            encoder.memory.update(batch["rows"], queries, batch["structures"])
+    finally:
+        encoder.train(was_training)

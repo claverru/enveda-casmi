@@ -7,7 +7,7 @@ after the first leaderboard score (.293) to stop discarding usable data. Evidenc
 One hidden-test molecule is worth about .0025.
 
 Hold-outs are no longer set here: since 2026-11-20 every training takes its roles from the role table of
-[data splits](../ongoing/data-splits.md). The fold-0 and hold-out wording below is historical.
+[data splits](data-splits.md). The fold-0 and hold-out wording below is historical.
 
 ## Rules
 
@@ -49,7 +49,7 @@ The graph filter (`describe`) belongs to the decoder only. Every other stage has
   adduct that matches (3,007 spectra; mostly `[M+H]+` → `[M+Na]+`, `[M-H2O+H]+`, `[2M+Na]+`); one still off by more
   than 20 ppm but within 0.02 Da of the label precursor takes the label precursor (18,753). Spectra within 20 ppm:
   2,443,922 → 2,465,573. Fold-0 training rows: 2,195,344 against 1,817,414; timsTOF 1,166,832 against 834,286, of
-  which 333,675 dimers.
+  which 333,675 dimers. Validation, timsTOF and ranker query rows keep the measured adduct and precursor, like the test.
 - **Checkpoints and bundles:** the memory's structure buffers (fingerprints, formulas, owners) are data, dropped when
   loading (`without_structures`) and refilled from the structures cache; `refresh_bundle_memory.py` re-attaches a
   bundle and rewrites its config, structures and priors.
@@ -58,7 +58,7 @@ The graph filter (`describe`) belongs to the decoder only. Every other stage has
 
 ### Validation hold-out is key-based
 
-Historical: the role table of [data splits](../ongoing/data-splits.md) replaced this draw on 2026-11-20.
+Historical: the role table of [data splits](data-splits.md) replaced this draw on 2026-11-20.
 
 `fold_rows` used to draw the 2,048 held-out molecules with `sample(seed)` from molecules sorted by structure id, so
 the structures rebuild renumbered every structure and the same seed held out a different sample (`ft-512-a2` and
@@ -107,7 +107,7 @@ Real inference (`eval-gate-a2`, bundle `gate-a2`: `gate-scorer7`'s model, the ne
 11 molecules improved and 4 got worse. The gain is class 1 against other instruments: the bank holds 2,477,167
 spectra (1,857,856 before), and graphless structures such as phosphocholines can be returned. Submitted as
 `gate-a2-full` (2,490,309 bank spectra): public .295
-([submissions](../research/evaluation/timstof-eval-set.md#submissions)).
+([submissions](../research/evaluation/timstof-eval-set/kaggle-readiness.md#submissions)).
 
 ### Natural-product priors (A5): no gain, dropped
 

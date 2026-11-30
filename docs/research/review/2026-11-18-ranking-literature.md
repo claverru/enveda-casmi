@@ -1,7 +1,7 @@
 # Ranking literature against the one-model ranker, 2026-11-18 (second pass)
 
 What search, recommender and learning-to-rank work offers the first version of the
-[one-model ranker](../../ongoing/one-model-ranker.md) ([code notes](../../ongoing/one-model-ranker-implementation.md)),
+[one-model ranker](../encoder/one-model-ranker-design.md) ([code notes](../../validation/runs/one-model-ranker/implementation.md)),
 as arms for tonight's queue. It replaces a first pass whose arms A and B only protected parity. Read-only: code,
 docs and web pages; nothing run. Tags: **[code]** read in `src/enveda_casmi/` or `scripts/adhoc/`, **[local]** our
 docs and our board scores, **[reported]** a page opened today or a third party quoted in our docs,
@@ -87,7 +87,7 @@ each); E after a profile; D tonight only if its code and search are done by abou
     mechanism of `Attention.project_memory`; identity (≥ .999) masked, so the tokens do not repeat the `bank` flag.
     `analogues` joins `model.FAMILIES` (`batches.FAMILY_COUNT` 4 → 5). `neighbour` stays until the read.
 - **Cost.** Half a day of code. Search: 41 ms a query spectrum on a T4 [local,
-  [inference speed](../../engineering/kaggle-inference-speed.md#gpu-analogue-search)], so a GPU slot of about 1 h for tier
+  [inference speed](../../engineering/kaggle-inference-speed/measurements.md#gpu-analogue-search)], so a GPU slot of about 1 h for tier
   A's two worlds; on 4 CPU threads beside training it would take 7-9 h. Profile the step once [inference].
 - **Risks.** A class-1 truth's own reference votes for its relatives and the spectral scalars must outvote it:
   read class 1 first. Tier A truths have closer analogues than board truths.

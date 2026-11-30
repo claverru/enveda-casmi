@@ -3,11 +3,11 @@
 Which two or three large bets use GLACIER (and what it can be turned into) to improve the encoder and the ranking in
 about 10 hours of one RTX 3090. **Run 2026-11-13/14; all closed, outcome [below](#outcome-2026-11-14).** The plan
 was written read-only on docs, code, the ms-pred clone and saved tables. Code revision `2227ec1` plus working
-changes; ms-pred commit `e2fc3a9`. Evidence base: [forward models](forward-models.md),
+changes; ms-pred commit `e2fc3a9`. Evidence base: [forward models](forward-models/INDEX.md),
 [screen convergence](screen-convergence.md), [simulated fragments](../../validation/runs/simulated-fragments.md),
 [pool memory retrieval](pool-memory-retrieval.md), [failure analysis](../review/2026-11-12-failure-analysis.md),
 [fragment scorer](../../validation/runs/fragment-scorer.md). The GLACIER rerank of the submission shortlist
-([rerank](forward-models.md#rerank-of-the-submission-shortlist)) was assumed to exist and is not planned here.
+([rerank](forward-models/glacier-rerank.md#rerank-of-the-submission-shortlist)) was assumed to exist and is not planned here.
 
 Tags: **[local]** measured here or in the linked doc; **[code]** read in the ms-pred source; **[est.]** my estimate;
 **[hyp.]** what the experiment tests.
@@ -18,11 +18,11 @@ Only bet 1 paid; it ships through the submission rerank. Artifacts under `output
 
 | Bet | Outcome |
 |---|---|
-| 1. Fine-tune GLACIER on our spectra | **Go, shipped.** `scripts/adhoc/finetune_glacier.py` → `glacier-finetune-all-adducts` (72,000 steps, batch 32, LR 1e-4 cosine, 21,377 held-out structures, 1.44M capped rows a pass, about 0.10 s a step, about 2 h). Every go bar met except [M+Na]+, so sodium stays off GLACIER ([readouts](#bet-1-readouts)). Used by the [version 2 and 3 reranks](forward-models.md#version-2-fine-tuned-glacier-four-adducts): public .364 and .368 (submissions 9 and 10) |
+| 1. Fine-tune GLACIER on our spectra | **Go, shipped.** `scripts/adhoc/finetune_glacier.py` → `glacier-finetune-all-adducts` (72,000 steps, batch 32, LR 1e-4 cosine, 21,377 held-out structures, 1.44M capped rows a pass, about 0.10 s a step, about 2 h). Every go bar met except [M+Na]+, so sodium stays off GLACIER ([readouts](#bet-1-readouts)). Used by the [version 2 and 3 reranks](forward-models/glacier-rerank.md#version-2-fine-tuned-glacier-four-adducts): public .364 and .368 (submissions 9 and 10) |
 | 2. Learned comparator in spectrum space | **No go.** Fine-tuned GLACIER spectra. (a) validation-300 isomer RR: learned .623 against entropy .615 (+.008, bar +.03), linear .620, crossed .622; outside MassSpecGym training +.009 (novel outside, 77 molecules, +.035). (b) As the gated-scorer feature on validation-512-b3: board-like .377 against .376 with entropy and .377 with the linear five statistics (.342 without GLACIER); board class 2 paired +.005 [−.009, .019] over entropy, +.002 [−.012, .016] over linear. The five statistics in a linear fusion carry the signal. `comparator/scorer-finetuned`, `comparator/gate-finetuned-vs-*` |
 | 3. GLACIER-simulated memory rows | **No go.** 416,232 COCONUT structures, 1.66M spectra (fine-tuned GLACIER, [M+H]+ and [M-H]-, 20/40 eV) added to the frozen `encoder-screen-512-gems-3p-simulated` memory at weight 1: bit recall novel .604 → .522, relative .822 → .762, all .717 → .647; fingerprint hit@10 novel .287 → .259 (median rank 155 → 318); rare recall novel .360 → .308; memory hit@1 −.003; formula top-1 .906 → .908. The simulated rows pull the prior towards wrong neighbours. True mass came out NaN with the extra rows, and the weight-.25 variant crashed with a CUDA illegal memory access in the next validation (not rerun: at weight 1 the loss is 8 points against a +1 point bar). `simulated-memory-screen/summary.json` |
 | 1b. Isomer-contrastive GLACIER fine-tune | **No go.** Listwise over same-formula pool decoys from the bet 1 final weights ([design](#bet-1b-isomer-contrastive-glacier-fine-tune-2026-11-14); 70 min). Against the starting weights, outside MassSpecGym training: [M+H]+ isomer RR .710 against .713, novel .705 against .707; [M-H]- .470 against .572 (18 molecules); [M+Na]+ .525 against .455 (26 molecules, still below the fingerprint's .669); `enveda-180` truth entropy [M+H]+ .691 against .705, [M-H]- .495 against .530. The truth was on top of its 7 decoys for 81% of spectra by step 200 and 88% at the end: the pool decoys were easy from the start, and the ranking term traded realism for nothing on the readout's isomers. `glacier-finetune-isomer-contrast`, `finetune-reads/contrast-final` |
-| 4. GLACIER on every same-formula pool candidate | **+1.5 board-like on validation, not integrated** ([result](forward-models.md#same-formula-pool-candidates-2026-11-14)) |
+| 4. GLACIER on every same-formula pool candidate | **+1.5 board-like on validation, not integrated** ([result](forward-models/glacier-rerank.md#same-formula-pool-candidates-2026-11-14)) |
 
 ### Bet 1 readouts
 
@@ -83,7 +83,7 @@ tail (steps 54,105-72,000, same batch plan and schedule, fresh AdamW state) ran 
 - `enveda-180` energies are 20, 40 and 60 (median 40); every row has one. It is never a validation library: the
   300-molecule probe sample is gnps 185, riken 41, mona 33, massbank 32, `enveda-np-examples` 9.
 - So the validation read is a public-library read. A timsTOF gain shows only on a held-out `enveda-180` slice and on
-  the [timsTOF set](../evaluation/timstof-eval-set.md).
+  the [timsTOF set](../evaluation/timstof-eval-set/INDEX.md).
 
 ### How GLACIER takes adducts, instruments and labels [code]
 
@@ -101,8 +101,10 @@ tail (steps 54,105-72,000, same batch plan and schedule, fresh AdamW state) ran 
 - **MAGMa labels are a warm-up aid, not a requirement.** The plain training step mixes a MAGMa-guided intensity loss
   and a fragment loss with weight `.9 ** (step // 2500)` after 2,500 steps; the end-to-end intensity loss (cosine on
   150,000 bins of .01 Da) needs only peaks. Upstream's dataset reads spectra out of the MAGMa file, so a fine-tune
-  without MAGMa needs its own dataset and a step without the fragment term. From a trained checkpoint that is the
-  right form: the breakpoint decoder already cuts sensibly and the intensity loss trains it end to end.
+  without MAGMa needs its own dataset and a step without the fragment term. Correction (2026-11-28): the intensity
+  loss does not train the breakpoint decoder. Fragments are picked under `no_grad`, so without the fragment term
+  the decoder gets no gradient (the intensity-only fine-tunes froze it). Training it needs MAGMa targets
+  ([Step 2.5b′](../../validation/runs/post-phase-3-queue/glacier-fold0-clean.md)).
 - **A contrastive retrieval fine-tune exists upstream** (`train_contr_joint.py`,
   `configs/glacier/joint_contr_finetune_msg.yaml`): per spectrum 5 decoys (mutations and PubChem same-formula
   isomers), a Sinkhorn top-1 loss on the entropy similarity of each decoy's predicted spectrum to the real one. The

@@ -8,8 +8,10 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from enveda_casmi.crossencoder.batches import (
+    FINGERPRINT_RECIPROCAL,
     NOVO_SCALARS,
     ListBatches,
+    combined_plan,
     evaluation_plan,
     mixed_plan,
     training_plan,
@@ -20,24 +22,48 @@ from enveda_casmi.crossencoder.metrics import (
     reciprocal,
     truth_ranks,
 )
-from enveda_casmi.crossencoder.model import FAMILIES, Ranker
+from enveda_casmi.crossencoder.model import Ranker
 from enveda_casmi.crossencoder.store import (
     BIT_EMBEDDING,
     CLASS_WEIGHTS,
+    DEFAULT_PRIOR_WIDTH,
+    EXCLUDABLE,
+    FAMILIES,
     FORWARD_SOURCES,
     MATCHED_SHARE,
     WORLDS,
     Cache,
+    validate_exclude,
 )
+from enveda_casmi.evaluation.metrics import CLASS_PRIOR
 from enveda_casmi.training.runs import ClippedModule, configure_compiler
+
+__all__ = [
+    "BETAS",
+    "DECAY",
+    "EXCLUDABLE",
+    "FAMILY_DROP",
+    "MONITOR",
+    "PEAK_DROP",
+    "PREFETCH",
+    "WARMUP",
+    "Mixed",
+    "RankerModule",
+    "attach_inputs",
+    "evaluation_sets",
+    "excluded",
+    "loader",
+    "mean_of",
+    "step_loss",
+    "training_loss",
+    "training_set",
+]
 
 PEAK_DROP = 0.3
 FAMILY_DROP = 0.1
-EXCLUDABLE = (*FAMILIES, "novo", "match")
 WARMUP = 0.03
 DECAY = 0.01
 BETAS = (0.9, 0.98)
-HELD_OUT = "heldout"
 MONITOR = "class2/novel_mrr25"
 PREFETCH = 2
 
@@ -52,9 +78,6 @@ def training_loss(
     world_target: str = "world",
 ) -> torch.Tensor:
     scores, reader, world = model.world_parts(batch, peak_drop)
-    if "masked" in batch:
-        scores = scores.masked_fill(batch["masked"], -torch.inf)
-        reader = reader.masked_fill(batch["masked"], -torch.inf)
     loss = listwise_loss(scores, batch["truth"])
     if reader_loss:
         loss = loss + listwise_loss(reader, batch["truth"])
@@ -86,16 +109,23 @@ def attach_inputs(model: Ranker, cache: Cache) -> None:
 
 
 def excluded(batch: dict, names) -> dict:
-    for name in names:
+    for name in validate_exclude(names):
         if name == "novo":
             batch["scalars"][..., NOVO_SCALARS] = 0.0
+        elif name == "match":
+            batch["scalars"][..., FINGERPRINT_RECIPROCAL] = 0.0
+            batch["drop_match"] = True
+        elif name in ("library_match", "analogue_match", "derivatives"):
+            if name in batch:
+                batch[name] = torch.zeros_like(batch[name])
         else:
             batch["drops"][:, FAMILIES.index(name)] = True
     return batch
 
 
 def mean_of(frame: pl.DataFrame, column: str) -> float:
-    return float(frame[column].mean()) if frame.height else float("nan")
+    value = frame[column].mean() if frame.height else None
+    return float("nan") if value is None else float(value)
 
 
 class RankerModule(ClippedModule):
@@ -105,7 +135,6 @@ class RankerModule(ClippedModule):
         self.options = options
         self.model = Ranker(
             tuple(options["exclude"]),
-            options.get("prior_tower", False),
             options.get("peak_frequency", False),
             options.get("analogues", False),
             options.get("spectral_margin", False),
@@ -119,6 +148,14 @@ class RankerModule(ClippedModule):
                 FORWARD_SOURCES.index(name)
                 for name in options.get("forward_models", ["glacier"])
             ),
+            options.get("reference_match", False),
+            options.get("match_statistics", False),
+            options.get("energy_bands", False),
+            options.get("library_match", False),
+            options.get("analogue_match", False),
+            options.get("derivatives", False),
+            options.get("decoupled_priors", False),
+            options.get("prior_width", DEFAULT_PRIOR_WIDTH),
         )
         self.loss = training_loss
         self.cache = cache
@@ -137,8 +174,13 @@ class RankerModule(ClippedModule):
                 self.options.get("own_reference", False),
                 self.options.get("reference_peaks", False),
                 tuple(self.options.get("forward_models", ["glacier"])),
+                self.options.get("energy_bands", False),
+                self.options.get("library_match", False),
+                self.options.get("analogue_match", False),
+                self.options.get("derivatives", False),
             )
-        attach_inputs(self.model, self.cache)
+        if stage == "fit" or not bool(self.model.bit_table.any()):
+            attach_inputs(self.model, self.cache)
         self.loss = step_loss(self.options["compile"])
 
     def training_step(self, batch: dict, _: int) -> torch.Tensor:
@@ -175,6 +217,12 @@ class RankerModule(ClippedModule):
     def record(self, world, batch, scores, truth, rolled, reader) -> None:
         slot = truth.clamp(min=0).unsqueeze(1)
         same = batch["formulas"] == batch["formulas"].gather(1, slot)
+        valid = (truth >= 0).cpu().numpy()
+        losses = (
+            (-scores.float().log_softmax(dim=1).gather(1, slot).squeeze(1))
+            .cpu()
+            .numpy()
+        )
         frame = {
             "molecule": batch["molecules"].cpu().numpy(),
             "rank": truth_ranks(scores, truth).cpu().numpy(),
@@ -184,17 +232,22 @@ class RankerModule(ClippedModule):
             "in_novo": (batch["novo"].gather(1, slot).squeeze(1) & (truth >= 0))
             .cpu()
             .numpy(),
-            "loss": [float(listwise_loss(scores, truth))] * len(truth),
+            "loss": losses,
         }
         if rolled is not None:
             frame["rolled"] = truth_ranks(rolled, truth).cpu().numpy()
-        self.rows[world].append(pl.DataFrame(frame))
+        self.rows[world].append(
+            pl.DataFrame(frame).with_columns(
+                loss=pl.when(pl.Series(valid)).then(pl.col("loss")).otherwise(None)
+            )
+        )
 
     def on_validation_epoch_end(self) -> None:
         molecules = self.cache.molecules.with_row_index("molecule").with_columns(
             pl.col("molecule").cast(pl.Int64)
         )
         logged = {}
+        board = {}
         for world, parts in enumerate(self.rows):
             if not parts:
                 continue
@@ -207,6 +260,10 @@ class RankerModule(ClippedModule):
             )
             name = f"class{world + 1}"
             novel = frame.filter("novel")
+            unseen = novel.filter(~pl.col("massspecgym_train"))
+            board[world] = mean_of(
+                unseen if world != 1 else unseen.filter(~pl.col("documented")), "mrr"
+            )
             logged |= {
                 f"{name}/listed": mean_of(frame, "listed"),
                 f"{name}/first": mean_of(frame, "first"),
@@ -238,12 +295,15 @@ class RankerModule(ClippedModule):
                     "class1/first_no_copy": mean_of(other, "first"),
                 }
             if world == 2:
-                inside = frame.filter("in_novo").with_columns(
-                    novo_mrr=pl.Series(
-                        reciprocal(frame.filter("in_novo")["novo"].to_numpy())
-                    )
+                inside = frame.filter("in_novo")
+                inside = inside.with_columns(
+                    novo_mrr=pl.Series(reciprocal(inside["novo"].to_numpy()))
                 )
                 logged["class3/novo_mrr"] = mean_of(inside, "novo_mrr")
+        if len(board) == len(WORLDS):
+            logged["board_like_mrr25"] = float(
+                sum(CLASS_PRIOR[world] * board[world] for world in board)
+            )
         self.rows = [[] for _ in WORLDS]
         for world, hits in enumerate(self.world_hits):
             if hits:
@@ -266,14 +326,35 @@ class RankerModule(ClippedModule):
             weight_decay=DECAY,
             fused=True,
         )
-        total = self.options["steps"]
-        warmup = max(1, int(WARMUP * total))
+        cooldown = self.options.get("cooldown_steps")
+        resumed = self.options.get("resume_from")
+        if cooldown or resumed:
+            saved = torch.load(
+                self.options["cooldown_from"] if cooldown else resumed,
+                map_location="cpu",
+                weights_only=False,
+            )
+            optimiser.load_state_dict(saved["optimizer_states"][0])
+            for group in optimiser.param_groups:
+                group["lr"] = group["initial_lr"] = self.options["learning_rate"]
+        cosine = self.options.get("cosine", False)
+        start_step = self.options.get("start_step", 0)
+        total = self.options["steps"] + (start_step if resumed and cosine else 0)
+        warmup = max(
+            1,
+            int(WARMUP * (total if cosine else self.options["steps_per_epoch"])),
+        )
 
         def factor(step: int) -> float:
-            if step < warmup:
-                return (step + 1) / warmup
-            progress = (step - warmup) / max(1, total - warmup)
-            return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+            if cooldown:
+                return max(0.0, 1.0 - step / cooldown)
+            current = step + (start_step if resumed else 0)
+            if current < warmup:
+                return (current + 1) / warmup
+            if cosine:
+                progress = (current - warmup) / max(1, total - warmup)
+                return 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
+            return 1.0
 
         schedule = torch.optim.lr_scheduler.LambdaLR(optimiser, factor)
         return {
@@ -301,14 +382,86 @@ def training_set(
     seed: int,
     prior_drop: float,
     hard: bool,
+    read_fold: int,
     dropped_libraries: tuple[str, ...] = (),
     extra: Cache | None = None,
     extra_share: float = 0.0,
     weights: tuple[float, ...] = CLASS_WEIGHTS,
+    extra_novo_blind: bool = False,
+    masked: np.ndarray | None = None,
+    forward_drop: float = 0.0,
+    e180_weight: float = 1.0,
+    np_weight: float = 1.0,
+    excluded_keys: set[str] | None = None,
+    added: Cache | None = None,
+    drop_seen_w0: bool = False,
+    added_masked: np.ndarray | None = None,
 ) -> tuple[Dataset, np.ndarray]:
+    if drop_seen_w0 and extra is not None:
+        raise ValueError("drop_seen_w0 does not cover --extra-root")
+    if extra is not None and masked is not None:
+        raise ValueError("masked does not cover --extra-root")
+    if extra is not None and forward_drop > 0:
+        raise ValueError("forward_drop does not cover --extra-root")
+    if added is not None:
+        chosen, worlds, order, shares = combined_plan(
+            cache,
+            added,
+            tokens,
+            epochs,
+            seed,
+            hard,
+            read_fold,
+            dropped_libraries,
+            weights,
+            e180_weight,
+            np_weight,
+            excluded_keys,
+            drop_seen_w0,
+        )
+        main_ds = ListBatches(
+            cache,
+            chosen[0],
+            worlds[0],
+            seed,
+            True,
+            False,
+            hard,
+            FAMILY_DROP,
+            prior_drop,
+            MATCHED_SHARE,
+            masked=masked,
+            forward_drop=forward_drop,
+        )
+        added_ds = ListBatches(
+            added,
+            chosen[1],
+            worlds[1],
+            seed + 1,
+            True,
+            False,
+            hard,
+            FAMILY_DROP,
+            prior_drop,
+            MATCHED_SHARE,
+            masked=added_masked,
+            forward_drop=forward_drop,
+        )
+        return Mixed([main_ds, added_ds], order), shares
     if extra is None:
         molecules, worlds, shares = training_plan(
-            cache, tokens, epochs, seed, hard, dropped_libraries, weights
+            cache,
+            tokens,
+            epochs,
+            seed,
+            hard,
+            read_fold,
+            dropped_libraries,
+            weights,
+            e180_weight,
+            np_weight,
+            excluded_keys,
+            drop_seen_w0,
         )
         return (
             ListBatches(
@@ -322,6 +475,8 @@ def training_set(
                 FAMILY_DROP,
                 prior_drop,
                 MATCHED_SHARE,
+                masked=masked,
+                forward_drop=forward_drop,
             ),
             shares,
         )
@@ -333,8 +488,12 @@ def training_set(
         seed,
         hard,
         extra_share,
+        read_fold,
         dropped_libraries,
         weights,
+        e180_weight,
+        np_weight,
+        excluded_keys,
     )
     main = ListBatches(
         cache,
@@ -360,12 +519,15 @@ def training_set(
         prior_drop,
         0.0,
         True,
+        extra_novo_blind,
     )
     return Mixed([main, added], order), shares
 
 
-def evaluation_sets(cache: Cache, tokens: int, seed: int) -> list[ListBatches]:
-    held = cache.split(HELD_OUT)
+def evaluation_sets(
+    cache: Cache, tokens: int, seed: int, read_fold: int
+) -> list[ListBatches]:
+    held = cache.fold(read_fold)
     sets = []
     for world in range(len(WORLDS)):
         molecules, worlds = evaluation_plan(

@@ -10,7 +10,7 @@ from rdkit import RDLogger
 
 from enveda_casmi.chemistry import metric_key
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.evaluation.metrics import parse_guesses, reciprocal_rank
+from enveda_casmi.evaluation.metrics import MAX_GUESSES, parse_guesses, reciprocal_rank
 
 WORKERS = 4
 DRAWS = 1000
@@ -69,7 +69,9 @@ class ScoreCLI(CLISettings):
                         reciprocal_rank(
                             [
                                 keys[item]
-                                for item in parse_guesses(table.get(molecule, ""))
+                                for item in parse_guesses(table.get(molecule, ""))[
+                                    :MAX_GUESSES
+                                ]
                             ],
                             answer,
                         )
@@ -165,11 +167,14 @@ def scores(rows: pl.DataFrame, names: list[str]) -> dict:
             )
             if value is None or base is None:
                 continue
-            samples = [
-                weighted(rows[draw], name, label)[0]
-                - weighted(rows[draw], names[0], label)[0]
-                for draw in draws
-            ]
+            samples = []
+            for draw in draws:
+                drawn, first = (
+                    weighted(rows[draw], name, label)[0],
+                    weighted(rows[draw], names[0], label)[0],
+                )
+                if drawn is not None and first is not None:
+                    samples.append(drawn - first)
             gaps[label] = {"gap": value - base, "sd": float(np.std(samples))}
         found["gaps"][name] = gaps
     return found

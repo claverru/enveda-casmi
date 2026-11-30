@@ -1,6 +1,6 @@
 # Split refactor, 2026-11-20
 
-> Superseded by the decided spec [data splits](../../ongoing/data-splits.md) (2026-11-20); kept as background.
+> Superseded by the decided spec [data splits](../../data/data-splits.md) (2026-11-20); kept as background.
 
 A full redesign of how the labelled data is split and used. It replaces the same day's
 [split design](2026-11-20-split-design.md), which kept validation fixed; here past numbers stop being comparable and
@@ -147,7 +147,7 @@ No Enamine is added or released. Consequences [est. from 190 / 512, 990 / 2,008 
 
 ## Costs
 
-Hours are [est.] unless marked. "Plan" = the [training-length plan](../../ongoing/training-length.md).
+Hours are [est.] unless marked. "Plan" = the [training-length plan](../../validation/length-recipe.md).
 
 | Item | GPU | Extra over the plan |
 |---|---|---|

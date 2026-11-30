@@ -171,7 +171,7 @@ By precursor m/z under [M+H]+:
 
 ### 2. Noisy student (control)
 
-[Option 1 of the pretraining alternatives](pretraining-alternatives.md#option-1-noisy-student-distillation-on-gems-a),
+[Option 1 of the pretraining alternatives](pretraining-alternatives/options.md#option-1-noisy-student-distillation-on-gems-a),
 untried. Without the database snap the student is asked to reproduce what the teacher already computes from the
 same peaks, so I expect little beyond the "more epochs" effect. It is the control that tells whether direction 1's
 gain comes from the candidates or from real spectra alone. Same cost as the pilot without the labelling.

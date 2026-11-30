@@ -24,6 +24,12 @@ Bars (experiment 1): formula top-1 ≥ .915, and ≥ .80 on molecules with more 
 - **MIST as formula judge** (`outputs/experiments/mist-formula-judge`, rerun 18:21-18:42 after a speed-guard kill):
   formula top-1 on 1,860 validation molecules, encoder alone .902, judge alone .905, **encoder + judge .930**; novel
   .875 / .867 / **.905**; more than 512 candidates .776 / .805 / **.822**. Passes its bars (≥ .925, novel ≥ .90).
+- **Formula-only and full formula list, final epoch** (read 2026-11-23, 2,016 molecules, with votes): formula top-1
+  reference .902, formula-only .885, full list .887; more than 512 candidates (491) .768 / .727 / .743; top-5 .959 /
+  .958 / .958. The full list misses its bars (≥ .915, ≥ .80 above 512); its ≤ 512-candidate molecules, whose loss
+  was unchanged, moved 1.1 points too, so read it as no gain. Table and the error anatomy in
+  [formula decoding head](../../research/encoder/formula-decoding-head.md#the-full-list-softmax-did-not-help). These reads predate the 2026-11-24
+  measured-adduct fix for validation queries ([data rules](../../data/data-rules.md#rules)).
 - **Memory prior inside MIST** (`outputs/experiments/mist-memory-offset`, rerun 20:56-21:08 after a speed-guard
   kill): 201 rows, recall / isomer RR / novel RR: fixed mean of MIST and encoder .753 / .678 / .569; offset MIST .751 /
   .675 / .561; mean with offset MIST .764 / .668 / .562. Does not beat the fixed mean on rank; closed.

@@ -1,7 +1,7 @@
 # Data for the one-model ranker, 2026-11-18 (second pass)
 
-Which data the [one-model ranker](../../ongoing/one-model-ranker.md)
-([code notes](../../ongoing/one-model-ranker-implementation.md)) should train on, as arms for the overnight queue.
+Which data the [one-model ranker](../encoder/one-model-ranker-design.md)
+([code notes](../../validation/runs/one-model-ranker/implementation.md)) should train on, as arms for the overnight queue.
 It replaces the first pass of the same day. Read-only: code, docs, logs, manifests, notebook sources and six web
 pages; nothing run, no parquet opened. Tags: **[code]** read in `src/enveda_casmi/` or `scripts/`, **[local]** in
 our docs, logs, manifests or board scores, **[reported]** stated by a third party, **[inference]** my reasoning or
@@ -49,7 +49,7 @@ arithmetic. The .02 bar is about 4.5 points of class-2 MRR [local, ranker ideas]
 |---|---|---|---|---|
 | 1 | **The model-free witness has no training set of the board's kind.** Novel truths have no analogue at Tanimoto ≥ .7 by definition (best of 80: .428 against .764 for the rest) [local, [analogue channel](../encoder/analogue-channel.md)]; tier A's natural products are few and its timsTOF queries are Enamine | Arm D learns how far a query's library analogues vote for a candidate. Tier A teaches that on close relatives and drug-like lists; on the board the analogues are distant, and analogue-favoured wrong candidates cost slots (submission 25: 8.7 of 25 slots, −.014 [local]) | Pretrain the stream on the library's natural products with truth and relatives masked: [arm 1](#1-library-wide-relative-masked-lists-as-the-start-of-arm-d) | +.01 to +.03 over D on tier A |
 | 2 | **Half the class-2 and class-3 lists are Enamine truths.** 46 of 181,874 `enveda-180` structures are natural products [local]. In tier A timsTOF means Enamine, and the instrument is embedded on every predicted-peak token [code, `model.predicted_tokens`] | Trust in each witness on a timsTOF query is set where GLACIER is at its best (half its fine-tune molecules are `enveda-180`, truth entropy .705 there [local, bets]) and on drug-like windows | Remove them from the two worlds: [arm 2](#2-class-2-and-class-3-worlds-without-enamine-truths) | −.01 to +.02 |
-| 3 | **Truths are seen the wrong way round.** The joint encoder's starting weights saw tier A; the decoder never saw its structures. A board class-2 truth is the reverse: spectra unseen, structure a decoder pretraining row [local, design §3, [E180 replay](../evaluation/timstof-eval-set.md#e180-replay-set)] | Flags are cleaner and the de novo share of a pool truth lower in training than at serving [inference] | Real spectra of unseen pool rows: [arm 3](#3-multiplex-truths-that-no-upstream-model-saw) | 0 to +.02 |
+| 3 | **Truths are seen the wrong way round.** The joint encoder's starting weights saw tier A; the decoder never saw its structures. A board class-2 truth is the reverse: spectra unseen, structure a decoder pretraining row [local, design §3, [E180 replay](../evaluation/timstof-eval-set/e180-replay.md#e180-replay-set)] | Flags are cleaner and the de novo share of a pool truth lower in training than at serving [inference] | Real spectra of unseen pool rows: [arm 3](#3-multiplex-truths-that-no-upstream-model-saw) | 0 to +.02 |
 | 4 | **A labelled candidate is judged by the encoder's cosine alone** [code, `store.SCALARS`]. timsTOF query against other-instrument references: hit@1 .564 ↑ in the mass window against .934 within one instrument kind [local, [same molecule](../encoder/same-molecule-and-conditions.md), `ft-gate-h`]. A labelled isomer leads 46-69% of the rows where a COCONUT truth is beaten [local, class-2 gap] | The truth loses to a measured wrong structure whose spectrum is merely similar | Not drafted: a parity item for arm D, which should keep the identity entries it zeroes as an own-reference similarity scalar (the stack's `library_shifted`, second input by gain [local]). No gain over the stack is shown: a lock at library similarity ≥ .9 read .564 → .562 [local] | parity |
 | 5 | Prior strength; query cut to 4 spectra × 32 peaks | No data identifies the first (arm G's board-set scale). The second is not a data gap: training molecules average 7.3 spectra, the test median is 3 [local, [multi-spectrum](../encoder/multi-spectrum-signal.md)] | — | < .005 |
 
@@ -84,7 +84,7 @@ training is 20-25 min [inference, the design's estimate].
 - **Data.** On disk: `data/prepared/spectra-v3-9f0d26c510ae`, `structures-v2-8b38dd6ea23b`,
   `retrieval-v1-62af54aa18f0` (pool rows), `outputs/bundles/gate-512-b3-gated-full/analogues` (references).
 - **Cost.** Search 41 ms a query spectrum on a T4 [local,
-  [inference speed](../../engineering/kaggle-inference-speed.md#gpu-analogue-search)]: 1.4 h for 60,000 molecules × 2
+  [inference speed](../../engineering/kaggle-inference-speed/measurements.md#gpu-analogue-search)]: 1.4 h for 60,000 molecules × 2
   spectra, less batched. Lists: CPU minutes. The pass, 2 stream tokens a candidate: under 15 min [inference].
 - **.02 because.** Analogue features added to a linear scorer: MRR in list .752 → .797 ↑, hit@1 on novel
   molecules .534 → .585 ↑ [local, analogue channel]. The public analogue score alone beats their fingerprint

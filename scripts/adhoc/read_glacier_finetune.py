@@ -12,6 +12,7 @@ from tqdm import tqdm
 from enveda_casmi.chemistry import ADDUCTS
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import load_config
+from enveda_casmi.data.spectra import mass_corrections
 from enveda_casmi.glacier.features import canonical_smiles
 from enveda_casmi.glacier.training import load_finetuned, predict_conditioned
 
@@ -101,13 +102,17 @@ def membership(molecules: pl.DataFrame, path: Path) -> pl.DataFrame:
     )
 
 
-def peaks_of(rows: np.ndarray, spectra: Path) -> tuple[np.ndarray, np.ndarray]:
-    order = np.argsort(rows)
-    mzs = np.empty((len(rows), 100), dtype=np.float32)
+def peaks_of(rows: pl.DataFrame, spectra: Path) -> tuple[np.ndarray, np.ndarray]:
+    rows = mass_corrections(rows)
+    positions = rows["row"].to_numpy()
+    order = np.argsort(positions)
+    mzs = np.empty((len(positions), 100), dtype=np.float32)
     heights = np.empty_like(mzs)
-    mzs[order] = np.load(spectra / "mzs.npy", mmap_mode="r")[rows[order]]
-    heights[order] = np.load(spectra / "intensities.npy", mmap_mode="r")[rows[order]]
-    return mzs, heights
+    mzs[order] = np.load(spectra / "mzs.npy", mmap_mode="r")[positions[order]]
+    heights[order] = np.load(spectra / "intensities.npy", mmap_mode="r")[
+        positions[order]
+    ]
+    return mzs + rows["peak_shift"].to_numpy()[:, None], heights
 
 
 def real_peaks(mzs: np.ndarray, heights: np.ndarray, count: int):
@@ -135,7 +140,7 @@ def isomer_read(
         .join(molecules.select("structure"), on="structure")
         .sort("row")
     )
-    mzs, heights = peaks_of(spectra["row"].to_numpy(), config.spectra_dir)
+    mzs, heights = peaks_of(spectra, config.spectra_dir)
     spectra = spectra.with_row_index("peaks")
     candidates = (
         pl.read_parquet(cli.data / "candidates.parquet")
@@ -294,7 +299,7 @@ def enveda_read(cli, config, predict, adducts=ENVEDA_ADDUCTS) -> dict:
             )
             .filter(pl.col("canonical").is_not_null())
         )
-        mzs, heights = peaks_of(sample["row"].to_numpy(), config.spectra_dir)
+        mzs, heights = peaks_of(sample, config.spectra_dir)
         predicted_mzs, predicted_heights = predict(
             sample["canonical"].to_list(),
             sample["energy"].to_list(),
@@ -319,9 +324,9 @@ def enveda_read(cli, config, predict, adducts=ENVEDA_ADDUCTS) -> dict:
     return summary
 
 
-def value(summary: dict, key: str, field: str) -> float | None:
+def value(summary: dict, key: str, field: str) -> float:
     found = summary.get(key, {}).get(field)
-    return None if found is None else float(found)
+    return float("nan") if found is None else float(found)
 
 
 def verdicts(summary: dict, reference: dict | None) -> list[str]:
@@ -339,8 +344,8 @@ def verdicts(summary: dict, reference: dict | None) -> list[str]:
     ):
         key = f"{adduct} not in MassSpecGym train"
         lines.append(
-            f"{adduct} isomer RR {value(summary, key, 'glacier_rr') or float('nan'):.3f} "
-            f"against fingerprint {value(summary, key, 'fingerprint_rr') or float('nan'):.3f} "
+            f"{adduct} isomer RR {value(summary, key, 'glacier_rr'):.3f} "
+            f"against fingerprint {value(summary, key, 'fingerprint_rr'):.3f} "
             f"({summary[key]['molecules']} molecules): {rule}"
         )
     for adduct, rule in (
@@ -350,7 +355,11 @@ def verdicts(summary: dict, reference: dict | None) -> list[str]:
         key = f"enveda-180 {adduct}"
         now = value(summary, key, "entropy")
         before = value(reference, key, "entropy") if reference else None
-        delta = f", step 0 {before:.3f}, delta {now - before:+.3f}" if before else ""
+        delta = (
+            f", step 0 {before:.3f}, delta {now - before:+.3f}"
+            if before is not None
+            else ""
+        )
         lines.append(f"enveda-180 {adduct} truth entropy {now:.3f}{delta}: {rule}")
     return lines
 
@@ -381,7 +390,13 @@ def run(cli: ReadCLI) -> None:
     (cli.output / "summary.json").write_text(json.dumps(summary, indent=2))
     table = pl.DataFrame(
         [
-            {"read": key, **{name: float(item) for name, item in values.items()}}
+            {
+                "read": key,
+                **{
+                    name: None if item is None else float(item)
+                    for name, item in values.items()
+                },
+            }
             for key, values in summary.items()
         ],
         strict=False,

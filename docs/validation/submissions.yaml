@@ -1,3 +1,462 @@
+- number: 81
+  submitted: 2026-11-30 12:43:48
+  run_minutes: 20
+  score_minutes: 57
+  kind: main
+  parent: 79
+  title: "Definitive fold-0 joint with glacier-fold0-all and its matched ranker"
+  adds: "The fold-0 definitive joint (claverru/casmi-joint-definitive-fold0, joint.pt sha c36889fa...: encoder clean-encoder-fold0-v2 + cooldown, MIST finetune-merged-64-roles-v2 on rule-2 water-loss annotations, joint-novo-roles recipe on fixed code, 4 epochs + one-epoch cooldown) for de novo and retrieval, bank extra claverru/casmi-bank-extra-v2-definitive, GLACIER claverru/casmi-glacier-fold0-all (as in 79), priors-v2, and the ranker definitive-s53-recipe last.ckpt (sha a8abea35..., sub 53's recipe, unmasked, on pack definitive; local board-like MRR@25 .648); code: the live tree frozen at upstream-rebuild step 7 with sub 69's derivatives and network patches; against 79 the joint, bank and matched ranker change; user-approved 2026-11-29 via Main; dataset claverru/casmi-ranker-definitive, kernel claverru/casmi-inference-ranker-definitive v1 (staged and pushed by Main, parent notebook gclean-unmasked)"
+  detail: "Commit run: joint 477 s, predict_ranker 702 s, RAM peak 17.58 GiB, 400 valid rows; visible .874 (79: .847, 69: .825). Rank 1 changed on 85 of 400 against 69, 80 against 79. Public .412: -.013 against 79 (.425), -.043 against 69 (.455). The definitive joint, its bank and its matched ranker lose to joint-novo-roles on the same GLACIER, though visible rose .027 and local board-like MRR@25 reached .648. Scoring 57 min."
+- number: 80
+  submitted: 2026-11-30 10:01:07
+  run_minutes: 21
+  score_minutes: 42
+  kind: main
+  parent: 79
+  title: "GLACIER-in-69 with the mask-seen-forward ranker"
+  adds: "Sub 79's kernel with one change: the ranker is the mask-seen-forward twin, s53-recipe-glacier-fold0-all-maskseen last.ckpt (sha 85992c86..., sub 53's recipe with --mask-seen-forward on glacier-fold0-all peaks); GLACIER casmi-glacier-fold0-all, joint-novo-roles, bank-extra-v2-roles, priors-v2, derivatives and --network as in 79; the single-variable split of 79 planned in glacier-in-69-pick.json (local board-like MRR@25 .6069 vs 79's .6064); user-ordered 2026-11-30; dataset claverru/casmi-ranker-s69-glacier-all-maskseen, kernel claverru/casmi-inference-ranker-s69-glacier-all-maskseen v1 (staged by Main, pushed here; queued for three pushes)"
+  detail: "Commit run: joint 549 s, predict_ranker 640 s, RAM peak 17.08 GiB, 400 valid rows; visible .838 (79: .847, 69: .825). Rank 1 changed on 46 of 400 against 79, 70 against 69. Public .409: -.016 against 79 (.425), -.046 against 69 (.455). --mask-seen-forward does not rescue glacier-fold0-all, it costs .016 (75 vs 76 gave +.004), so the -.030 of 79 against 69 sits on glacier-fold0-all and its ranker, not on masking. Scoring 42 min."
+- number: 79
+  submitted: 2026-11-30 02:52:42
+  run_minutes: 21
+  score_minutes: 40
+  kind: main
+  parent: 69
+  title: "GLACIER-in-69: sub 69 with glacier-fold0-all and its matched ranker"
+  adds: "Sub 69's kernel and code snapshot (casmi-ranker-s65-v2-net, unchanged) with one swap: GLACIER claverru/casmi-glacier-fold0-all (fold-0 GLACIER trained on all data, fixed code; sha 61117420..., --glacier-batch 128) and the ranker retrained on that GLACIER's store with sub 53's recipe, s53-recipe-glacier-fold0-all last.ckpt (sha a8361b24..., 4 epochs cosine, lr 3e-4, seed 20261116, 4,119 steps, unmasked, pack roles); joint-novo-roles, bank-extra-v2-roles, priors-v2, zero-shot derivatives and --network as in 69; 264 GLACIER tensors and the ranker's 167-tensor layout checked against 69 by Main; local board-like MRR@25 .6064 (mask-seen twin .6069, staged not pushed); user-approved 2026-11-29 via Main; dataset claverru/casmi-ranker-s69-glacier-all, kernel claverru/casmi-inference-ranker-s69-glacier-all v1, staged by Main"
+  detail: "Commit run: joint 505 s, predict_ranker 624 s, RAM peak 17.09 GiB, 400 valid rows; visible .847 (69: .825). Rank 1 changed on 73 of 400 against 69. Public .425: -.030 against 69 (.455), though visible rose .022 and local board-like MRR@25 was .6064; with matched inputs, glacier-fold0-all and its retrained ranker lose to GLACIER v14 and sub 53's ranker, as the fragsched GLACIER did in 75 vs 77. Scoring 40 min."
+- number: 78
+  submitted: 2026-11-29 23:32:41
+  run_minutes: 21
+  score_minutes: 38
+  kind: main
+  parent: 69
+  title: "Sub 65/69's ranker + zero-shot library analogue propagation"
+  adds: "Sub 74's kernel (sub 69's snapshot and mounts, fold0-priors-e4 last.ckpt sha 9417e69d..., GLACIER v14, joint-novo-roles, bank-extra-v2-roles, priors-v2, bank-peaks-v3 copied to /tmp) without --network and --library-shield, plus predict_ranker.py --analogue-boost 0.10: write_analogue_match runs with the checkpoint's options unchanged (analogue_match stays off, so the ranker's features are sub 65/69's), and on each full candidate list before the top 25 the score gains 0.10 * sd(score) * (z(ap3_for) + z(chem_ap3_for)) / 2 (z per list, ddof 1), unlocked. Code: sub 74's snapshot with src inference/analogues.py and crossencoder/analogue_match.py overlaid (precursor neutral losses, query polarity, bin-0 pileup, dimer deprioritization); dataset claverru/casmi-ranker-s65-anaboost, kernel claverru/casmi-inference-ranker-s65-anaboost v1. Local OOD read on s65-zderiv: better on 11 of 12 cells across MM2, bench-ext, reframe-timstof and bench-ead"
+  detail: "Commit run: joint 487 s, predict_ranker 662 s (analogue_match 39.1 s, score 10.9 s; 400 molecules, 400 with an ap3_for hit, 387 with chem_ap3_for, rank 1 changed on 15, top 25 changed on 400), RAM peak 17.07 GiB, 400 valid rows; visible .840 (65: .827, 69: .825). Rank 1 changed on 14 of 400 against 65, 15 against 69. Public .444: -.011 against 65 and 69 (.455). The boost, with visible .840 (+.013) and 11 of 12 local OOD cells up, costs the board .011; dropping --network is not the cause, since network-free sub 65 also scored .455. Scoring 38 min."
+- number: 77
+  submitted: 2026-11-29 10:55:10
+  run_minutes: 20
+  score_minutes: 46
+  kind: main
+  parent: 75
+  title: "D1-2 control: e2e joint with GLACIER-roles and its matched control ranker"
+  adds: "Sub 75's kernel (unified casmi-joint-clean-fold0-e2e for de novo and retrieval, casmi-bank-extra-v2-clean-e2e, priors-v2, zero-shot derivatives, --network) with GLACIER back to claverru/casmi-glacier-roles (--glacier-batch 128) and the 2.5c control ranker w24-clean-e2e-r1 last.ckpt (sha ab4729b9..., 3-epoch cosine, --mask-seen-forward, prior_width 16 coupled, trained on the clean-e2e pack with glacier-roles peaks); splits 75 vs 70: against 75 only the GLACIER and its matched ranker change, against 70 only the e2e joint and bank (with the ranker retrained on them); user-approved via Main 2026-11-29; dataset claverru/casmi-ranker-gclean-control, kernel claverru/casmi-inference-ranker-gclean-control v1, staged by Main (ranker-roles/d12)"
+  detail: "Commit run: joint 456 s, predict_ranker 558 s, RAM peak 17.13 GiB, 400 valid rows; visible .847 (75: .860, 70: .878). Rank 1 changed on 68 of 400 against 75, 65 against 70, 91 against 69. Public .406: +.009 against 75 (.397), -.037 against 70 (.443), -.049 against 69 (.455). The split puts most of D1-2's loss on the e2e joint and bank (-.037 with matched rankers, 77 vs 70); the fragsched GLACIER with its matched ranker costs a further .009 (75 vs 77). Scoring 46 min."
+- number: 76
+  submitted: 2026-11-29 08:25:17
+  run_minutes: 23
+  score_minutes: 58
+  kind: main
+  parent: 75
+  title: "D1-2 gclean-unmasked: sub 75 with the ranker trained without mask-seen"
+  adds: "Sub 75's kernel with one change: the ranker is w24-gclean-unmasked last.ckpt (sha 88b24c68..., same recipe without --mask-seen-forward: 4-epoch cosine, prior_width 16 coupled, pack clean-e2e on glacier-fold0-clean-fragsched peaks); joint casmi-joint-clean-fold0-e2e, bank extra casmi-bank-extra-v2-clean-e2e, GLACIER casmi-glacier-fold0-clean-fragsched unchanged; dataset claverru/casmi-ranker-gclean-unmasked, kernel claverru/casmi-inference-ranker-gclean-unmasked v1, staged by Main (ranker-roles/d12; queued for six pushes while 75 ran)"
+  detail: "Commit run: joint 512 s, predict_ranker 656 s, RAM peak 17.28 GiB, 400 valid rows; visible .872 (75: .860, 70: .878, 69: .825). Rank 1 changed on 36 of 400 against 75, 71 against 70, 93 against 69. Public .393: -.004 against 75 (.397), -.050 against 70 (.443), -.062 against 69 (.455); dropping mask-seen does not rescue the D1-2 inputs. Scoring 58 min."
+- number: 75
+  submitted: 2026-11-29 08:01:52
+  run_minutes: 20
+  score_minutes: 40
+  kind: main
+  parent: 70
+  title: "D1-2 gclean-maskseen: e2e joint, fragsched GLACIER and matched mask-seen ranker"
+  adds: "Main's D1-2 (48-hour queue, Step 2.5c; user-approved 2026-11-29 07:30): D1-1's kernel with the unified claverru/casmi-joint-clean-fold0-e2e (sha 9cb422eb..., Platt w .55) for both de novo and retrieval (replaces casmi-joint-clean-fold0 + casmi-joint-novo-roles), bank extra claverru/casmi-bank-extra-v2-clean-e2e, GLACIER claverru/casmi-glacier-fold0-clean-fragsched (sha 01dbab06..., --glacier-batch 128) and the ranker trained on that GLACIER's store, w24-gclean-maskseen last.ckpt (sha ca8253f7..., 4-epoch cosine, --mask-seen-forward, prior_width 16 coupled, pack clean-e2e); priors-v2, zero-shot derivatives, --network; code hard-linked from D1-1's dataset; dataset claverru/casmi-ranker-gclean-maskseen, kernel claverru/casmi-inference-ranker-gclean-maskseen v1, staged by Main (ranker-roles/d12)"
+  detail: "Commit run: joint 487 s, predict_ranker 658 s, RAM peak 17.5 GiB, 400 valid rows; visible .860 (70: .878, 69: .825). Rank 1 changed on 81 of 400 against 70, 99 against 69. Matched inputs (ranker trained on this GLACIER store and joint). Public .397: -.046 against 70 (.443), -.058 against 69 (.455); the e2e joint, fragsched GLACIER and their matched ranker lose together. Scoring 40 min."
+- number: 74
+  submitted: 2026-11-28 21:42:23
+  run_minutes: 19
+  score_minutes: 41
+  kind: main
+  parent: 69
+  title: "Sub 69 + raw-peak library shield (two-tier trigger)"
+  adds: "Sub 69's kernel with one change: the inference-only raw-peak library shield after score and before --network (promoted rank 1 stays locked in the networking). Trigger: >= 8 matched peaks and direct cosine >= .95, or >= .85 with an isomer gap >= .03 to the next metric key, over casmi-bank-peaks-v3 and bank-extra-v2-roles' bank_peaks within 10 ppm. Code: sub 69's snapshot with src data/spectra.py, crossencoder/library_match.py and inference/library_shield.py overlaid (the checkpoint uses neither library_match nor analogue_match, so the ranker's features are unchanged) and predict_ranker.py --library-shield; bank-peaks copied to /tmp; dataset claverru/casmi-ranker-s69-shield85, kernel claverru/casmi-inference-ranker-s69-shield85 v1"
+  detail: "Commit run: joint 488 s, predict_ranker 624 s (score 12.4 s, library_shield 48.2 s: 398 of 400 matched and triggered, all exact (>= .95), 0 in the cross-instrument [.85, .95) tier, 0 from bank extra, rank 1 changed on 127), RAM peak 17.09 GiB, 400 valid rows; visible 1.000 (69: .825). The visible test is library spectra, so it cannot exercise the .85 tier; the board decides. Public .455, below 69 (.455) and 65 in the score-sorted listing: the shield, 127 rank-1 changes and visible .825 -> 1.000 on library spectra, moves nothing visible on the hidden set, so hidden queries rarely match a bank spectrum at these thresholds or the ranker already had those rank 1s. Scoring 41 min."
+- number: 73
+  submitted: 2026-11-28 12:46:33
+  run_minutes: 19
+  score_minutes: 41
+  kind: main
+  parent: 70
+  title: "D1-1's clean-retrieval kernel with s53's ranker on GLACIER v14"
+  adds: "Sub 70's kernel (casmi-joint-clean-fold0 Platt w .55, casmi-bank-extra-v2-clean, live code, priors-v2, zero-shot derivatives, --network) with the ranker swapped to s53/s65/s69's fold0-priors-e4 last.ckpt (sha 9417e69d..., unmodified; loads on the live code) and GLACIER to casmi-glacier-v14 at --glacier-batch 64 (GLACIER code identical across the snapshots); the fourth corner of the 69/70/71 factorial (Main's 48-hour plan, planned as sub 72); dataset claverru/casmi-ranker-clean-ret-s53, kernel claverru/casmi-inference-ranker-clean-ret-s53 v1"
+  detail: "Commit run: joint 490 s, predict_ranker 638 s, RAM peak 17.12 GiB, 400 rows; visible .868 (70: .878, 69: .825). Rank 1 changed on 53 of 400 against 69, 57 against 70. Public .447: -.008 against 69 (.455), +.004 against 70 (.443). The clean joint helps R1 (+.003, 70 vs 71) but costs sub 53's checkpoint .008: each ranker scores best on the retrieval lists it was trained on. Scoring 41 min."
+- number: 72
+  submitted: 2026-11-28 12:44:54
+  run_minutes: 23
+  score_minutes: 37
+  kind: main
+  parent: 69
+  title: "Sub 69 on GLACIER-roles"
+  adds: "Sub 69's kernel with predict_ranker's GLACIER swapped from casmi-glacier-v14 (--glacier-batch 64) to casmi-glacier-roles (--glacier-batch 128), nothing else (sub 68's notebook with claverru/casmi-ranker-s65-v2-net); the pure GLACIER split (Main's 48-hour plan, planned as sub 73); kernel claverru/casmi-inference-ranker-s69-glacier-roles v1"
+  detail: "Commit run: joint 535 s, predict_ranker 694 s, RAM peak 17.08 GiB, 400 rows; visible .822 (69: .825). Rank 1 changed on 50 of 400 against 69, 64 against 71. Public .414: -.041 against 69 (.455); sub 53's checkpoint needs the GLACIER v14 peaks it was trained on. With 73, every corner off a ranker's training inputs loses; matched, sub 53's ranker (69, .455) beats R1 (70, .443) by .012. Scoring 37 min."
+- number: 71
+  submitted: 2026-11-28 11:21:54
+  run_minutes: 19
+  score_minutes: 36
+  kind: main
+  parent: 68
+  title: "Sub 68's kernel with D1-1's R1 ranker (splits sub 70)"
+  adds: "Sub 68's kernel unchanged (code, casmi-joint-novo-roles, casmi-bank-extra-v2-roles, glacier-roles at --glacier-batch 128, priors-v2, zero-shot derivatives, --network) with the ranker swapped to D1-1's w12-clean-ret-r1 last.ckpt (sha 939f7135..., unmodified; loads on sub 68's code); dataset claverru/casmi-ranker-r1-on-s68, kernel claverru/casmi-inference-ranker-r1-on-s68 v1. Against 68 only the ranker changes; against 70 only the retrieval joint, bank extra and code. A first try on D1-1's code (casmi-inference-ranker-r1-maskseen-roles-joint) failed: the live code cannot load joint-novo-roles (encoder context 100 vs 98)."
+  detail: "Commit run: joint 478 s, predict_ranker 620 s, RAM peak 17.1 GiB, 400 rows; visible .870 (68: .876, 70: .878). Rank 1 changed on 48 of 400 against 68, 58 against 70. Public .440. Split of 70 (.443): the R1 ranker is +.008 over the Track A ranker (71 vs 68, .432); the clean joint model with its bank extra and code is +.003 (70 vs 71). Against 69 (.455; same kernel, sub 65 checkpoint on GLACIER v14) R1 with glacier-roles is -.015, so the loss to the board best is the ranker and GLACIER pair, not the clean joint. Scoring 36 min."
+- number: 70
+  submitted: 2026-11-28 10:08:10
+  run_minutes: 19
+  score_minutes: 39
+  kind: main
+  parent: 68
+  title: "D1-1: clean retrieval joint with the mask-seen-forward ranker"
+  adds: "Main's D1-1 (48-hour queue, Wave 1): predict_ranker on claverru/casmi-joint-clean-fold0 (clean encoder, fold-0 MIST, joint-novo-roles decoder, Platt blend w .55; de novo stays on casmi-joint-novo-roles), bank extra claverru/casmi-bank-extra-v2-clean, ranker w12-clean-ret-r1 last.ckpt (sha 939f7135..., 3-epoch cosine, --mask-seen-forward), priors-v2, GLACIER casmi-glacier-roles at --glacier-batch 128, zero-shot derivatives, --network; dataset claverru/casmi-ranker-clean-ret-maskseen-e3, kernel claverru/casmi-inference-ranker-clean-ret-maskseen-e3 v1, staged by Main"
+  detail: "Commit run: joint 500 s, predict_ranker 608 s (derivatives 55.5 s, 73,861 GLACIER pairs; network 332 edges, 223 of 400 connected, rank 1 unchanged), RAM peak 17.18 GiB, 400 rows; visible .878 (69: .825, 65: .827). Local OOD read (-deriv packs) against s53: 3P_ME +1.052 (+.516), 4P_ME +.913, MM2 P1_tr .040, EXT W1 MRR .729 (.715), EAD W1 MRR .230 (.216), reframe Hit@100 .977, reframe W0 .964 (.969; gate relaxed to >= .960), EAD 3P -.22, EAD W0 .692 (.721). Public .443: -.012 against 65 (.455), +.011 against 68 (.432); Stage B predicted a gain over s53, so the gate missed. Confounded (clean joint and R1 ranker changed together); split by sub 71 (R1 on joint-novo-roles). Scoring 39 min."
+- number: 69
+  submitted: 2026-11-28 00:30:49
+  run_minutes: 18
+  score_minutes: 35
+  kind: main
+  parent: 68
+  title: Sub 68's kernel with sub 53/65's checkpoint on GLACIER v14
+  adds: "Sub 68's kernel (zero-shot derivatives, test-set networking, casmi-bank-extra-v2-roles, casmi-ranker-priors-v2) with the ranker swapped to sub 53/65's fold0-priors-e4 last.ckpt (sha 9417e69d...) and GLACIER back on casmi-glacier-v14 (--glacier-batch 64, casmi-glacier-roles dropped); code is casmi-ranker-track-a-e4's unchanged; dataset claverru/casmi-ranker-s65-v2-net, kernel claverru/casmi-inference-ranker-s65-v2-net v1"
+  detail: "Commit run: joint 450 s, predict_ranker 582 s (derivatives 52.1 s; network: 1,196 spectra, 332 edges, 223 of 400 connected, rank 1 unchanged), RAM peak 17.4 GiB, 400 rows; visible .825 (65: .827, 64: .828). Rank 1 changed on 38 of 400 against 41. Public .455, just below 65 (.455) in the score-sorted listing, +.023 against 68 (.432): back on sub 53/65's checkpoint and GLACIER v14, the networking, bank-extra-v2 and priors-v2 add nothing visible over 65. Scoring ~35 min."
+- number: 68
+  submitted: 2026-11-27 23:52:50
+  run_minutes: 20
+  score_minutes: 39
+  kind: main
+  parent: 65
+  title: Sub 65 with the Track A ranker, bank-extra-v2, priors-v2 and test-set networking
+  adds: "Sub 65's kernel with three swaps plus sub 64's networking: ranker track-a-roles-oof64k-e4 last.ckpt (sha d58e13a0..., sub 53's 4-epoch cosine at 3e-4, depth 100, GLACIER peaks only, coupled priors at prior_width 16, all 5 inner folds with bench keys excluded plus 1,954 e180-replay molecules; trained with the live ranker code and shipped unmodified: sub 65's code loads it and scores bench-multims2 (roles pack, predicted-roles) identically to the live tree, max difference 0.0 on 152,933 rows, so no options re-save); GLACIER claverru/casmi-glacier-roles at --glacier-batch 128 (the peaks it trained on; sub 65 fed casmi-glacier-v14's, which stays mounted for the base code copy); priors claverru/casmi-ranker-priors-v2; bank extra claverru/casmi-bank-extra-v2-roles (111,231 rows: bank-extra-v1 plus 7,206 e180 timsTOF spectra, embedded with joint-novo-roles by sub 65's kernel package) for --bank-extra and --references; sub 64's test_network.py (ScoredList swapped for RankedList) and --network; joint claverru/casmi-joint-novo-roles unchanged; dataset claverru/casmi-ranker-track-a-e4, kernel claverru/casmi-inference-ranker-track-a-e4 v1"
+  detail: "Commit run: joint 514 s, predict_ranker 622 s (encode 38.9 s, pool 166.3 s, derivatives 59.2 s, candidates 73.4 s, priors 5.8 s, predicted 242.2 s on 73,609 GLACIER pairs, score 10.9 s, network 5.2 s: 332 edges, 223 of 400 molecules connected, 220 lists reordered, rank 1 unchanged), RAM peak 17.12 GiB; visible .876 (65: .827, 53: .830; local replay on the 3090 with sub 65's joint-novo shares .877). Rank 1 changed on 67 of 400 against 53 and 65, 75 against 41. Local OOD read the submission tests (score_ood_benchmarks.py, predicted-roles): roles-deriv 3P_ME -.538, 4P_ME -.786, EAD 3P -.715 against s53 +.516, +.519, +.335; the Stage B gate predicted a loss. Public .432, -.023 against 65 (.455), -.017 against 53 (.449): the board confirms the Stage B gate's predicted loss, although visible rose .049. Scoring 39 min."
+- number: 67
+  submitted: 2026-11-27 12:03:27
+  run_minutes: 21
+  score_minutes: 40
+  kind: main
+  parent: 66
+  title: Clean Pack v3 ranker (v3-libmatch-np15-bitfix-e4) v2 recovery (Bugs #1, #8, #9, #15)
+  adds: "Sub 66 bug-hunt recovery on the same v3-libmatch-np15-bitfix-e4 checkpoint (last.ckpt, sha ed8b4707...), claverru/casmi-bank-peaks-v3 v1, claverru/casmi-ranker-priors-v3 v1, claverru/casmi-glacier-roles, claverru/casmi-joint-novo-roles, and claverru/casmi-member-names, with v2 of three datasets fixing Bugs #1, #8, #9, #15: claverru/casmi-retrieval-clean-fold0-v2 v2 (rebuilt with fixed export_retrieval.py retaining Morgan-bit embeddings and strength, w=0.65 prob, Bug #15 memory reset, checkpoint_sha256 9b064edb34ffdfbb1e42480f56d1081e7d6dc897854f5247892a6147c58cbf9c), claverru/casmi-bank-extra-clean-fold0 v2 (rebuilt against v2 retrieval, matching checkpoint_sha256 9b064edb...), and claverru/casmi-ranker-v3-libmatch-e4 v2 (refreshed bug-fixed working-tree code/ in training.py, library_shield.py, priors.py, predict_ranker.py); kernel claverru/casmi-inference-ranker-v3-libmatch-e4 v2"
+  detail: "Commit run: joint 489.8 s, predict_ranker 674.2 s (encode 44.0 s, pool 166.4 s, candidates 79.3 s, library_match 60.6 s on 10,002 pairs, priors 7.6 s, predicted 221.9 s on 67,737 pairs, score 10.2 s, library_shield 70.5 s with 398/400 matched, 398/400 r1_triggered, 1 r1_changed, 0 r1_from_extra), RAM peak 17.31 GiB; mounted retrieval_joint manifest checkpoint_sha256 verified 9b064edb34ffdfbb1e42480f56d1081e7d6dc897854f5247892a6147c58cbf9c; visible 1.000000 (rank 1 changed on 133 of 400 vs 41, 126 of 400 vs 53 and 65, 0 of 400 vs 66; all 400 lists differ against all four). Public .416, +.011 against 66 (.405), +.010 against 61 (.406), -.033 against 53 (.449), -.039 against 65 (.455). Scoring 40 min."
+- number: 66
+  submitted: 2026-11-27 09:05:30
+  run_minutes: 27
+  score_minutes: 34
+  kind: main
+  parent: 53
+  title: Clean Pack v3 ranker (v3-libmatch-np15-bitfix-e4) with Clean Encoder retrieval and library shield
+  adds: "Fold-0 Clean Pack v3 ranker v3-libmatch-np15-bitfix-e4 (last.ckpt, 4-epoch cosine, --np-weight 1.5, --library-match, prior_width=18, decoupled_priors=false): joint_novo.py (64 samples across 2xT4) runs on claverru/casmi-joint-novo-roles with its own code/ (100-dim encoder context); predict_ranker.py runs with the live working-tree code/ on claverru/casmi-retrieval-clean-fold0-v2 (--joint: clean-encoder-fold0-np15 cooldown ep 9 + MIST finetune-merged-64-roles step-15792, blend.json w=0.65, fold-0 trained Morgan-bit embeddings), claverru/casmi-bank-extra-clean-fold0 (--bank-extra and --references), claverru/casmi-bank-peaks-v3 (--bank-peaks, fixed ionization_mode polarity), claverru/casmi-ranker-priors-v3 (--priors copied to /tmp/ranker-priors: depositors, adducts, npx_v2 LightGBM, e180_only_non_np), claverru/casmi-glacier-roles (--glacier-batch 128), claverru/casmi-member-names, and --library-shield; datasets claverru/casmi-ranker-v3-libmatch-e4 v1 + 4 v3/clean-fold0 datasets, kernel claverru/casmi-inference-ranker-v3-libmatch-e4 v1"
+  detail: "Commit run: joint 514.9 s, predict_ranker 978.2 s (encode 74.7 s, pool 172.4 s, candidates 87.0 s, library_match 236.7 s on 10,002 pairs, priors 8.5 s, predicted 230.3 s on 67,736 pairs, score 12.6 s, library_shield 138.6 s with 398/400 triggered and 3 rank-1 changed), RAM peak 17.26 GiB; visible 1.000 (rank 1 changed on 133 of 400 vs 41, 126 of 400 vs 53 and 65). Offline 3-gate vs 53: NP W1 0.855/0.851/0.822 vs 0.839/0.836/0.800, timstof-eval W0/W1/W2 0.9520/0.9863/0.4745, e180-replay W1/ovc/NLL 0.716/0.054/1.829, Gate 3 W0 exact MRR/R1 0.996/0.993 (note shared_clean_w1_mrr 0.872 vs 0.888 and non_coc_public_w1 0.765 vs 0.786 in three-gates.json). Public .405, -.050 against 65 (.455), -.044 against 53 (.449), -.001 against 61 (.406, also using a new encoder + priors). Scoring 34 min."
+- number: 65
+  submitted: 2026-11-26 22:39:33
+  run_minutes: 19
+  score_minutes: 39
+  kind: main
+  parent: 53
+  title: Sub 53 with zero-shot derivative candidates
+  adds: "Sub 53's checkpoint (fold0-priors-e4 last.ckpt) unchanged, with 1-step biosynthetic derivative candidates added to the lists at inference and no derivative features: code is sub 60's snapshot with the derivatives stage always run (predict_ranker.py) and deriv_rank rows kept in Lists (store.py line 232; line 243's protected-row rule left on the derivatives option); notebook is sub 53's with the priors copied to /tmp; dataset claverru/casmi-ranker-fold0-priors-e4-zderiv, kernel claverru/casmi-inference-ranker-fold0-priors-e4-zderiv v1 (submit held for the checks, then finish.sh)"
+  detail: "Commit run: joint 466 s, predict_ranker 568 s (derivatives 49.1 s, candidates 49.8 s), GLACIER pairs 73,608 against 67,589 in 53 (+8.9%), RAM peak 17.3 GiB; visible .827 (53: .830). Rank 1 changed on 39 of 400 against 41. Public .455, +.006 against 53 (.449), +.004 against 38 (.451, previous board best): new board best. Scoring 39 min."
+- number: 64
+  submitted: 2026-11-26 22:28:16
+  run_minutes: 19
+  score_minutes: 35
+  kind: main
+  parent: 53
+  title: Sub 53 with test-set molecular networking
+  adds: "Sub 53's dataset with enveda_casmi/inference/test_network.py and --network in predict_ranker.py: modified cosine (sqrt intensities, top 100 peaks below precursor - 1.5, direct or neutral-shift matches within .01 Da, greedy 1-to-1) between test spectra of different molecules within 200 Da; edges with >= 6 matched peaks and cosine >= .60, weight s^4 (x .5 off the 24 biological edits), top 10 per molecule; Tanimoto support from each neighbour's top 5 (weighted by its ranker mass), z-scored within the top 25 and added at .25 x score SD x min(1, sum w / .5), two steps, rank 1 locked; no offline checks run (the user skipped them); notebook is sub 53's with the priors copied to /tmp and --network; dataset claverru/casmi-ranker-fold0-priors-e4-testnet, kernel claverru/casmi-inference-ranker-fold0-priors-e4-testnet v1"
+  detail: "Commit run: joint 476 s, predict_ranker 532 s (network 4.6 s: 1,196 spectra, 504,828 spectrum pairs, 332 edges, 223 of 400 molecules connected, 223 lists reordered, rank 1 unchanged), RAM peak 17.1 GiB; visible .828 (53: .830). Public .450, above 53 (.449) in the sorted listing, -.001 against 38 (.451). Scoring 35 min."
+- number: 63
+  submitted: 2026-11-26 21:34:18
+  run_minutes: 20
+  score_minutes: 38
+  kind: main
+  parent: 53
+  title: Sub 53 with the ranker trained without the timsTOF share feature
+  adds: "Ranker fold0-v14-priors-notimstof-e4 (sub 53's recipe on holdout-v14, 4-epoch cosine, drop_timstof: condition_vector[:, -1] zeroed in training); checkpoint re-saved with options extra_priors = [depositors, adducts] (the live trainer drops the key; sub 53's code sizes prior_in from it); code is sub 53's snapshot plus cache.vectors[:, -1] = 0 in RankerModule.setup when drop_timstof; notebook is sub 53's with the priors copied to /tmp; dataset claverru/casmi-ranker-v14-priors-notimstof-e4, kernel claverru/casmi-inference-ranker-v14-priors-notimstof-e4 v1"
+  detail: "Commit run: joint 523 s, predict_ranker 592 s, RAM peak 17.5 GiB; visible .827 (53: .830). Rank 1 changed on 44 of 400 against 41. Local check on timstof-eval-roles: packaged code reproduces the saved scores with or without the zeroing (MRR identical in all worlds), so the feature barely moves scores there. Public .441, -.008 against 53 (.449), -.010 against 38 (.451, board best). Scoring 38 min."
+- number: 62
+  submitted: 2026-11-26 21:32:35
+  run_minutes: 18
+  score_minutes: 36
+  kind: main
+  parent: 53
+  title: Sub 53 with the epoch-2 checkpoint of its cosine run
+  adds: "Ranker fold0-priors-e4-repro epoch-2.ckpt (step 2058 of sub 53's 4-epoch cosine recipe); checkpoint re-saved with options extra_priors = [depositors, adducts]; code is sub 53's snapshot unchanged; notebook is sub 53's with the priors copied to /tmp; dataset claverru/casmi-ranker-fold0-priors-ep2 v2 (v1 held the source checkpoint, which sub 53's code could not load; its first kernel was deleted after a minute), kernel claverru/casmi-inference-ranker-fold0-priors-ep2 v1"
+  detail: "Commit run: joint 439 s, predict_ranker 562 s, RAM peak 17.2 GiB; visible .816 (53: .830). Rank 1 changed on 53 of 400 against 41. Local reads in the order: fold-0 clean W1 .868 (53: .886), e180 OOD NLL 1.806 (53: 1.908), timstof-eval C1_99 .930 (53: .928). Public .422, -.027 against 53 (.449), -.029 against 38 (.451, board best): the half-trained ranker loses although its OOD NLL and calibration reads were the best recorded. Scoring 36 min."
+- number: 61
+  submitted: 2026-11-26 16:04:38
+  run_minutes: 20
+  score_minutes: 49
+  kind: main
+  parent: 58
+  title: Sub 53's cosine ranker recipe on the e2e-dca joint model with priors v2
+  adds: "New joint model claverru/casmi-joint-electra-e2e-dca (joint-roles-electra-e2e-dca step-13307 with encoder encoder-screen-roles-electra-e2e-diag epoch 7, its own live joint_novo.py) for de novo and encoding; ranker fold0-v2-e2e-dca-priors-e4 epoch 4 (sub 53's 4-epoch cosine recipe on the fold0-v2 pack, glacier-roles, priors v2); priors claverru/casmi-ranker-priors-v2 (refitted on fixed measured-mass queries, copied to /tmp); bank extra dropped (its embeddings came from the old encoder), references from the ranker dataset's bank-references; code is the live working tree with no HEAD overlays; notebook is sub 58's without the JOINT_NOVO overwrite and bank extra; dataset claverru/casmi-ranker-fold0-v2-e2e-dca-priors-e4, kernel claverru/casmi-inference-ranker-e2e-dca-priors-e4 v1"
+  detail: "Commit run: joint 523 s, predict_ranker 506 s, RAM peak 17.6 GiB; visible .861 (local replay .871, 53: .830). Rank 1 changed on 98 of 400 against 41. Public .406, -.043 against 53 (.449), -.020 against 60 (.426), -.045 against 38 (.451, board best): the higher visible score does not reach the board. Scoring 49 min."
+- number: 60
+  submitted: 2026-11-25 21:08:59
+  run_minutes: 22
+  score_minutes: 38
+  kind: main
+  parent: 59
+  title: All-features ranker on GLACIER v14 with the cosine schedule
+  adds: "Ranker fold0-v14-all-cosine-e4 (holdout-v14-deriv pack, GLACIER v14 only, library match, derivatives, energy bands, match statistics, priors, depth 100, 4-epoch cosine schedule, training-time drops of library match .25 and derivatives .50); first kernel with the derivatives stage; code is sub 59's snapshot plus the live crossencoder/{batches,training}.py (training-only changes); notebook is sub 59's unchanged; dataset claverru/casmi-ranker-v14-all-cosine-e4, kernel claverru/casmi-inference-ranker-v14-all-cosine-e4 v1"
+  detail: "Commit run: joint 521 s, predict_ranker 654 s (derivatives 58.9 s, candidates 76.3 s), RAM peak 17.1 GiB; visible .996 (59: 1.000). Rank 1 changed on 129 of 400 against 41. Public .426, +.012 against 59 (.414), -.023 against 53 (.449), -.025 against 38 (.451, board best): back on the cosine schedule the ranker recovers part of the constant-schedule loss, but with derivatives, bands and match statistics added at once it stays below 53; the features are confounded (bands with match statistics cost .010 in sub 50). Scoring 38 min."
+  docs: docs/research/review/2026-11-25-libmatch-submission-audit.md
+- number: 59
+  submitted: 2026-11-25 19:27:02
+  run_minutes: 22
+  score_minutes: 37
+  kind: main
+  parent: 56
+  title: Sub 56 on GLACIER v14
+  adds: "Sub 56's library-match ranker recipe on casmi-glacier-v14 (--glacier-batch 64) in place of casmi-glacier-roles: ranker fold0-v14-libmatch-cool-e6-0.5 (holdout-v14 pack, warmup + constant LR to epoch 6 + half-epoch linear cooldown, library match, priors, GLACIER only, depth 100); code is sub 58's snapshot unchanged; notebook is sub 57's with casmi-glacier-roles dropped and the GLACIER argument on casmi-glacier-v14; dataset claverru/casmi-ranker-v14-libmatch-cool-e6-05, kernel claverru/casmi-inference-ranker-v14-libmatch-cool-e6-05 v1"
+  detail: "Commit run: joint 521 s, predict_ranker 790 s, RAM peak 17.2 GiB; visible 1.000 (56: 1.000). Rank 1 changed on 1 of 400 against 56 and 125 against 53. Public .414, -.012 against 56 (.426), -.035 against 53 (.449), -.037 against 38 (.451, board best): returning to GLACIER v14 does not recover sub 53; the role-table GLACIER is not the cause of the 56-58 losses. Their common factor is the constant+cooldown ranker training. Scoring 37 min."
+  docs: docs/research/review/2026-11-25-libmatch-submission-audit.md
+- number: 58
+  submitted: 2026-11-25 18:08:06
+  run_minutes: 21
+  score_minutes: 38
+  kind: main
+  parent: 53
+  title: Sub 53 with the role-table GLACIER and a constant+cooldown ranker
+  adds: "Sub 53's recipe (priors, bank extra, GLACIER only, depth 100, no library or analogue match) with two changes: casmi-glacier-roles (step-10358-0.5, live glacier code, --glacier-batch 128) in place of casmi-glacier-v14, and the ranker fold0-glacier-roles-priors-cool-e4-0.5 (warmup + constant LR 3e-4 to epoch 4 + half-epoch linear cooldown) trained on that GLACIER's store; priors copied to /tmp; code is sub 57's snapshot plus the live crossencoder/{derivatives,store,batches,model,training,priors,candidates}.py, build_crossencoder_caches.py and predict_ranker.py; dataset claverru/casmi-ranker-glacier-roles-priors-e4-05, kernel claverru/casmi-inference-ranker-glacier-roles-priors-e4-05 v1"
+  detail: "Commit run: joint 605 s, predict_ranker 638 s, RAM peak 17.1 GiB; visible .849 (53: .830). Against 53's submission rank 1 changed on 65 of 400, every list differs. Public .421, -.028 against 53 (.449), -.030 against 38 (.451, board best): the role-table GLACIER with the new schedule carries the loss of subs 56 and 57; library match on top of it (56, .426) was +.005, analogue match (57, .405) -.016. Scoring 38 min."
+  docs: docs/research/review/2026-11-25-libmatch-submission-audit.md
+- number: 57
+  submitted: 2026-11-25 13:41:07
+  run_minutes: 20
+  score_minutes: 37
+  kind: main
+  parent: 56
+  title: One-model ranker with library and analogue matching
+  adds: "One-model ranker fold0-libmatch-anamatch-constant epoch 6 (library match plus analogue match, GLACIER only, priors, depth 100) on sub 56's kernel; code is sub 56's snapshot plus the live crossencoder/{analogue_match,store,batches,model,training}.py, build_crossencoder_caches.py and predict_ranker.py; notebook is sub 56's with the priors copied to /tmp before predict_ranker; dataset claverru/casmi-ranker-fold0-libmatch-anamatch-e6, kernel claverru/casmi-inference-ranker-fold0-libmatch-anamatch-e6 v1"
+  detail: "Commit run: joint 486 s, predict_ranker 574 s (priors 5.4 s with the local copy, against 1,630 s in sub 56; library match 15.8 s, analogue match 47.9 s), RAM peak 17.5 GiB; visible 1.000 (56: 1.000). Against 56's submission rank 1 unchanged and every list differs; against 53's rank 1 changed on 126 of 400. Public .405, -.021 against 56 (.426), -.044 against 53 (.449), -.046 against 38 (.451, board best): adding analogue matching loses again on the board although fold 0 read +.4 over 56. Scoring 37 min."
+  docs: docs/ongoing/ranker-queue.md
+- number: 56
+  submitted: 2026-11-25 11:36:03
+  run_minutes: 49
+  score_minutes: 44
+  kind: main
+  parent: 53
+  title: One-model ranker with raw-peak library matching
+  adds: "One-model ranker fold0-libmatch-cool-e3-0.5 (sub 53's recipe with priors always on, trained on the role-table GLACIER store, warmup + constant LR to epoch 3 + half-epoch linear cooldown) with 7 raw peak-to-peak spectral-entropy scalars per labelled candidate against the bank and bank-extra spectra (direct, same adduct, neutral-loss shifted, query mean, matched peaks, exactness, gap); predict_ranker.py --glacier casmi-glacier-roles --glacier-batch 128 --bank-peaks casmi-bank-peaks-roles, casmi-bank-extra-roles v2; code is sub 53's snapshot with the live crossencoder (except queries.py and sets.py), glacier and ranker scripts; dataset claverru/casmi-ranker-fold0-libmatch-cool-e3-05, kernel claverru/casmi-inference-ranker-fold0-libmatch-cool-e3-05 v1"
+  detail: "Commit run: joint 551 s, predict_ranker 2,303 s (library match 106 s, priors 1,630 s, the slowest priors read so far), RAM peak 17.1 GiB; visible 1.000 (53: .830, 38: .998). Against 53's submission rank 1 changed on 126 of 400, every list differs. Public .426, -.023 against 53 (.449), -.025 against 38 (.451, board best), despite visible 1.000: the class-1 gain on visible does not carry, and the hidden class-2/3 lists lose; it also changes GLACIER (role-table pick, live code) alongside the library match, so the two are confounded (sub 50, bands on the role-table GLACIER, was -.010 against 41). Scoring 44 min."
+  docs: docs/ongoing/ranker-queue.md
+- number: 55
+  submitted: 2026-11-24 21:03:10
+  run_minutes: 24
+  score_minutes: 109
+  kind: main
+  parent: 53
+  title: Sub 53 with the L1 GLACIER+ICEBERG blend on open lists
+  adds: "Single change on submission 53 (fold0-priors-e4, bank extra, priors): lists whose best spectral score is under .90 get ICEBERG peaks for their class-2 pairs, blended into the GLACIER store as L1(GLACIER) + L1(ICEBERG squared) per 16-peak energy block (.01 Da merge, mean height, top 16, max 1), then rescored; all other lists keep sub 53's ranking (two-pass scoring); dataset claverru/casmi-ranker-priors-e4-extra-blend-l1, kernel claverru/casmi-inference-ranker-priors-e4-extra-blend-l1 v1"
+  detail: "Commit run on the visible test: 2 of 400 lists open, 292 ICEBERG pairs (9.4 s), 584 of 135,178 blocks blended; joint 520 s, predict_ranker 836 s, RAM peak 17.0 GiB; visible .830 (53: .830); against 53's submission rank 1 unchanged, 2 lists differ. Public .430, -.019 against 53 (.449), +.010 against 54 (.420): the open-list L1 blend still hurts; the ranker reads blended peaks it never trained on. Scoring 109 min, near sub 54's 111, so most hidden lists were open."
+  docs: docs/ongoing/ranker-fold0.md
+- number: 54
+  submitted: 2026-11-24 19:00:09
+  run_minutes: 61
+  score_minutes: 111
+  kind: main
+  parent: 52
+  title: Sub 52 with GLACIER and ICEBERG predicted peaks blended
+  adds: "Inference-only single change: submission 52 (fold0-full-e4 checkpoint, bank extra, sub 51 code) with an ICEBERG stage (casmi-iceberg-finetuned, sha 03d0610e) predicting GLACIER's pairs, averaged into the GLACIER store the ranker reads (crossencoder/blend.py: per 16-peak energy block, block-max normalised, peaks within .01 Da merged at the height-weighted mean m/z, height (h_GLACIER + h_ICEBERG)/2, top 16 renormalised to max 1; GLACIER's block kept where ICEBERG has none); ranker unchanged; dataset claverru/casmi-ranker-fold0-full-e4-extra-blend, kernel claverru/casmi-inference-ranker-fold0-full-e4-extra-blend v1"
+  detail: "Commit run: joint 542 s, predict_ranker 3,007 s (ICEBERG 2,395 s, blend 0.7 s), RAM peak 17.4 GiB; 135,190 of 135,190 blocks blended. Visible .818 (52: .823). Against 52's submission rank 1 changed on 47 of 400 and every list differs. Public .420, -.022 against 52 (.442), -.029 against 53 (.449): the max-normalised blend of linear GLACIER and square-root ICEBERG heights, unseen by the ranker, hurts. Scoring 111 min."
+  docs: docs/ongoing/ranker-fold0.md
+- number: 53
+  submitted: 2026-11-24 18:03:23
+  run_minutes: 31
+  score_minutes: 42
+  kind: main
+  parent: 52
+  title: Sub 52 with the fold0-priors-e4 ranker
+  adds: "Single-change board read: submission 52 (bank extra, sub 51 code) with the one-model ranker fold0-priors-e4 (41's recipe plus extra priors depositors and adducts), predict_ranker.py --priors on claverru/casmi-ranker-priors; code adds only sub 47's extra-priors path (crossencoder/priors.py, the priors stage, extra prior columns in store, batches, model and training); dataset claverru/casmi-ranker-fold0-priors-e4-bank-extra, kernel claverru/casmi-inference-ranker-fold0-priors-e4-bank-extra v1"
+  detail: "Commit run: joint 542 s, predict_ranker 1,278 s (priors stage 714 s, the priors parquet read), RAM peak 17.0 GiB, visible .830 (52: .823, 41: .822). Against 52's submission rank 1 changed on 32 of 400 and every list differs. Public .449, +.007 against 52 (.442) and 41 (.442), -.002 against 38 (.451, board best): the best one-model ranker on the board. Scoring 42 min."
+  docs: docs/ongoing/ranker-fold0.md
+- number: 52
+  submitted: 2026-11-24 14:55:40
+  run_minutes: 18
+  score_minutes: 41
+  kind: main
+  parent: 51
+  title: Sub 51 with outside reference spectra in the bank
+  adds: "Single-change board read: submission 51 (sub 41's fold0-full-e4 checkpoint and notebook, sub 49/50 GLACIER code) plus predict_ranker.py --bank-extra and --references on claverru/casmi-bank-extra-roles (107,796 Multiplex, MassBank 2026.03 and GNPS spectra, 37,746 new structures, embedded with the joint-novo-roles checkpoint); code adds only crossencoder/extra.py and the --bank-extra path in build_crossencoder_caches.py and predict_ranker.py; dataset claverru/casmi-ranker-fold0-full-e4-bank-extra, kernel claverru/casmi-inference-ranker-fold0-full-e4-bank-extra v1"
+  detail: "Commit run: joint 515 s, predict_ranker 534 s, RAM peak 17.5 GiB, visible .823 (41: .822, 51: .824). Against 41's submission rank 1 changed on 13 of 400 and 364 lists differ; against 51's, rank 1 changed on 1 and 88 lists differ. Public .442, sorting above 41 (.442) and +.001 against 51 (.441): the bank extra is at most a small gain, within rounding of 41. Scoring 41 min."
+  docs: docs/ongoing/bank-refresh.md
+- number: 51
+  submitted: 2026-11-24 13:34:08
+  run_minutes: 19
+  score_minutes: 38
+  kind: main
+  parent: 41
+  title: Sub 41 with the GLACIER code of subs 49 and 50
+  adds: "Single-change diagnostic: submission 41 (dataset, fold0-full-e4 checkpoint, notebook, GLACIER v14 weights, batch 64) with glacier/model.py and glacier/training.py from sub 50's snapshot (bf16 slot decoder, GPU peak packing; sub 49's differ only by an equivalent embedding lookup); dataset claverru/casmi-ranker-fold0-full-e4-glacier-live, kernel claverru/casmi-inference-ranker-fold0-full-e4-glacier-live v1"
+  detail: "Commit run: joint 524 s, predict_ranker 536 s, RAM peak 17.0 GiB, visible .824 (41: .822). Against 41's submission rank 1 changed on 14 of 400 and 367 lists differ, the same counts as sub 49. Public .441, -.001 against 41 (.442; 41 sorts above it), +.010 against 49 (.431) and +.009 against 50 (.432): the GLACIER code drift is nearly harmless, so 49's and 50's losses come from their own changes. Scoring 38 min."
+  docs: docs/ongoing/ranker-fold0.md
+- number: 50
+  submitted: 2026-11-23 22:51:29
+  run_minutes: 18
+  score_minutes: 38
+  kind: main
+  parent: 41
+  title: One-model ranker with energy bands on the role-table GLACIER
+  adds: "One-model ranker fold0-glacier-roles-bands-constant epoch 8 (GLACIER peaks of the role-table GLACIER pick, match statistics, energy bands; no ICEBERG, priors or reference peaks), predict_ranker.py --glacier casmi-glacier-roles at batch 128, live crossencoder/ and glacier/ code, modeling/, training/ and config.py byte-identical to HEAD; dataset claverru/casmi-ranker-glacier-roles-bands-e8, kernel claverru/casmi-inference-ranker-glacier-roles-bands-e8 v2. Pushed without a local visible replay at the user's order"
+  detail: "Commit run: joint 511 s, predict_ranker 562 s, RAM peak 17.5 GiB, visible .942 (41: .822). Against 41's submission rank 1 changed on 103 of 400, every list differs. Public .432, -.010 against 41 (.442), +.001 against 49 (.431), -.019 against 38 (.451). Scoring 38 min."
+  docs: docs/validation/runs/one-model-ranker/fold0-glacier-roles.md
+- number: 49
+  submitted: 2026-11-23 11:32:55
+  run_minutes: 19
+  score_minutes: 49
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-full-e4 plus the champion's ICEBERG step, faithful port
+  adds: "Submission 41 (fold0-full-e4 checkpoint) with predict_ranker.py --rerank as the champion's ICEBERG step: only lists whose best spectral score is under .90, ICEBERG entropy z at share .5 of the spread of the ranker's GLACIER vote (score minus the score with predicted peaks dropped), rank 1 locked at whole-list softmax .5; dataset claverru/casmi-ranker-fold0-full-e4-champion, kernel claverru/casmi-inference-ranker-fold0-full-e4-champion v1. The code snapshot also carries another session's GLACIER inference edits (glacier/model.py decoder under bf16 autocast on CUDA, glacier/training.py), so the GLACIER peaks differ from 41's"
+  detail: "Commit run: joint 512 s, predict_ranker 566 s (rerank 1.9 s), RAM peak 17.2 GiB, visible .824 (41: .822). Rerank: 2 of 400 lists in scope, 1 locked, rank 1 changed on 0, 43 positions moved. Against 41's submission rank 1 changed on 14 of 400 and 367 lists differ, all from the GLACIER code drift. Public .431, -.011 against 41 (.442), +.002 against 48 (.429), -.020 against 38 (.451). Scoring 49 min."
+  docs: docs/research/review/2026-11-23-ranker-champion-iceberg.md
+- number: 48
+  submitted: 2026-11-23 09:44:09
+  run_minutes: 27
+  score_minutes: 53
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-full-e4 plus the champion's ICEBERG rule after the ranker
+  adds: "Submission 41 (same fold0-full-e4 checkpoint) with predict_ranker.py --rerank: each list's top 25 reordered by ICEBERG entropy at each spectrum's own energy (sub 36's rule 6: z over the scored candidates, final = logit + sd(top-25 logits) x z at share .5, rank 1 locked when the top-25 softmax is at least .5); dataset claverru/casmi-ranker-fold0-full-e4-rerank, kernel claverru/casmi-inference-ranker-fold0-full-e4-rerank v1, casmi-iceberg-finetuned mounted"
+  detail: "Commit run: joint 548 s, predict_ranker 994 s (rerank 456 s on 24,888 ICEBERG keys), RAM peak 17.6 GiB, visible .817 (41: .822); rerank on 400 lists, 306 locked, rank 1 changed on 35, 7,367 positions moved, none unscored. Local visible replay (238 molecules): .822 to .818. Public .429, -.013 against 41 (.442), -.022 against 38 (.451). Scoring 53 min."
+  docs: docs/research/encoder/forward-models/INDEX.md
+- number: 47
+  submitted: 2026-11-23 08:51:33
+  run_minutes: 71
+  score_minutes: 119
+  kind: main
+  parent: 46
+  title: One-model ranker fold0-iceberg-reference-priors-e4 (ICEBERG, reference peaks, extra priors)
+  adds: "Submission 46 with the ranker run fold0-iceberg-reference-priors-e4 (fold0-iceberg-e4 plus measured reference peaks for labelled candidates and the depositor and adduct-pattern extra priors); dataset claverru/casmi-ranker-fold0-iceberg-ref-priors-e4 (short name for Kaggle's 50-character title) with claverru/casmi-ranker-priors mounted as --priors; kernel claverru/casmi-inference-ranker-fold0-iceberg-ref-priors-e4 v1"
+  detail: "Commit run: joint 545 s, predict_ranker 3,689 s (ICEBERG 2,765 s, priors 309 s, GLACIER 234 s, score 50 s), RAM peak 17.0 GiB, visible .809 (46: .856, 41: .822); rank 1 changed on 117 of 400 visible molecules against 41. Fold 0 against fold0-iceberg-e4: board-like .660 against .631; on forward-leak-clean molecules +1.4 +- .4 against fold0-full-e4. Public .402, -.008 against 46 (.410), -.040 against 41 (.442), -.049 against 38 (.451). Scoring 119 min. Visible loss traced to the truth's own measured block in the class-2 world (docs/ongoing/ranker-queue.md)."
+  docs: docs/validation/runs/one-model-ranker/fold0-arms.md
+- number: 46
+  submitted: 2026-11-23 06:10:06
+  run_minutes: 64
+  score_minutes: 121
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-iceberg-e4 (GLACIER and ICEBERG predicted peaks)
+  adds: "Submission 41 with the ranker run fold0-iceberg-e4 (fold0-full-e4 recipe with forward models glacier and iceberg) and predict_ranker.py's ICEBERG stage on claverru/casmi-iceberg-finetuned (sha 03d0610e); dataset claverru/casmi-ranker-fold0-iceberg-e4, kernel claverru/casmi-inference-ranker-fold0-iceberg-e4 v1"
+  detail: "Commit run: joint 513 s, predict_ranker 3,295 s (41: 546; ICEBERG stage 2,755 s, GLACIER 234 s), RAM peak 17.5 GiB, visible .856 (41: .822); rank 1 changed on 61 of 400 visible molecules. Fold 0 against fold0-full-e4: board-like +.7 +- .1, class 1 novel +1.9, class 2 novel undocumented +.2. Public .410, -.032 against 41 (.442), -.041 against 38 (.451). Scoring 121 min."
+  docs: docs/validation/runs/one-model-ranker/fold0-arms.md
+- number: 45
+  submitted: 2026-11-22 16:36:03
+  run_minutes: 20
+  score_minutes: 40
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-full-e4 at pre-ranker depth 150
+  adds: "Submission 41 with the pre-ranker pool lists at depth 150 in place of 100 (predict_ranker.py --depth, passed to Pool, Candidates and the ranker's Lists); same checkpoint; dataset claverru/casmi-ranker-fold0-full-e4-depth, kernel claverru/casmi-inference-ranker-fold0-full-e4-depth-150 v1"
+  detail: "Commit run: joint 546 s, predict_ranker 610 s (41: 546), RAM peak 17.3 GiB, visible .824 (41: .822); rank 1 changed on 1 of 400 visible molecules. Public .441, -.001 against 41 (.442). Scoring 40 min."
+  docs: docs/research/review/2026-11-22-ranker-no-training-submissions.md
+- number: 44
+  submitted: 2026-11-22 16:20:09
+  run_minutes: 30
+  score_minutes: 54
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-full-e4 at pre-ranker depth 500
+  adds: "Submission 41 with the pre-ranker pool lists at depth 500 in place of 100 (predict_ranker.py --depth, passed to Pool, Candidates and the ranker's Lists); same checkpoint; dataset claverru/casmi-ranker-fold0-full-e4-depth, kernel claverru/casmi-inference-ranker-fold0-full-e4-depth-500 v1"
+  detail: "Commit run: joint 514 s, predict_ranker 1,214 s, RAM peak 22.5 GiB, visible .830; rank 1 changed on 9 of 400 visible molecules. Public .442, above 41 (.442) by less than .001 in the score-sorted listing; -.009 against 38 (.451). Scoring 54 min."
+  docs: docs/research/review/2026-11-22-ranker-no-training-submissions.md
+- number: 43
+  submitted: 2026-11-22 16:10:35
+  run_minutes: 22
+  score_minutes: 44
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-full-e4 at pre-ranker depth 250
+  adds: "Submission 41 with the pre-ranker pool lists at depth 250 in place of 100 (predict_ranker.py --depth, passed to Pool, Candidates and the ranker's Lists); same checkpoint; dataset claverru/casmi-ranker-fold0-full-e4-depth, kernel claverru/casmi-inference-ranker-fold0-full-e4-depth-250 v1"
+  detail: "Commit run: joint 510 s, predict_ranker 812 s, RAM peak 18.8 GiB, visible .829; rank 1 changed on 6 of 400 visible molecules. Public .439, -.003 against 41 (.442). Scoring 44 min."
+  docs: docs/research/review/2026-11-22-ranker-no-training-submissions.md
+- number: 42
+  submitted: 2026-11-22 13:35:39
+  run_minutes: 20
+  score_minutes: 34
+  kind: main
+  parent: 41
+  title: One-model ranker fold0-multiplex-e4
+  adds: "Submission 41 with the ranker run fold0-multiplex-e4 (fold0-full-e4 plus the fold-0 Multiplex set as --extra-root); dataset claverru/casmi-ranker-fold0-multiplex-e4, kernel claverru/casmi-inference-ranker-fold0-multiplex-e4 v1"
+  detail: "Commit run: joint 651 s, predict_ranker 524 s, RAM peak 17.4 GiB, visible .863. Fold 0 against fold0-full-e4: board-like -0.0 +- 0.1, class 1 novel +2.2, class 2 novel undocumented -1.9. Public .440, -.002 against 41 (.442), -.011 against 38 (.451). Scoring 34 min."
+  docs: docs/validation/runs/one-model-ranker/fold0-arms.md
+- number: 41
+  submitted: 2026-11-22 13:17:56
+  run_minutes: 19
+  score_minutes: 36
+  kind: main
+  parent: 31
+  title: One-model ranker fold0-full-e4
+  adds: "The one-model ranker run fold0-full-e4 (fit on the fold-0 role-table hold-out set, pack roles, GLACIER peaks only, 4 passes, read on inner fold 0) through predict_ranker.py with the roles joint (claverru/casmi-joint-novo-roles) for de novo, Encode, Pool and lists; dataset claverru/casmi-ranker-fold0-full-e4 (ranker.ckpt, raw members, the 2026-11-19 bank-references store, current code); kernel claverru/casmi-inference-ranker-fold0-full-e4 v1"
+  detail: "Commit run: joint 524 s, predict_ranker 546 s, RAM peak 17.5 GiB, visible .822 (sub 31 .957): all 238 visible truths listed, 162 first, 76 at ranks 2-5 (exact library matches demoted, as fold 0's exact-copy row .950 -> .815). Fold 0: board-like .624 against the base .481. Public .442: +.011 over the best stack without ICEBERG (19 and 21, .431), +.030 over 31 (.412), -.009 against 38 (.451). Scoring 36 min."
+  docs: docs/validation/runs/one-model-ranker/fold0-arms.md
+- number: 40
+  submitted: 2026-11-21 23:30:56
+  run_minutes: 18
+  score_minutes: 110
+  kind: main
+  parent: 38
+  title: Role-table joint and encoder on the sub 38 recipe
+  adds: "Submission 38 with the role-table joint model and encoder (joint-roles-1e-4 cooldown, dataset claverru/casmi-joint-novo-roles v1); retrieval reads the encoder converted to the gate layout (residual dropped, gate keys from the gate model), with the bank from the new joint; ranker and settings unchanged (not refitted); kernel claverru/casmi-inference-iceberg-gen-joint-roles v1"
+  detail: "Commit run: joint 476 s, predict 480 s, RAM 16.6 GB, visible .961 (sub 38 .998): 19 of 238 visible truths moved, 18 from rank 1 to 2. Submitted below the .99 gate as a board test on the user's order. Public .408, −.043 against 38 (.451). Scoring 110 min."
+  docs: docs/validation/submissions/iceberg-submissions.md
+- number: 39
+  submitted: 2026-11-21 14:37:13
+  run_minutes: 81
+  score_minutes: 239
+  kind: main
+  parent: 36
+  title: De novo at scale (1,024 samples)
+  adds: "Submission 36 with 1,024 joint samples (from 64); de novo list = 25 most drawn plus every candidate drawn 3+ times, up to 100; GLACIER reranks the scorer's top 100 (depth 100), ICEBERG stays at 25 (iceberg_depth); kernel claverru/casmi-inference-iceberg-gen-novo-1024 v1"
+  detail: "Commit run 81 min (joint 4,317 s against 36's 432 s, predict 517 s, RAM peak 17.0 GiB), visible .998. On the saved 1,024-sample validation de novo file the kept list averages 28.8 (median 25, max 75). Public .442, −.008 against 36 (.450). Scoring 239 min."
+  docs: docs/research/review/2026-11-21-next-three-submissions.md
+- number: 38
+  submitted: 2026-11-21 17:18:08
+  run_minutes: 18
+  score_minutes: 101
+  kind: main
+  parent: 36
+  title: Labelled decoys out of open lists
+  adds: "Submission 36 with every spectral-list structure except the best library match moved behind the rest in open lists, barred by metric key; kernel claverru/casmi-inference-iceberg-gen-labelled-out (fixed)"
+  detail: "Resubmission of the failed 38 v1 with the name clash fixed. Commit run 18 min (predict 533 s, RAM peak 17.1 GiB), visible .998 (moved 0, no open list). 40-molecule e180_ stand-in check: 36 open lists, labelled lists 34, moved 756. Sub-21 count: a barred candidate above the truth in 99 of 3,153 class-2 and 75 of 559 class-3 union lists, MRR class 2 .863 → .866, class 3 .393 → .396; truth barred in 2 of 6 open class-1 lists. Public .451, the best: +.001 over 36 (.450). Scoring 101 min."
+  docs: docs/research/review/2026-11-21-next-three-submissions.md
+- number: 38
+  submitted: 2026-11-21 13:57:09
+  run_minutes: 18
+  score_minutes: 49
+  kind: failed
+  parent: 36
+  title: Labelled decoys out (name clash)
+  adds: Version 1 of 38
+  detail: "Threw on the hidden rerun after 49 min: its text-to-key maps reused the local `names` that `ForwardReranker.reordered` binds to the union feature names (TypeError on `|=`). The visible test has no open list, so the commit run passed with moved 0; a 40-molecule e180_ stand-in check reproduced the traceback. Resubmitted as 38 with the maps renamed."
+  docs: docs/research/review/2026-11-21-next-three-submissions.md
+- number: 37
+  submitted: 2026-11-21 13:39:49
+  run_minutes: 18
+  score_minutes: 98
+  kind: main
+  parent: 36
+  title: Forward models order unsure lists alone
+  adds: "Submission 36 where an unlocked open list (leader probability under .5) with GLACIER statistics is ordered by GLACIER's five statistics through the list's weights plus the ICEBERG term, without the scorer score or database terms; kernel claverru/casmi-inference-iceberg-gen-forward-only v1"
+  detail: "Commit run 18 min (predict 505 s, RAM peak 16.9 GiB), visible .998. Sub-21 union read (GLACIER statistics alone on the top 25 of the 754 of 3,718 unsure lists, no ICEBERG): class 2 unsure MRR .491 → .258, class 3 .152 → .252; all class 2 .863 → .825, class 3 .393 → .436. Public .432, −.018 against 36 (.450), as the read's class-2 loss said. Scoring 98 min."
+  docs: docs/research/review/2026-11-21-next-three-submissions.md
+- number: 36
+  submitted: 2026-11-20 18:59:02
+  run_minutes: 18
+  score_minutes: 102
+  kind: main
+  parent: 33
+  title: ICEBERG gen share .5, own collision energy
+  adds: "Submission 33 with GLACIER and ICEBERG predicting at each spectrum's own mean collision energy (rounded to 1 eV, clipped to each model's training range) in place of the nearer of 20 and 40 eV; spectra without an energy keep the merged 20/40 pair; kernel claverru/casmi-inference-iceberg-gen-ten-share5-own-energy v1"
+  detail: "Commit run about 18 min (joint 470 s, predict 490 s, RAM peak 16.8 GiB), visible .998. Local CPU check: 20/40 eV and no-energy molecules reproduce 33 exactly; ICEBERG port check at 60/80 eV entropy .995-.998. Public .450, the best: +.001 over 33 (.449). Scoring 102 min."
+  docs: docs/validation/submissions/iceberg-submissions.md
+- number: 35
+  submitted: 2026-11-20 18:28:24
+  run_minutes: 17.5
+  score_minutes: 108
+  kind: main
+  parent: 33
+  title: ICEBERG gen share .5, unlocked leader
+  adds: "Submission 33 with the rank-1 lock off (iceberg_confident .5 to 1.01), so ICEBERG may move every open-regime leader at share .5; kernel claverru/casmi-inference-iceberg-gen-ten-share5-unlocked v1"
+  detail: "Commit run 17.5 min (joint 434 s, predict 474 s, RAM peak 16.9 GiB), visible .998. Public .449, below 33 (.449) in the score-sorted listing: removing the lock lost a little on the board. Scoring 108 min."
+  docs: docs/research/review/2026-11-20-next-two-submissions.md
 - number: 34
   submitted: 2026-11-20 05:14:05
   run_minutes: 16
@@ -77,7 +536,7 @@
   title: One-model ranker full-e4
   adds: "The one-model cross-encoder ranker (runs/full-e4, 4 epochs) replaces predict.py after the joint v4 de novo step (64 samples): predict_ranker.py rebuilds the training caches' stages on the test set (set, encode, pool, candidates, GLACIER predicted peaks) and the ranker orders the class-2 world lists"
   detail: 'Commit run about 22 min (joint 8.1 min, predict_ranker 12.9 min, RAM peak 17.5 GiB). Visible .793 (exact library matches lose to same-formula isomers; submitted without a visible gate on the user''s order). pseudo-hidden-400 .429 (tims .840, e180 .161) against the fast base''s .462 (.956, .139). Public .356, .075 below 19 (.431): the ranker alone loses on the board, by more than its pseudo-hidden gap (−.033). Scoring 43 min.'
-  docs: docs/ongoing/one-model-ranker.md
+  docs: docs/research/encoder/one-model-ranker-design.md
 - number: 26
   submitted: 2026-11-18 20:22:12
   run_minutes: 118
@@ -172,7 +631,7 @@
   title: Retrieval baseline
   adds: Spectral retrieval plus the decoder's de novo list, ranked by the gate scorer, with a refreshed kNN bank
   detail: Bundle gate-scorer7-full. Local simulated weighted MRR@25 was .44-.48, so the .293 exposed the gap between our validation and the hidden test; the visible test scored .995, so the Kaggle pipeline itself was sound. This led to the board-like metric.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 2
   submitted: 2026-11-12 12:50:31
   run_minutes: 21.0
@@ -182,7 +641,7 @@
   title: Graphless retrieval rows
   adds: Structures v2 with graphless retrieval rows, the new bank rule, refitted pre-ranker and scorer
   detail: Bundle gate-a2-full. +.002 is inside board noise; board-like predicted +.012 and the timsTOF set +.048.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 3
   submitted: 2026-11-12 16:33:43
   run_minutes: 21.7
@@ -192,7 +651,7 @@
   title: Width 512 model
   adds: 512-wide encoder and decoder (ft-512-a2)
   detail: Bundle gate-512-full.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 4
   submitted: 2026-11-12 17:02:45
   run_minutes: 21.2
@@ -202,7 +661,7 @@
   title: Board-weighted scorer
   adds: Scorer fitted with board weighting and seven gap-to-best features
   detail: Same model, bank and pre-ranker as 3; the +.020 is the scorer alone, as the board-like metric predicted (.291 to .319).
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 5
   submitted: 2026-11-12 20:05:22
   run_minutes: 18.8
@@ -212,7 +671,7 @@
   title: Spectral list only
   adds: "Diagnostic: rank the spectral-retrieval list alone"
   detail: .156, about half of 4's .320, so the de novo list and the scorer carry half the score.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 6
   submitted: 2026-11-12 20:05:25
   run_minutes: 18.7
@@ -222,7 +681,7 @@
   title: COCONUT first
   adds: "Diagnostic: COCONUT and labelled candidates ranked above other PubChem"
   detail: .306, .014 below the scorer's own order, so a hard database prior hurts.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 7
   submitted: 2026-11-13 08:05:16
   run_minutes: 25.7
@@ -232,7 +691,7 @@
   title: Two-regime scorer
   adds: ft-512-b3 model and a gated scorer (linear when the spectral match is strong, MLP when open) with analogue references
   detail: Bundle gate-512-b3-gated-full. The board moved about a sixth of the board-like gain (.318 to .372).
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 8
   submitted: 2026-11-14 02:26:19
   run_minutes: 32.1
@@ -262,7 +721,7 @@
   title: Keep strong matches
   adds: Molecules with a best spectral cosine of .90 or more keep the scorer's order (no rerank)
   detail: Inside board noise; protects class 1.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 11
   submitted: 2026-11-14 18:06:39
   run_minutes: 24.2
@@ -273,7 +732,7 @@
   title: Formula union + MIST
   adds: Same-formula pool union, fine-tuned MIST cosines and ChEBI / PubChemLite membership features in the open regime (GLACIER v5)
   detail: Validation board-like .402 against v4's .391; the board moved .001.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 12
   submitted: 2026-11-15 01:36:56
   run_minutes: 149.5
@@ -294,7 +753,7 @@
   title: 256 joint samples
   adds: 256 joint samples in count order over T4 x 2, union weights refitted on the 256-sample lists (GLACIER v8)
   detail: Local board-like predicted +.009; the board fell .003. More samples did not help.
-  docs: docs/research/evaluation/timstof-eval-set.md
+  docs: docs/research/evaluation/timstof-eval-set/INDEX.md
 - number: 14
   submitted: 2026-11-15 22:35:58
   run_minutes: 36

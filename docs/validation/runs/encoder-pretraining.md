@@ -3,7 +3,7 @@
 Stage 1 of the staged recipe (2026-11-08): (1) self-supervised encoder pretraining on GeMS-A, (2) the encoder-only
 stage ([encoder-only screen](encoder-screen.md)), (3) the joint fine-tune with the pretrained decoder. Whether each
 stage pays in the fine-tune: [staged fine-tunes](staged-fine-tunes.md). Task choice: [encoder pretraining
-objectives](../../research/encoder/pretraining-objectives.md), [alternatives](../../research/encoder/pretraining-alternatives.md),
+objectives](../../research/encoder/pretraining-objectives.md), [alternatives](../../research/encoder/pretraining-alternatives/INDEX.md),
 [donor selection](../../research/encoder/electra-donor-selection.md); what the gain does and does not reach:
 [GeMS pretraining gain](../../research/encoder/gems-pretraining-gain.md).
 
@@ -68,14 +68,14 @@ The full pass was the largest encoder gain then: 9 standard errors on novel prec
 formula top-1 +.034, and the first change to move novel small molecules (precision +.011, true mass +.020). It led
 from epoch 0 and the gap grew every epoch. Detection above 95% is not a shortcut: the cues are chemistry (loss mass
 defect, missing neutral-loss relations; isotope partners explain little), per
-[pretraining alternatives](../../research/encoder/pretraining-alternatives.md#11-the-isotope-shortcut-does-not-explain-965-detection).
+[pretraining alternatives](../../research/encoder/pretraining-alternatives/survey.md#11-the-isotope-shortcut-does-not-explain-965-detection).
 
 ## Objective screen
 
 One GeMS-A pass per objective (`pre-<objective>`, cosine schedule) then one encoder-only screen
 (`encoder-screen-pre-<objective>`), final epoch, paired by molecule against `encoder-screen-nopair` (random init) and
 `encoder-screen-electra-gemsa` (vanilla donor ELECTRA). Designs: [pretraining
-alternatives](../../research/encoder/pretraining-alternatives.md) (A, E, F, H) and
+alternatives](../../research/encoder/pretraining-alternatives/INDEX.md) (A, E, F, H) and
 [pretraining objectives](../../research/encoder/pretraining-objectives.md) (B, C, D).
 
 | Objective | Task | vs random init: novel precision / novel true mass / all precision / formula top-1 | vs vanilla: novel precision / novel true mass | Verdict |
@@ -87,7 +87,7 @@ alternatives](../../research/encoder/pretraining-alternatives.md) (A, E, F, H) a
 | C `latent` | data2vec: EMA teacher (.999) targets normalised per spectrum; 30% hidden peaks, regress hidden peaks and the precursor token | +.005 ± .002 / +.006 ± .002 / +.005 ± .001 / +.013 ± .006 | −.013 ± .002 / −.016 ± .002 | smallest bit gain; novel formula +.024 ± .009 |
 | E `intensity` | hide 50% of intensities (isotope partners together, base peak never); per-spectrum CE of hidden intensity shares | +.010 ± .002 / +.014 ± .002 / +.010 ± .001 / +.016 ± .006 | −.008 ± .002 / −.008 ± .002 | best challenger; the only objective that trains the intensity channel |
 | F `heldout` | remove 50% of peaks; the precursor token alone scores removed masses against 3 donors' removed peaks (multi-positive InfoNCE) | +.009 ± .002 / +.014 ± .002 / +.010 ± .002 / +.022 ± .008 (novel) | −.007 ± .002 / −.008 ± .002 | ties E while training only the precursor token; adds nothing beyond E |
-| H `dino` (`pre-dino2`) | DINO self-distillation on disjoint isotope-closed halves, constant precursor 1,000, 4,096 prototypes ([design](../../research/encoder/pretraining-alternatives.md#objective-h-dino-style-self-distillation)) | +.009 ± .002 / +.010 ± .002 / +.009 ± .001 / +.002 ± .006 | −.008 ± .002 / −.012 ± .002 | transfers like G; settled into about 54 prototypes (entropy .11). The first attempt crashed because the centre was updated in place before backward; it now updates in `on_train_batch_end` |
+| H `dino` (`pre-dino2`) | DINO self-distillation on disjoint isotope-closed halves, constant precursor 1,000, 4,096 prototypes ([design](../../research/encoder/pretraining-alternatives/objective-h-dino.md#objective-h-dino-style-self-distillation)) | +.009 ± .002 / +.010 ± .002 / +.009 ± .001 / +.002 ± .006 | −.008 ± .002 / −.012 ± .002 | transfers like G; settled into about 54 prototypes (entropy .11). The first attempt crashed because the centre was updated in place before backward; it now updates in `on_train_batch_end` |
 | `sinkhorn` | H with Sinkhorn-Knopp equipartition (3 iterations) and 1,024 prototypes | novel precision +.008 ± .002, true mass +.009 ± .002, formula +.021 ± .009 | against `clean`: true mass −.015 ± .002, precision −.010 ± .002 | equipartition worked (about 930 prototypes, entropy 1.5), transfer did not; DINO line closed |
 | `mixed` | donor m/z or swapped intensity (never both), 3-way detector; old donor draw | +.012 ± .002 / +.015 ± .002 / +.012 ± .002 / +.035 ± .008 (novel) | −.004 ± .002 / −.007 ± .002 | fails the bar (novel true mass ≥ +.005 over vanilla): intensity fakes dilute the m/z signal; line closed |
 | `clean` (`pre-clean`) | vanilla with the clean donor draw | +.018 ± .002 / +.024 ± .002 / — / +.038 ± .009 (novel) | +.002 ± .002 / +.002 ± .002 | level with vanilla; **adopted** by the pre-set rule (labels correct by construction, same cost) |

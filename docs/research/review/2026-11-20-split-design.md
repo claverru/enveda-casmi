@@ -1,6 +1,6 @@
 # Split design, 2026-11-20
 
-> Superseded by the decided spec [data splits](../../ongoing/data-splits.md) (2026-11-20); kept as background.
+> Superseded by the decided spec [data splits](../../data/data-splits.md) (2026-11-20); kept as background.
 
 How the labelled data is split today, what each use needs, and one design. Read-only: docs, code, logs and manifests;
 nothing run, no parquet opened. Tags: **[code]** read in `src/` or `scripts/`, **[local]** in our docs or logs,

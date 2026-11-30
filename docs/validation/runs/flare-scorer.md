@@ -11,9 +11,9 @@ Design, licence, loss, fusion and the go/no-go bar: [research](../../research/en
 | Package `src/enveda_casmi/flare/` (peaks, graphs, data, model) | done |
 | Training cache | done: `outputs/experiments/flare/cache` (below) |
 | CPU checks (tiny cache, training, validation read, scoring, refit) | done (below) |
-| GPU profile | **not run**: the overnight runner held the GPU the whole session; the queued job profiles 600 steps first and stops itself if the GPU is under 80% |
-| First training, blind control, scoring, refit | queued in hold, waiting for the user ([job](#queued-job)) |
-| Decision | after the job: `outputs/experiments/flare/rerank/report.json`, `decision` |
+| GPU profile | done in the job (the first 600-step attempt read 76.8% GPU use, [job](#queued-job)) |
+| First training, blind control, scoring, refit | done 2026-11-15 03:24-06:51 (`outputs/experiments/flare/job.log`) |
+| Decision | **no go** (`outputs/experiments/flare/rerank/report.json`): refit gains class-2 COCONUT +.002, class-2 novel undocumented COCONUT (30 rows) −.011, board-tracking −.008, board-like −.003; the blind control alone reads +.089 over random on class-2 COCONUT |
 | If go: version-3 confusers fine-tune, Kaggle inference path | not started |
 
 ## Cache

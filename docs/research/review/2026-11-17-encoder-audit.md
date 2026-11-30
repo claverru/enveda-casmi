@@ -193,8 +193,8 @@ pre-fine-tune stages.
 ## References
 
 - Local: [identity objective](../encoder/encoder-identity-objective.md), [MIST](../encoder/mist.md),
-  [MIST fine-tune](../../validation/runs/mist-finetune.md), [multi-spectrum signal](../encoder/multi-spectrum-signal.md),
-  [timsTOF evaluation set](../evaluation/timstof-eval-set.md#e180-replay-set),
+  [MIST fine-tune](../../validation/runs/mist-finetune/INDEX.md), [multi-spectrum signal](../encoder/multi-spectrum-signal.md),
+  [timsTOF evaluation set](../evaluation/timstof-eval-set/e180-replay.md#e180-replay-set),
   [forward-model bets](../encoder/forward-model-bets.md), [simulated-fragment runs](../../validation/runs/simulated-fragments.md),
   [retrieval encoder swap](../../validation/runs/retrieval-encoder-swap.md), [submission 18 audit](../../validation/submissions/submission-18-audit.md),
   [ranker ideas](2026-11-17-ranker-ideas.md), [rejection audit](2026-11-16-rejection-audit.md).

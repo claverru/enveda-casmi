@@ -70,10 +70,8 @@ def validation_rows(cli: BuildCLI, config, held: pl.DataFrame) -> pl.DataFrame:
     libraries = pl.read_parquet(cli.held_out).select(
         pl.col("structure").cast(pl.Int64), "library"
     )
-    chosen = (
-        held.filter(pl.col("source") == "probe-isomer-negatives-20k")
-        .join(libraries, on="structure")
-        .filter(pl.col("library") != "enveda-180")
+    chosen = held.join(libraries, on="structure").filter(
+        pl.col("library") != "enveda-180"
     )
     rows = pl.Series(labelled_rows_of(config, chosen["structure"]))
     spectra = pl.read_parquet(
@@ -123,8 +121,9 @@ def validation_rows(cli: BuildCLI, config, held: pl.DataFrame) -> pl.DataFrame:
 def run(cli: BuildCLI) -> None:
     config = load_config(cli.config)
     rows, held, stats = training_rows(
-        SimpleNamespace(workers=cli.workers), config
+        SimpleNamespace(workers=cli.workers, fold=0, exclude_keys=None), config
     )
+    rows = rows.filter(pl.col("ingest_lib") != "multiplex")
     stats["training_rows_all_adducts"] = rows.height
     two = rows.filter(pl.col("adduct").is_in(ICEBERG_ADDUCTS))
     stats["training_rows_iceberg_adducts"] = two.height

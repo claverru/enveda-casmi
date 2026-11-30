@@ -28,7 +28,7 @@ test (about 400 novel natural products, timsTOF, ten adducts, 157-1,159 Da). Wri
 Not losses, checked:
 - **±10 ppm window.** 0 of 178,656 `enveda-180` and 0 of 245 `enveda-np-examples` structures fall outside it (median
   corrected neutral mass per structure; 95th percentile 2.0 and 2.8 ppm). ±5 ppm would halve the candidates.
-- **Pre-ranker depth 100**: recall .956, depth 250 adds nothing ([pre-ranking](../evaluation/timstof-eval-set.md#database-pre-ranking)),
+- **Pre-ranker depth 100**: recall .956, depth 250 adds nothing ([pre-ranking](../evaluation/timstof-eval-set/set-and-results.md#database-pre-ranking)),
   measured on documented truths only.
 - **Peak cap 100**: 847,013 spectra (33%; `enveda-180` 57%) are truncated, but the top 100 hold 98.3% of intensity
   ([backlog](../../backlog/untried-ideas.md#representation)).

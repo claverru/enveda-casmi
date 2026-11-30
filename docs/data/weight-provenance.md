@@ -1,0 +1,16 @@
+# Provenance of released and stage-1 pretrained weights (2026-11-27)
+
+What each public or stage-1 checkpoint was trained on, its licence and what it leaks across the fold-0 split. Checked on 2026-11-27 against the [competition rules](../metadata/competition.md#organiser-rulings-on-external-resources), the [GLACIER assessment](../research/encoder/forward-models/assessment.md#1-licences-and-weights) and [MIST](../research/encoder/mist.md#sources-and-licence).
+
+| Checkpoint | Exact Training Data & Modalities | Licence / Compliance | Leakage & Split Impact |
+|---|---|---|---|
+| **GLACIER released** (`glacier-msg/best.ckpt`) | **MassSpecGym 1.5 `simulation_challenge` train fold**: `119,029` real `[M+H]+` MS2 spectra (`81,323` Orbitrap, `37,706` QTOF, known collision energy) across `16,974` molecules. MAGMa heuristic trees. Zero NIST, zero SIRIUS. | MIT (`coleygroup/ms-pred` + MassSpecGym MIT) | Saw `4,533` `massspecgym_train` structures in `fold 0` (`+.137` memorized isomer RR on novel COCONUT). Handled by banning `massspecgym_train` from Ranker Worlds 1–2 and excluding `msg_train` rows from OOD decider slices. |
+| **MIST released** (`mist_msg_aug.ckpt`) | **MassSpecGym 1.5 train fold** (`231,104` real spectra: `195,237` `[M+H]+`, `35,867` `[M+Na]+`, 20-ppm `assign_subformulae` labels) **+ `78.45M` GLACIER-simulated `[M+H]+` spectra** over the "refined 4M" biomolecule/PubChem structure set. Zero NIST, zero SIRIUS (CANOPUS weights excluded). | MIT (`coleygroup/MIST`, Zenodo `23303289`) | Real-spectrum leak is identical to GLACIER (`massspecgym_train` flag). Simulated `[M+H]+` exposure on PubChem structures mirrors hidden Class-2 molecules. |
+| **ICEBERG 2.1 released** (`msg_all` `gen` + `inten_contr`) | MassSpecGym 1.5 `msg_all` train fold (`231,104` `[M+H]+` / `[M+Na]+` spectra, ICEBERG-imputed missing CEs, MAGMa trees). | MIT (`coleygroup/ms-pred`) | **Closed for one-model ranker** ([closed ideas](../backlog/closed-ideas.md)): every timsTOF inference/token variant (`s46–s49`, `s54–s55`) lost `−.011` to `−.039` LB. |
+| **Encoder Stage 1** (`pre-512-gems-3p-cool/encoder.pt`) | **`GeMS-A`** (`roman-bushuiev/GeMS`, DreaMS): `41,944,706` **unlabelled** positive-mode MS/MS spectra (`≥5` peaks, charge 1). Donor-peak ELECTRA (`.185` clean draw). Zero `train.parquet` spectra, zero structure labels. | MIT | **100% split-blind** across all folds and external benchmarks. |
+| **Decoder Stage 1** (`pretrain-full-t512-cool2-s1500000/decoder.pt`) | **`pretraining-v1.1-da70167cce11`** ([registry](registry.md)): `85,762,833` neutral graph structures (`≤80` heavy atoms) from PubChem (`124.9M`) + COCONUT (`11-2026`), **strictly anti-joined against all `273,615` `train.parquet` structures**. Structure-only diffusion; zero spectra. | Public NCBI + CC0 COCONUT | **100% split-blind** across `train.parquet` folds (`0` labelled structures seen). |
+
+> [!WARNING]
+> **Strict External Data Exclusions**
+> - **Never train on** `data/external/casmi2022` (licence unverified), `data/external/massbank-2026.03` (contains CC BY-NC records), or any NIST / SIRIUS / CANOPUS resource.
+> - **Never add** `bench-multims2`, `reframe-timstof`, `casmi2022`, `massbank-2026-np`, or `bench-ead` spectra to training sets or `--bank-extra`.

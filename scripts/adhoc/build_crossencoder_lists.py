@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -6,105 +7,198 @@ import torch
 from pydantic import BaseModel, Field
 from pydantic_settings import CliApp, CliSubCommand
 
-import scripts.adhoc.mine_coconut_class2 as mine
 from enveda_casmi.cli import CLISettings, command, describe
 from enveda_casmi.config import load_config
 from enveda_casmi.crossencoder.queries import cached_arrays
 from enveda_casmi.crossencoder.sets import (
+    HOLD_OUT_SPLIT,
     LOCAL_CONFIG,
-    blocked_structures,
-    chosen_spectra,
+    ROLE_COLUMNS,
     eligible_spectra,
     molecule_table,
+    spectrum_polarity,
     write_set,
 )
 from enveda_casmi.crossencoder.store import (
     EXACT_COPY_SHARE,
+    EXTRA_SPLIT,
+    EXTRA_WORLD,
     MEMORY_OWNERS,
+    WORLDS,
     referenced,
 )
 from enveda_casmi.crossencoder.worlds import (
     BANNED,
+    ban_pool,
     banked_spectra,
     banned_rows,
     own_references,
     query_rows,
 )
-from enveda_casmi.training.lightning import RELATIVE_SIMILARITY
+from enveda_casmi.training.lightning import (
+    HOLD_OUT_ROLE,
+    LABELLED_SOURCE,
+    role_table,
+)
 
-HELD_OUT = 2000
 SEED = 0
+MULTIPLEX_SOURCE = "multiplex"
+MULTIPLEX_REPLAY = Path("data/prepared/multiplex-replay")
 
 
 class Common(BaseModel):
     output: Path = Field(description="Set directory")
     config: Path = Field(
-        default=LOCAL_CONFIG, description="Resolved config with local data paths"
+        default=LOCAL_CONFIG, description="Config with local data paths"
     )
     threads: int = Field(default=4, description="Torch threads")
 
 
-class Select(Common):
-    model_config = describe(
-        "Molecules of the cross-encoder's tier A set: every (structure, library) "
-        "molecule of probe-isomer-negatives-20k with a test-adduct spectrum, COCONUT "
-        "and not (mine_coconut_class2.py took COCONUT only), outside "
-        "the role table's MassSpecGym training structures; the pool held-out split of "
-        "--held-out structures (the mined held-out structures first), novel and "
-        "documented flags and per-molecule context values; writes molecules.parquet "
-        "and the raw spectra as test.parquet (the banned stage adds exact_copy)"
+def fold_counts(molecules: pl.DataFrame, spectra: pl.DataFrame) -> list[dict]:
+    per_molecule = spectra.group_by("molecule_id").len("spectra_rows")
+    return (
+        molecules.join(per_molecule, on="molecule_id", how="left")
+        .group_by("inner_fold")
+        .agg(
+            pl.len().alias("molecules"),
+            pl.col("structure").n_unique().alias("structures"),
+            pl.col("spectra_rows").sum().alias("spectra"),
+            pl.col("massspecgym_train").sum(),
+            pl.col("novel").sum(),
+            (pl.col("novel") & ~pl.col("documented")).sum().alias("novel_undocumented"),
+            pl.col("coconut").sum(),
+            pl.col("enamine").sum(),
+            (pl.col("timstof_share") > 0).sum().alias("timstof"),
+        )
+        .sort("inner_fold")
+        .to_dicts()
     )
 
-    mined: Path = Field(
-        default=Path("outputs/experiments/class2-coconut/queries/molecules.parquet"),
-        description="Mined molecules whose held-out structures stay in the held-out set",
+
+class Holdout(Common):
+    model_config = describe(
+        "Molecules of the one-model ranker's hold-out set: every (structure, library) "
+        "molecule of the role table's labelled hold-out (hash fold 0, all five inner "
+        "folds) with a test-adduct spectrum within the precursor and mass tolerances, "
+        "all of those spectra as its query (test.parquet, streamed from the raw "
+        "spectra) and molecules.parquet with split heldout and the role flags "
+        "(inner_fold, read, read_order, nearest training Tanimoto, novel, documented, "
+        "coconut, enamine, np_examples, heldout_332, np_59, massspecgym_train). Lists "
+        "stay whole for every molecule; train_crossencoder.py picks the training and "
+        "read molecules by inner fold, and massspecgym_train molecules get no class-2 "
+        "or class-3 list. Writes holdout.json with the counts per inner fold"
     )
-    held_out: int = Field(default=HELD_OUT, description="Held-out structures")
-    seed: int = Field(default=SEED, description="Random seed")
 
     def cli_cmd(self) -> None:
-        torch.set_num_threads(self.threads)
         config = load_config(self.config)
-        chosen = pl.read_parquet(mine.SOURCE).rename({"library": "ingest_lib"})
-        spectra = chosen_spectra(eligible_spectra(config), chosen)
-        spectra = spectra.filter(
-            ~pl.col("structure").is_in(
-                blocked_structures(config, spectra).implode()
-            )
+        eligible = eligible_spectra(config)
+        roles = role_table(config).filter(
+            pl.col("source") == LABELLED_SOURCE, pl.col("role") == HOLD_OUT_ROLE
         )
-        molecules = molecule_table(spectra)
-        structures = molecules["structure"].unique().sort().to_numpy()
-        nearest = dict(
-            zip(structures, mine.nearest_other(config, structures), strict=True)
+        roles = roles.select(
+            pl.col("structure").cast(eligible.schema["structure"]), *ROLE_COLUMNS
         )
-        generator = np.random.default_rng(self.seed)
-        frame = pl.read_parquet(self.mined)
-        mined = set(frame.filter("held_out")["structure"].to_list())
-        mined &= set(structures.tolist())
-        print(f"mined held-out structures kept: {len(mined)}", flush=True)
-        others = np.array(sorted(set(structures.tolist()) - mined))
-        extra = generator.choice(
-            others, max(self.held_out - len(mined), 0), replace=False
+        spectra = eligible.join(roles, on="structure", how="semi").sort("row")
+        molecules = (
+            molecule_table(spectra)
+            .join(roles, on="structure", how="left")
+            .with_columns(split=pl.lit(HOLD_OUT_SPLIT))
         )
-        held = mined | set(extra.tolist())
-        molecules = molecules.with_columns(
-            nearest=pl.col("structure").replace_strict(
-                nearest, return_dtype=pl.Float64
-            ),
-            split=pl.when(pl.col("structure").is_in(sorted(held)))
-            .then(pl.lit("heldout"))
-            .otherwise(pl.lit("train")),
-        ).with_columns(novel=pl.col("nearest") < RELATIVE_SIMILARITY)
         write_set(config, spectra, molecules, self.output)
-        print(
-            molecules.group_by("split").agg(
-                pl.len(),
-                pl.col("structure").n_unique().alias("structures"),
-                pl.col("novel").sum(),
-                pl.col("coconut").sum(),
-            ),
-            flush=True,
+        keys = spectra.join(
+            molecules.select("structure", "ingest_lib", "molecule_id"),
+            on=["structure", "ingest_lib"],
         )
+        report = {
+            "molecules": molecules.height,
+            "structures": molecules["structure"].n_unique(),
+            "hold_out_structures": roles.height,
+            "hold_out_structures_without_spectra": roles.height
+            - molecules["structure"].n_unique(),
+            "spectra": spectra.height,
+            "read_fold_molecules": int(molecules["read"].sum()),
+            "folds": fold_counts(molecules, keys),
+        }
+        (self.output / "holdout.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2), flush=True)
+
+
+class Multiplex(Common):
+    model_config = describe(
+        "Multiplex replay molecules of the ranker's hold-out, the class-2-world truths "
+        "of train_crossencoder.py fit --extra-root: the role table's rows of source "
+        "multiplex and role hold-out with no known isomer in any record (isomer_free), "
+        "their spectra and pool facts from --data's replay joined by metric key "
+        "(raises unless every row joins exactly once); molecules.parquet with "
+        "structure -1, library multiplex, class 2, split multiplex, inner_fold, nearest "
+        "and novel from the role table, massspecgym_train false; test.parquet; an "
+        "empty banned.npz. Lists of split multiplex drop molecules whose truth is not "
+        "listed, and fit leaves out the read fold's molecules. Writes multiplex.json"
+    )
+
+    data: Path = Field(default=MULTIPLEX_REPLAY, description="Multiplex replay set")
+
+    def cli_cmd(self) -> None:
+        config = load_config(self.config)
+        roles = role_table(config).filter(
+            pl.col("source") == MULTIPLEX_SOURCE,
+            pl.col("role") == HOLD_OUT_ROLE,
+        )
+        kept = roles.filter("isomer_free").select(
+            "metric_key", "inner_fold", "nearest", "novel"
+        )
+        replay = pl.read_parquet(self.data / "molecules.parquet")
+        frame = kept.join(replay, on="metric_key", how="inner", suffix="_replay")
+        if frame.height != kept.height or frame["metric_key"].n_unique() != kept.height:
+            raise ValueError(
+                f"{kept.height} isomer-free hold-out rows, {frame.height} joined once"
+            )
+        spectra = pl.read_parquet(self.data / "test.parquet").filter(
+            pl.col("molecule_id").is_in(frame["molecule_id"].implode())
+        )
+        molecules = (
+            frame.drop("polarity")
+            .join(spectrum_polarity(spectra), on="molecule_id", maintain_order="left")
+            .select(
+                "molecule_id",
+                pl.lit(-1, pl.Int32).alias("structure"),
+                pl.lit(MULTIPLEX_SOURCE).alias("library"),
+                "metric_key",
+                "mass",
+                "polarity",
+                "documented",
+                "coconut",
+                "novel",
+                pl.col("nearest").cast(pl.Float64),
+                "inner_fold",
+                pl.lit(False).alias("massspecgym_train"),
+                pl.lit(WORLDS[EXTRA_WORLD]).alias("class"),
+                pl.lit(EXTRA_SPLIT).alias("split"),
+                pl.lit(False).alias("exact_copy"),
+            )
+            .sort("molecule_id")
+        )
+        self.output.mkdir(parents=True, exist_ok=True)
+        molecules.write_parquet(self.output / "molecules.parquet")
+        spectra.sort("molecule_id", maintain_order=True).write_parquet(
+            self.output / "test.parquet"
+        )
+        np.savez(
+            self.output / BANNED,
+            lengths=np.zeros(molecules.height, np.int64),
+            rows=np.zeros(0, np.int64),
+        )
+        report = {
+            "hold_out_rows": roles.height,
+            "isomer_free": molecules.height,
+            "spectra": spectra.height,
+            "folds": molecules.group_by("inner_fold")
+            .agg(pl.len().alias("molecules"), pl.col("novel").sum())
+            .sort("inner_fold")
+            .to_dicts(),
+        }
+        (self.output / "multiplex.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2), flush=True)
 
 
 class Banned(Common):
@@ -123,8 +217,8 @@ class Banned(Common):
     joint: Path = Field(description="Folder of scripts.pipeline.export_joint")
     exact_share: float = Field(
         default=EXACT_COPY_SHARE,
-        description="Share of the class-1 rows that keep an exact copy (0 for the "
-        "validation and control sets)",
+        description="Share of the class-1 rows that keep an exact copy (molecules "
+        "carry the exact_copy flag for reads without them)",
     )
     seed: int = Field(default=SEED, description="Random seed")
 
@@ -138,8 +232,10 @@ class Banned(Common):
         banked = banked_spectra(
             local, np.flatnonzero(owners >= 0), molecules["structure"]
         )
+        queries = query_rows(self.output)
+        pool = ban_pool(local, banked, queries)
         banned = banned_rows(
-            banked, cached_arrays(banked, local), molecules, query_rows(self.output)
+            banked, pool, cached_arrays(pool, local), molecules, queries
         )
         grouped = {key[0]: frame for key, frame in banked.group_by("structure")}
         nothing = np.zeros(0, np.int64)
@@ -175,20 +271,28 @@ class Banned(Common):
         )
         molecules = molecules.with_columns(exact_copy=pl.Series(copies))
         molecules.write_parquet(self.output / "molecules.parquet")
-        print(
+        flagged = pl.col("massspecgym_train")
+        report = (
             molecules.with_columns(
                 reference=pl.Series(eligible), class_one=pl.Series(eligible | copies)
             )
-            .group_by("split")
+            .group_by("inner_fold")
             .agg(
                 pl.len().alias("molecules"),
                 pl.col("reference").sum(),
                 pl.col("exact_copy").sum(),
                 pl.col("class_one").sum(),
                 pl.col("class_one").mean().alias("class_one_share"),
-            ),
-            flush=True,
+                flagged.sum().alias("massspecgym_train"),
+                (flagged & pl.col("class_one")).sum().alias("massspecgym_class_one"),
+                (flagged & ~pl.col("class_one")).sum().alias("massspecgym_no_world"),
+            )
+            .sort("inner_fold")
         )
+        (self.output / "banned.json").write_text(
+            json.dumps(report.to_dicts(), indent=2)
+        )
+        print(report, flush=True)
 
 
 class OwnReference(Common):
@@ -254,9 +358,9 @@ class OwnReference(Common):
         rows.write_parquet(self.output / "molecules.parquet")
         owners = np.load(self.joint / MEMORY_OWNERS)
         banked = banked_spectra(local, np.flatnonzero(owners >= 0), rows["structure"])
-        banned = banned_rows(
-            banked, cached_arrays(banked, local), rows, query_rows(self.output)
-        )
+        queries = query_rows(self.output)
+        pool = ban_pool(local, banked, queries)
+        banned = banned_rows(banked, pool, cached_arrays(pool, local), rows, queries)
         banned = [
             item[item != reference]
             for item, reference in zip(banned, reference_rows, strict=True)
@@ -287,13 +391,14 @@ class OwnReference(Common):
 
 class BuildCLI(CLISettings):
     model_config = describe(
-        "Molecules and class-1 world of a cross-encoder set (stages select, banned; "
-        "own-reference for the own-timsTOF-reference rows); "
+        "Molecules and class-1 world of the ranker's sets (stages holdout, multiplex, "
+        "banned; own-reference for the own-timsTOF-reference rows); "
         "the joint-independent and joint-pack caches follow in "
         "build_crossencoder_caches.py"
     )
 
-    select: CliSubCommand[Select] = command(Select)
+    holdout: CliSubCommand[Holdout] = command(Holdout)
+    multiplex: CliSubCommand[Multiplex] = command(Multiplex)
     banned: CliSubCommand[Banned] = command(Banned)
     own_reference: CliSubCommand[OwnReference] = command(OwnReference)
 

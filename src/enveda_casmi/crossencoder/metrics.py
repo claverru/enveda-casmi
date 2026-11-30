@@ -8,8 +8,14 @@ MISSING_RANK = 10**9
 
 def listwise_loss(scores: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
     valid = truth >= 0
-    picked = scores.log_softmax(dim=1).gather(1, truth.clamp(min=0).unsqueeze(1))
-    return -(picked.squeeze(1) * valid).sum() / valid.sum().clamp(min=1)
+    if not valid.any():
+        return scores.masked_fill(~torch.isfinite(scores), 0.0).sum() * 0.0
+    return (
+        -scores[valid]
+        .log_softmax(dim=1)
+        .gather(1, truth[valid].unsqueeze(1))
+        .mean()
+    )
 
 
 def truth_ranks(

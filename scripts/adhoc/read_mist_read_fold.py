@@ -114,7 +114,9 @@ def unit_spectra(inputs: dict) -> tuple[MoleculeSpectra, pl.DataFrame, list]:
         .sort("structure", "adduct")
         .with_row_index("unit")
     )
-    owners = rows.join(units, on=["structure", "adduct"], how="left")["unit"]
+    owners = rows.join(
+        units, on=["structure", "adduct"], how="left", maintain_order="left"
+    )["unit"]
     index = rows["row"].to_numpy()
     mzs = np.load(config.spectra_dir / MZS, mmap_mode="r")[index]
     heights = np.load(config.spectra_dir / INTENSITIES, mmap_mode="r")[index]

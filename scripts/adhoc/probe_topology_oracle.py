@@ -85,8 +85,14 @@ def run(cli: OracleCLI) -> None:
     held = molecules.filter(pl.col("split") == "heldout").select(
         pl.col("molecule").cast(pl.Int64), "novel"
     )
+    candidates_path = cli.root / "candidates-class2.parquet"
+    if not candidates_path.exists():
+        packs = sorted((cli.root / "packs").glob("*/candidates-class2.parquet"))
+        if not packs:
+            raise FileNotFoundError(f"no candidates-class2.parquet under {cli.root}")
+        candidates_path = packs[-1]
     candidates = (
-        pl.read_parquet(cli.root / "candidates-class2.parquet")
+        pl.read_parquet(candidates_path)
         .with_columns(pl.col("molecule").cast(pl.Int64))
         .join(held, on="molecule")
     )

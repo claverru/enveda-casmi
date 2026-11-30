@@ -3,7 +3,7 @@
 **Status, 2026-11-09.** Research only; nothing built or queued. Question: which fake peaks should vanilla donor
 ELECTRA (`replaced`, `electra-gems-a`) use so it transfers more to novel molecules? The current task and its results
 are in [Encoder pretraining on GeMS](../../validation/runs/encoder-pretraining.md). The earlier cue test is in
-[Pretraining alternatives](pretraining-alternatives.md#11-the-isotope-shortcut-does-not-explain-965-detection).
+[Pretraining alternatives](pretraining-alternatives/survey.md#11-the-isotope-shortcut-does-not-explain-965-detection).
 
 Tags: [local] measured here; [source] read today; [memory] not re-fetched; [est.] estimate.
 
@@ -85,7 +85,7 @@ trains on half the peaks and scores the other half, so it measures how far simpl
 - **Per-peak rules explain little.** The MLP reaches .874 against a .858 base rate; the backbone reaches .972. The
   rest is relational: exact differences to other peaks, and loss consistency with the precursor. Fingerprints and
   formulas need those same cues, since neutral losses mark substructures and loss defects mark composition.
-- **Isotope cues stay weak**, as in [section 1.1 of the alternatives](pretraining-alternatives.md#11-the-isotope-shortcut-does-not-explain-965-detection).
+- **Isotope cues stay weak**, as in [section 1.1 of the alternatives](pretraining-alternatives/survey.md#11-the-isotope-shortcut-does-not-explain-965-detection).
   Isotope-mimicking fakes would remove a minor cue.
 - **Why G was harder yet taught less.** Contiguous same-run windows put the same compound next in precursor order:
   0.322 of G's donors share the precursor, against 0.066 for vanilla. So most of G's extra hardness is false

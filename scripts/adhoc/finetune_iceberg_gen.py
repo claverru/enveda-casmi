@@ -68,7 +68,7 @@ class FinetuneCLI(CLISettings):
         "built in the collate instead of repeat_interleave, DGL pooling and padding "
         "(no host syncs), the gated graph convolution with edges sorted by bond type "
         "(one projection per edge, one host sync a call), bf16 autocast, fused Adam "
-        "with value clipping done directly, and ms-pred's BCE (clamped log) in fp32 "
+        "with value clipping done directly, and BCE with logits in fp32 "
         "over every fragment atom. train: "
         "from the released gen weights, ms-pred's warm-up to a constant "
         "--learning-rate, validation (overall and per adduct) before training and at "
@@ -365,8 +365,8 @@ def logits(self, batch: dict):
 def node_losses(self, batch: dict):
     values = logits(self, batch)
     with torch.autocast("cuda", enabled=False):
-        return F.binary_cross_entropy(
-            torch.sigmoid(values), batch["node_targets"], reduction="none"
+        return F.binary_cross_entropy_with_logits(
+            values, batch["node_targets"], reduction="none"
         )
 
 
@@ -535,8 +535,10 @@ def constant_optimizers(self):
         self.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay, fused=True
     )
     if getattr(self, "cooldown", None):
+        from enveda_casmi.training.runs import resumed_optimizer
+
         steps, state = self.cooldown
-        optimizer.load_state_dict(state)
+        resumed_optimizer(optimizer, state)
         rate = lambda step: max(0.0, 1.0 - step / steps)
     else:
         warmup = self.warmup
@@ -648,19 +650,19 @@ def trainer(cli: FinetuneCLI, folder: Path, steps_per_epoch: int, **settings):
     )
 
 
-def setup() -> None:
+def setup(cli: FinetuneCLI) -> None:
     import pytorch_lightning as L
 
     torch.multiprocessing.set_sharing_strategy("file_system")
     logging.basicConfig(level=logging.INFO)
     patch_model()
-    L.seed_everything(1)
+    L.seed_everything(cli.seed, workers=True)
 
 
 def train(cli: FinetuneCLI) -> None:
     from pytorch_lightning.callbacks import EarlyStopping
 
-    setup()
+    setup(cli)
     model = load(cli, cli.released / "gen" / "best.ckpt")
     model.coverage = Coverage(cli.data / "read.parquet")
     found = loaders(cli, dict(model.hparams))
@@ -704,12 +706,12 @@ def train(cli: FinetuneCLI) -> None:
 
 
 def cooldown(cli: FinetuneCLI) -> None:
-    setup()
+    setup(cli)
     saved = torch.load(cli.checkpoint, map_location="cpu", weights_only=False)
     model = load(cli, cli.checkpoint)
     model.coverage = Coverage(cli.data / "read.parquet")
     found = loaders(cli, dict(model.hparams))
-    steps = cli.cooldown_steps or len(found["train"]) // 10
+    steps = cli.cooldown_steps or max(1, len(found["train"]) // 10)
     model.cooldown = (steps, saved["optimizer_states"][0])
     folder = cli.output / "cooldown" / cli.checkpoint.stem
     fit = trainer(cli, folder, len(found["train"]), max_steps=steps)
@@ -720,7 +722,7 @@ def cooldown(cli: FinetuneCLI) -> None:
 
 
 def read(cli: FinetuneCLI) -> None:
-    setup()
+    setup(cli)
     path = cli.checkpoint or cli.released / "gen" / "best.ckpt"
     model = load(cli, path).cuda().eval()
     started = time.time()

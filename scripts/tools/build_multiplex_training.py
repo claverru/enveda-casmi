@@ -67,7 +67,7 @@ class MultiplexTrainingCLI(CLISettings):
         isomer_free = (
             meta.join(keyed, on="smiles")
             .group_by("metric_key")
-            .agg(isomer_free=(pl.col("isomers") == 0).all())
+            .agg(isomer_free=(pl.col("isomers") == 0).fill_null(False).all())
         )
         labelled = pl.read_parquet(
             config.structures_dir / STRUCTURES,
@@ -166,6 +166,8 @@ def records(paths: list[Path]):
                         or not current.get("smiles")
                         or len(mzs) < MIN_PEAKS
                         or key in seen
+                        or current.get("precursor_mz") is None
+                        or max(heights) <= 0
                     ):
                         continue
                     seen.add(key)

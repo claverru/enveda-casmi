@@ -7,10 +7,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from enveda_casmi.config import RULE_VERSIONS
 from enveda_casmi.mist.annotation import ADDUCTS, MERGED_FRAGMENTS
+from enveda_casmi.modeling.attention import DepthMixer
 
 JOINT_PREFIX = "joint.fingerprint."
-COUNTS = 255
+COUNTS = 256
 FREQUENCIES = 9
 RELEASED_ELEMENTS = (1, 0, 11, 13, 7, 14, 15, 5, 4, 9)
 RELEASED_ELEMENT_COUNT = 18
@@ -66,12 +68,25 @@ class PairAttention(nn.Module):
         pairs: torch.Tensor,
         padding: torch.Tensor,
         rows: int,
+        inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         batch, tokens, hidden = values.shape
         width = hidden // self.heads
+        if inputs is None:
+            projected = self.in_proj(values).chunk(3, dim=-1)
+        else:
+            projected = tuple(
+                F.linear(part, weight, bias)
+                for part, weight, bias in zip(
+                    inputs,
+                    self.in_proj.weight.chunk(3),
+                    self.in_proj.bias.chunk(3),
+                    strict=True,
+                )
+            )
         query, key, value = (
             part.view(batch, tokens, self.heads, width).transpose(1, 2)
-            for part in self.in_proj(values).chunk(3, dim=-1)
+            for part in projected
         )
         query = query[:, :, :rows] / math.sqrt(width)
         pairs = pairs[:, :rows].view(batch, rows, tokens, self.heads, width)
@@ -89,8 +104,9 @@ class PairAttention(nn.Module):
         pairs: torch.Tensor,
         padding: torch.Tensor,
         rows: int,
+        inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        mixed = self.attend(values, pairs, padding, rows)
+        mixed = self.attend(values, pairs, padding, rows, inputs)
         values = self.norm1(values[:, :rows] + self.dropout(mixed))
         feed = self.linear2(self.dropout(F.relu(self.linear1(values))))
         return self.norm2(values + self.dropout(feed))
@@ -107,6 +123,8 @@ class Mist(nn.Module):
         elements: int,
         merged: bool = False,
         merged_fragments: int = MERGED_FRAGMENTS,
+        cross_residuals: bool = False,
+        annotation_rule_version: int = 1,
     ):
         super().__init__()
         self.settings = {
@@ -118,6 +136,8 @@ class Mist(nn.Module):
             "elements": elements,
             "merged": merged,
             "merged_fragments": merged_fragments,
+            "cross_residuals": cross_residuals,
+            "annotation_rule_version": annotation_rule_version,
         }
         self.register_buffer("count_features", count_features(), persistent=False)
         width = elements * FREQUENCIES
@@ -128,6 +148,14 @@ class Mist(nn.Module):
         self.layers = nn.ModuleList(
             PairAttention(hidden, heads, dropout) for _ in range(layers)
         )
+        self.mixers = None
+        if cross_residuals:
+            self.mixers = nn.ModuleList(
+                nn.ModuleList(
+                    DepthMixer(depth + 1, hidden, latest=True) for _ in range(3)
+                )
+                for depth in range(layers)
+            )
         sizes = [FINAL_BITS // 2**step for step in range(refinements, -1, -1)]
         self.sizes = sizes
         self.initial_predict = nn.Linear(hidden, sizes[0])
@@ -137,6 +165,15 @@ class Mist(nn.Module):
         self.gate_bricks = nn.ModuleList(
             nn.Linear(hidden, large) for large in sizes[1:]
         )
+
+    def require_annotation_rule(self) -> None:
+        trained = self.settings["annotation_rule_version"]
+        current = RULE_VERSIONS["mist-annotations"]
+        if trained != current:
+            raise ValueError(
+                f"MIST was trained on annotation rule {trained}, the code builds "
+                f"tokens under rule {current}; retrain it on the current annotation cache"
+            )
 
     def embed_counts(self, counts: torch.Tensor) -> torch.Tensor:
         found = self.count_features[counts.long()]
@@ -157,9 +194,27 @@ class Mist(nn.Module):
         values = F.relu(self.tokens.dropout(self.tokens.middle_layer(values)))
         pairs = self.pair_features(forms, padding)
         tokens = forms.shape[1]
-        for layer in self.layers[:-1]:
-            values = layer(values, pairs, padding, tokens)
-        return self.layers[-1](values, pairs, padding, 1)[:, 0], values
+        if self.mixers is None:
+            for layer in self.layers[:-1]:
+                values = layer(values, pairs, padding, tokens)
+            return self.layers[-1](values, pairs, padding, 1)[:, 0], values
+        stack = [values]
+        for layer, mixers in zip(self.layers[:-1], self.mixers[:-1], strict=True):
+            values = layer(
+                values, pairs, padding, tokens, tuple(mixer(stack) for mixer in mixers)
+            )
+            stack.append(values)
+        inputs = tuple(mixer(stack) for mixer in self.mixers[-1])
+        return self.layers[-1](values, pairs, padding, 1, inputs)[:, 0], values
+
+    def with_cross_residuals(self) -> "Mist":
+        model = type(self)(**(self.settings | {"cross_residuals": True}))
+        loaded = model.load_state_dict(self.state_dict(), strict=False)
+        if loaded.unexpected_keys or any(
+            ".mixers." not in f".{name}" for name in loaded.missing_keys
+        ):
+            raise ValueError(f"weights differ: {loaded.missing_keys[:5]}")
+        return model.to(next(self.parameters()).device).train(self.training)
 
     def pair_features(self, forms: torch.Tensor, padding: torch.Tensor) -> torch.Tensor:
         batch, tokens = forms.shape[:2]
@@ -235,6 +290,7 @@ class Mist(nn.Module):
         device: torch.device,
         merged: bool = False,
         merged_fragments: int = MERGED_FRAGMENTS,
+        annotation_rule_version: int = RULE_VERSIONS["mist-annotations"],
     ) -> "Mist":
         saved = torch.load(path, map_location="cpu", weights_only=False)
         settings = saved["config"]["model"]
@@ -247,6 +303,7 @@ class Mist(nn.Module):
             elements=len(RELEASED_ELEMENTS),
             merged=merged,
             merged_fragments=merged_fragments,
+            annotation_rule_version=annotation_rule_version,
         )
         model.load_state_dict(released_state(saved["ema_model"], model))
         return model.to(device).eval()

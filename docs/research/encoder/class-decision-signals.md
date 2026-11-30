@@ -253,7 +253,7 @@ agreement of per-spectrum top hits across a molecule's 1-16 spectra; decoder lik
 ## Sources
 
 - Local: [same-molecule and conditions](same-molecule-and-conditions.md#class-separability),
-  [retrieval next steps](retrieval-next-steps.md), [timsTOF eval set](../evaluation/timstof-eval-set.md),
+  [retrieval next steps](retrieval-next-steps.md), [timsTOF eval set](../evaluation/timstof-eval-set/INDEX.md),
   [novel truth rate](novel-truth-rate.md); `outputs/training/{probe-class-separability-s3,probe-candidate-features-s3,probe-candidate-likelihood-s3,probe-fragment-explanation-s3,probe-unified-list-s3-smiles,pool-coverage}/summary.md`;
   `scripts/adhoc/probe_unified_list.py`, `probe_candidate_features.py`, `src/enveda_casmi/data/{sources,structures}.py`.
 - Web, read 2026-11-11: [COSMIC](https://pmc.ncbi.nlm.nih.gov/articles/PMC8926923),

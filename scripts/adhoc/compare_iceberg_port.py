@@ -11,7 +11,6 @@ from pydantic_settings import CliApp
 
 from enveda_casmi.cli import CLISettings, describe
 
-ENERGIES = (20.0, 40.0)
 INSTRUMENTS = ("Orbitrap", "QTOF")
 MS_PRED_NAMES = {"[M+CH2O2-H]-": "[M+CHO2]-", "[M-2H2O+H]+": "[M+H-2H2O]+"}
 DECIMALS = 4
@@ -30,7 +29,7 @@ class CompareCLI(CLISettings):
         "with real DGL. reference (isolated environment of "
         "outputs/experiments/forward-models): draws --molecules --adduct structures of "
         "--input, canonicalizes them, and writes ms-pred's raw fragments, masses and "
-        "intensities at 20 and 40 eV, half Orbitrap and half QTOF, to "
+        "intensities at --energies, half Orbitrap and half QTOF, to "
         "--output/raw.pkl with rows.parquet; port (either environment): the same "
         "rows of --rows with the port and --weights; compare: fragment sets, masses "
         "and intensities of --output against --against, and the cosine of the "
@@ -58,6 +57,9 @@ class CompareCLI(CLISettings):
     device: str = Field(default="cpu", description="Torch device of the port")
     adduct: str = Field(
         default="[M+H]+", description="Adduct (project name; ms-pred's in reference)"
+    )
+    energies: tuple[float, ...] = Field(
+        default=(20.0, 40.0), description="Collision energies in eV (reference)"
     )
 
     def cli_cmd(self) -> None:
@@ -143,7 +145,7 @@ def reference(cli: CompareCLI) -> None:
                 "atoms": Chem.MolFromSmiles(text).GetNumAtoms(),
             }
             for index, text in enumerate(canonical)
-            for energy in ENERGIES
+            for energy in cli.energies
         ]
     )
     found = [None] * rows.height
@@ -206,19 +208,21 @@ def fragment_masks(
     from enveda_casmi.iceberg.model import ADDUCTS
     from enveda_casmi.iceberg.model import INSTRUMENTS as CODES
 
-    roots = batched([graph for graph, _ in items])
+    roots = batched([graph for graph, _ in items]).to(device)
     formulas = torch.tensor(
-        np.array([formula for _, formula in items]), dtype=torch.float32
+        np.array([formula for _, formula in items]),
+        dtype=torch.float32,
+        device=device,
     )
     conditions = model.gen.conditions(
-        torch.tensor([ADDUCTS[adduct]] * len(items)),
-        torch.tensor(energies, dtype=torch.float32),
-        torch.tensor([CODES[name] for name in instruments]),
+        torch.tensor([ADDUCTS[adduct]] * len(items), device=device),
+        torch.tensor(energies, dtype=torch.float32, device=device),
+        torch.tensor([CODES[name] for name in instruments], device=device),
     )
     found = model.gen.fragments(roots, formulas, conditions)
     return [
-        found["frags"][row, : int(count), : len(items[row][0].h)].cpu().numpy()
-        for row, count in enumerate(found["nfrags"])
+        found["frags"][row, :count, : len(items[row][0].h)].cpu().numpy()
+        for row, count in enumerate(found["nfrags"].tolist())
     ]
 
 

@@ -6,6 +6,7 @@ import torch
 
 from enveda_casmi.chemistry import ADDUCTS
 from enveda_casmi.data.dataset import SPECTRA
+from enveda_casmi.data.spectra import spectrum_polarity
 
 TOLERANCE = 0.01
 WINDOW = 200.0
@@ -13,9 +14,13 @@ ANALOGUES = 80
 POWER = 3.0
 FLOOR = 0.002
 QUERIES = 32
-OFFSET = 100.0
+OFFSET = 3000.0
+UPPER = 5000.0
 SAME = 0.999
 POSITIVE = np.array([name.endswith("+") for name in ADDUCTS] + [True])
+DIMER_ADDUCT_IDS = tuple(
+    index for index, name in enumerate(ADDUCTS) if name.startswith("[2M")
+)
 FEATURES = ("strong", "linear", "best", "weighted", "top")
 
 
@@ -39,12 +44,16 @@ def xlogx(values: np.ndarray) -> np.ndarray:
 def build_index(coordinates: np.ndarray, shares: np.ndarray, device) -> dict:
     owners, places = np.nonzero(shares > 0)
     values = coordinates[owners, places].astype(np.float64)
+    kept = (values >= -OFFSET) & (values <= UPPER)
+    owners, places, values = owners[kept], places[kept], values[kept]
     bins = np.floor((values + OFFSET) / TOLERANCE).astype(np.int64)
     order = np.argsort(bins, kind="stable")
     bins = bins[order]
     weights = shares[owners, places][order]
     found = {
-        "starts": np.searchsorted(bins, np.arange(int(bins[-1]) + 3)),
+        "starts": np.searchsorted(bins, np.arange(int(bins[-1]) + 3))
+        if len(bins)
+        else np.zeros(3, np.int64),
         "values": values[order],
         "weights": weights,
         "entropy": xlogx(weights),
@@ -67,9 +76,14 @@ def matched(
 ) -> torch.Tensor:
     starts = index["starts"]
     last = len(starts) - 1
-    bins = torch.floor((values + OFFSET) / TOLERANCE).long()
+    valid = (
+        torch.isfinite(values)
+        & (values >= -OFFSET - 2 * TOLERANCE)
+        & (values <= UPPER + 2 * TOLERANCE)
+    )
+    bins = torch.floor((torch.where(valid, values, 0.0) + OFFSET) / TOLERANCE).long()
     low = starts[(bins - 1).clamp(0, last)]
-    lengths = starts[(bins + 2).clamp(0, last)] - low
+    lengths = torch.where(valid, starts[(bins + 2).clamp(0, last)] - low, 0)
     total = int(lengths.sum())
     reach = len(allowed)
     found = torch.zeros(reach, dtype=torch.float64, device=values.device)
@@ -110,12 +124,17 @@ def analogue_worlds(
     window = (masses - target).abs() <= WINDOW
     kept = [~mask for mask in blocked]
     best = [torch.zeros(len(masses), dtype=torch.float64, device=device) for _ in kept]
-    for mzs, shares, positive in spectra:
+    for item in spectra:
+        if len(item) == 4:
+            mzs, shares, positive, precursor = item
+        else:
+            mzs, shares, positive = item
+            precursor = target
         allowed = window & (state["positive"] == positive)
         mzs = torch.from_numpy(mzs).to(device)
         shares = torch.from_numpy(shares).to(device)
         direct = matched(state["direct"], mzs, shares, allowed)
-        shifted = matched(state["loss"], target - mzs, shares, allowed)
+        shifted = matched(state["loss"], precursor - mzs, shares, allowed)
         both = torch.maximum(direct, shifted)
         for found, keep in zip(best, kept, strict=True):
             torch.maximum(found, both * keep, out=found)
@@ -153,6 +172,7 @@ def query_spectra(arrays, positions: np.ndarray, rows: np.ndarray) -> list[tuple
                     mzs[index][keep].astype(np.float64),
                     shares[index][keep],
                     bool(POSITIVE[arrays.adducts[position]]),
+                    float(arrays.precursors[position]),
                 )
             )
     return found
@@ -163,21 +183,44 @@ REFERENCE_FILES = ("mzs.npy", "intensities.npy", "structures.npy", "positive.npy
 
 
 def reference_rows(
-    spectra_dir: Path, rows: np.ndarray, structures: np.ndarray, groups: np.ndarray
+    spectra_dir: Path,
+    rows: np.ndarray,
+    structures: np.ndarray,
+    groups: np.ndarray,
+    train_path: Path | None = None,
 ) -> pl.DataFrame:
     meta = pl.read_parquet(
-        spectra_dir / SPECTRA, columns=["row", "count", "timstof", "adduct_id"]
+        spectra_dir / SPECTRA,
+        columns=["row", "count", "timstof", "adduct_id", "precursor_mz"],
     )
-    positive = pl.col("adduct_id").is_in(np.flatnonzero(POSITIVE).tolist())
-    return (
-        pl.DataFrame(
-            {"row": rows.astype(np.int32), "structure": structures, "group": groups}
+    frame = pl.DataFrame(
+        {"row": rows.astype(np.int32), "structure": structures, "group": groups}
+    ).join(meta, on="row")
+    modes = None
+    if train_path is None:
+        candidate = spectra_dir.parent.parent / "raw" / "train.parquet"
+        if candidate.exists():
+            train_path = candidate
+    if (
+        train_path is not None
+        and train_path.exists()
+        and "ionization_mode" in pl.read_parquet_schema(train_path)
+    ):
+        modes = (
+            pl.scan_parquet(train_path)
+            .select("ionization_mode")
+            .collect()["ionization_mode"]
+            .gather(frame["row"])
         )
-        .join(meta, on="row")
-        .with_columns(positive=positive)
+    positive = spectrum_polarity(frame["adduct_id"].to_numpy(), modes)
+    return (
+        frame.with_columns(
+            positive=pl.Series(positive),
+            dimer=pl.col("adduct_id").is_in(DIMER_ADDUCT_IDS),
+        )
         .sort(
-            ["structure", "group", "positive", "timstof", "count", "row"],
-            descending=[False, False, False, True, True, False],
+            ["structure", "group", "positive", "dimer", "timstof", "count", "row"],
+            descending=[False, False, False, False, True, True, False],
         )
         .unique(["structure", "group", "positive"], keep="first", maintain_order=True)
         .sort("row")
@@ -197,6 +240,10 @@ def write_references(directory: Path, spectra_dir: Path, owners: np.ndarray) -> 
         np.save(target / name, np.asarray(values[picked]))
     np.save(target / "structures.npy", chosen["structure"].to_numpy().astype(np.int32))
     np.save(target / "positive.npy", chosen["positive"].to_numpy())
+    np.save(
+        target / "precursors.npy",
+        chosen["precursor_mz"].to_numpy().astype(np.float32),
+    )
 
 
 class AnalogueIndex:
@@ -208,18 +255,20 @@ class AnalogueIndex:
         groups: np.ndarray,
         positive: np.ndarray,
         structure_masses: np.ndarray,
+        precursors: np.ndarray,
     ):
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         shares = clean(intensities)
         owners = structures.astype(np.int64)
         masses = structure_masses[owners]
+        loss_bases = np.asarray(precursors, dtype=np.float64)
         self.state = {
             "masses": torch.from_numpy(masses).to(device),
             "positive": torch.from_numpy(positive).to(device),
             "structures": owners,
             "groups": torch.from_numpy(groups.astype(np.int64)).to(device),
             "direct": build_index(mzs, shares, device),
-            "loss": build_index(masses[:, None] - mzs, shares, device),
+            "loss": build_index(loss_bases[:, None] - mzs, shares, device),
         }
 
     @classmethod
@@ -240,6 +289,7 @@ class AnalogueIndex:
             chosen["group"].to_numpy(),
             chosen["positive"].to_numpy(),
             structure_masses,
+            precursors=chosen["precursor_mz"].to_numpy(),
         )
 
     @classmethod
@@ -247,6 +297,7 @@ class AnalogueIndex:
         mzs, intensities, structures, positive = (
             np.load(directory / REFERENCES / name) for name in REFERENCE_FILES
         )
+        precursors = np.load(directory / REFERENCES / "precursors.npy")
         return cls(
             mzs,
             intensities,
@@ -254,6 +305,7 @@ class AnalogueIndex:
             np.full(len(structures), -1),
             positive,
             structure_masses,
+            precursors=precursors,
         )
 
     def search(self, items: list[tuple]) -> list[tuple[np.ndarray, np.ndarray]]:

@@ -26,10 +26,11 @@ from enveda_casmi.data.dataset import (
     batch_to,
 )
 from enveda_casmi.data.spectra import mass_corrections
-from enveda_casmi.inference.generation import ranked_formulas
 from enveda_casmi.mist.annotation import FRAGMENTS, annotate
 from enveda_casmi.modeling.model import MoleculeModel
-from enveda_casmi.provenance import write_manifest
+from enveda_casmi.modular.formulas import formula_state
+from enveda_casmi.modular.joint import strip_removed_config
+from enveda_casmi.provenance import require_inputs, write_manifest
 from enveda_casmi.training.lightning import multiplex_rows, role_rows, spare_row
 from enveda_casmi.training.pretraining import DECODER_PREFIXES
 
@@ -46,13 +47,15 @@ class JointAnnotationCLI(CLISettings):
         "the MIST annotation cache (build_mist_annotations.py: test adducts, both "
         "polarities, GLACIER fine-tune hold-out excluded) and whose structure has a "
         "graph. Per structure --candidates formulas: the truth, then the encoder "
-        "screen's best other formulas (Gaussian count head plus kNN votes over the "
-        "10 ppm candidates of the measured mass, ranked_formulas, own structure "
-        "excluded from the votes; GPU encoder, CPU ranking). Each spectrum is "
+        "screen's best other formulas (its formula head plus kNN votes: the Gaussian "
+        "count head over the 10 ppm candidates of the measured mass, or the chain "
+        "head's beam; own structure excluded from the votes; GPU encoder). Each "
+        "spectrum is "
         "annotated by MIST under each candidate (truth slot copied from the MIST "
         "cache, whose fragment count --fragments must match). With --shortlist, "
-        "copies the rows and candidates of that earlier build instead of ranking "
-        "(CPU only). Writes rows.parquet, structures.npy, candidates.npy, "
+        "copies the candidates of that earlier build instead of ranking and re-joins "
+        "its rows to --annotations on the spectra row, refusing any row missing "
+        "there or with another structure or adduct (CPU only). Writes rows.parquet, structures.npy, candidates.npy, "
         "valid.npy, mist_tokens.npy, mist_intensities.npy and manifest.json"
     )
 
@@ -68,7 +71,7 @@ class JointAnnotationCLI(CLISettings):
         default=FRAGMENTS, description="Strongest assigned peaks kept a spectrum"
     )
     shortlist: Path | None = Field(
-        default=None, description="Earlier build whose rows and candidates to reuse"
+        default=None, description="Earlier build whose candidates and row list to reuse"
     )
 
     def cli_cmd(self) -> None:
@@ -77,8 +80,8 @@ class JointAnnotationCLI(CLISettings):
 
 def encoder_config(path: Path) -> tuple[ExperimentConfig, dict]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    resolved = checkpoint["hyper_parameters"]["config"]
-    resolved["trainer"]["num_workers"] = 0
+    resolved = strip_removed_config(checkpoint["hyper_parameters"]["config"])
+    resolved["trainer"] = resolved["trainer"] | {"num_workers": 0}
     return ExperimentConfig.model_validate(resolved), checkpoint["state_dict"]
 
 
@@ -116,10 +119,38 @@ def joint_rows(
     return rows.sort("structure", "row").with_row_index("position")
 
 
-def others(task: tuple) -> np.ndarray:
-    mean, log_variance, mass, votes, truth, count, tolerance = task
-    formulas, _ = ranked_formulas(mean, log_variance, mass, tolerance, votes)
-    return formulas[(formulas != truth).any(axis=1)][: count - 1]
+def rejoined_rows(earlier: pl.DataFrame, annotations: Path) -> pl.DataFrame:
+    cache = pl.read_parquet(
+        annotations / "rows.parquet",
+        columns=["position", "row", "structure", "adduct_id"],
+    ).rename(
+        {
+            "position": "cache_position",
+            "structure": "cache_structure",
+            "adduct_id": "cache_adduct_id",
+        }
+    )
+    if cache["row"].n_unique() != cache.height:
+        raise ValueError(f"{annotations}: spectra rows repeat")
+    joined = earlier.drop("cache_position").join(
+        cache, on="row", how="left", maintain_order="left"
+    )
+    wrong = joined.filter(
+        pl.col("cache_position").is_null()
+        | (
+            pl.col("structure").cast(pl.Int64)
+            != pl.col("cache_structure").cast(pl.Int64)
+        )
+        | (
+            pl.col("adduct_id").cast(pl.Int64)
+            != pl.col("cache_adduct_id").cast(pl.Int64)
+        )
+    )
+    if wrong.height:
+        raise ValueError(
+            f"{annotations} lacks or contradicts {wrong.height} rows of the shortlist"
+        )
+    return joined.select(earlier.columns)
 
 
 def shortlist(cli, config, state, rows) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -146,7 +177,7 @@ def shortlist(cli, config, state, rows) -> tuple[np.ndarray, np.ndarray, np.ndar
         collate_fn=lambda groups: dataset.collate([dataset[group] for group in groups]),
         num_workers=cli.workers,
     )
-    tasks, structures = [], []
+    truths_found, found, structures = [], [], []
     tolerance = config.generation.mass_tolerance_ppm
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         for batch in tqdm(loader, desc="encoder", mininterval=10):
@@ -154,37 +185,22 @@ def shortlist(cli, config, state, rows) -> tuple[np.ndarray, np.ndarray, np.ndar
             truths = batch["formulas"].numpy().astype(np.int64)
             batch = batch_to(batch, device)
             tokens = model.encoder(batch)
-            means, log_variances = model.predict_formula(tokens)
-            means = means.float().cpu().numpy()
-            log_variances = log_variances.float().cpu().numpy()
-            masses = batch["neutral_masses"].tolist()
+            ranked = formula_state(model, tokens.spectrum, tolerance).ranked(
+                batch["neutral_masses"], tokens.votes
+            )
             for index, group in enumerate(groups):
                 structures.append(int(dataset.group_structures[group]))
-                tasks.append(
-                    (
-                        means[index],
-                        log_variances[index],
-                        masses[index],
-                        tokens.votes[index],
-                        truths[index],
-                        cli.candidates,
-                        tolerance,
-                    )
+                formulas = ranked[index][0]
+                truth = truths[index]
+                truths_found.append(truth)
+                found.append(
+                    formulas[(formulas != truth).any(axis=1)][: cli.candidates - 1]
                 )
-    with multiprocessing.get_context("fork").Pool(cli.workers) as pool:
-        found = list(
-            tqdm(
-                pool.imap(others, tasks, chunksize=256),
-                total=len(tasks),
-                desc="rank",
-                mininterval=10,
-            )
-        )
     count = cli.candidates
-    candidates = np.zeros((len(tasks), count, WIDTH), np.int16)
-    valid = np.zeros((len(tasks), count), bool)
-    for index, (task, formulas) in enumerate(zip(tasks, found, strict=True)):
-        candidates[index] = task[4]
+    candidates = np.zeros((len(found), count, WIDTH), np.int16)
+    valid = np.zeros((len(found), count), bool)
+    for index, (truth, formulas) in enumerate(zip(truths_found, found, strict=True)):
+        candidates[index] = truth
         candidates[index, 1 : 1 + len(formulas)] = formulas
         valid[index, : 1 + len(formulas)] = True
     order = np.argsort(structures)
@@ -250,6 +266,13 @@ def annotate_chunk(task: tuple) -> int:
 def run(cli: JointAnnotationCLI) -> None:
     started = time.time()
     config, state = encoder_config(cli.encoder)
+    require_inputs(
+        cli.annotations, config.spectra_dir, config.roles_dir, config.multiplex_dir
+    )
+    if cli.shortlist is not None:
+        require_inputs(
+            cli.shortlist, config.spectra_dir, config.multiplex_dir, check_rule=False
+        )
     cli.output.mkdir(parents=True, exist_ok=False)
     if cli.shortlist is None:
         rows = joint_rows(config, cli.annotations, cli.limit, cli.seed)
@@ -268,9 +291,12 @@ def run(cli: JointAnnotationCLI) -> None:
         np.save(cli.output / "candidates.npy", candidates)
         np.save(cli.output / "valid.npy", valid)
     else:
-        for name in ("rows.parquet", "structures.npy", "candidates.npy", "valid.npy"):
+        for name in ("structures.npy", "candidates.npy", "valid.npy"):
             shutil.copy(cli.shortlist / name, cli.output / name)
-        rows = pl.read_parquet(cli.output / "rows.parquet", columns=["position"])
+        rows = rejoined_rows(
+            pl.read_parquet(cli.shortlist / "rows.parquet"), cli.annotations
+        )
+        rows.write_parquet(cli.output / "rows.parquet")
         structures = np.load(cli.output / "structures.npy")
         valid = np.load(cli.output / "valid.npy")
     del state
@@ -326,6 +352,7 @@ def run(cli: JointAnnotationCLI) -> None:
             str(cli.annotations),
             str(cli.encoder),
             str(config.spectra_dir),
+            str(config.roles_dir),
             str(config.multiplex_dir),
         ],
     )

@@ -51,10 +51,12 @@ class ReadCLI(CLISettings):
     threads: int = Field(default=4, description="Torch CPU threads")
     seed: int = Field(default=0, description="Sampling seed of the enveda-180 slice")
     adducts: tuple[str, ...] = Field(
-        default=ISOMER_ADDUCTS, description="Isomer-read adducts (validation-300 has [M+H]+, [M-H]-, [M+Na]+)"
+        default=ISOMER_ADDUCTS,
+        description="Isomer-read adducts (validation-300 has [M+H]+, [M-H]-, [M+Na]+)",
     )
     enveda_adducts: tuple[str, ...] = Field(
-        default=ENVEDA_ADDUCTS, description="enveda-180 realism-read adducts ([M+H]+, [M-H]-)"
+        default=ENVEDA_ADDUCTS,
+        description="enveda-180 realism-read adducts ([M+H]+, [M-H]-)",
     )
 
     def cli_cmd(self) -> None:
@@ -88,7 +90,13 @@ def run(cli: ReadCLI) -> None:
     (cli.output / "summary.json").write_text(json.dumps(summary, indent=2))
     table = pl.DataFrame(
         [
-            {"read": key, **{name: float(item) for name, item in values.items()}}
+            {
+                "read": key,
+                **{
+                    name: None if item is None else float(item)
+                    for name, item in values.items()
+                },
+            }
             for key, values in summary.items()
         ],
         strict=False,

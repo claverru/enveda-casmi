@@ -3,7 +3,7 @@
 Research only: local docs and CPU reads of files on disk (4 threads, nice 19). Nothing trained, nothing submitted.
 Code revision `10a24e2` plus working changes. Probe scripts: `outputs/experiments/mist/bottleneck-probes/`
 (`missed_bits.py`, `coconut_cover.py`, `fusion_candidates.py`, `fusion_row_gate.py`, `fusion_count_gate.py`).
-Context: [modular joint pipeline](../../validation/runs/modular-pipeline.md), [MIST](../encoder/mist.md),
+Context: [modular joint pipeline](../../validation/runs/modular-pipeline/INDEX.md), [MIST](../encoder/mist.md),
 [MIST in training](../encoder/mist-in-training.md), [joint pipeline: what to run next](../encoder/joint-pipeline-next.md),
 [submissions](../../validation/submissions/submission-bet4-mist.md), [gap to the top](2026-11-15-gap-to-top.md).
 

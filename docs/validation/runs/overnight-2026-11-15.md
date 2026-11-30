@@ -8,7 +8,7 @@ board holds. One submission is approved: submission 12 plus ICEBERG.
 - **Class 2 is the gap** ([channel audit](../../research/review/2026-11-15-channel-audit.md)): we have most public
   channels in equal or stronger form; our rankers are fitted on class-2 rows that are 78% non-COCONUT, the hidden
   class 2 is about 80% COCONUT ([gap to the top](../../research/review/2026-11-15-gap-to-top.md)).
-- **Merged spectra is the one fingerprint lever that moved found@16** ([MIST fine-tune](mist-finetune.md)): cap 20
+- **Merged spectra is the one fingerprint lever that moved found@16** ([MIST fine-tune](mist-finetune/INDEX.md)): cap 20
   gave novel found@16 .222 against .207; cap 32 lifted isomer RR .705 → .740 and MIST's novel radius-1 recall
   .726 → .768.
 
@@ -54,7 +54,7 @@ board holds. One submission is approved: submission 12 plus ICEBERG.
   `src/enveda_casmi/modular/joint.py`: it calls `encoder.mixed_memory`, which v2's encoder code lacks.
 - Verified end to end on T4 × 2 (`claverru/casmi-speedup-e2e-t4` v2 = submission 14's kernel plus the overlay):
   kernel 2,168 → 1,183 s, top-1 identical on 400/400; how to overlay: `outputs/kaggle/speedup-e2e/notebook/`,
-  details in [inference speed](../../engineering/kaggle-inference-speed.md). `retrieval.py` needs about 8.5 GB more RAM (fits the T4 machine).
+  details in [inference speed](../../engineering/kaggle-inference-speed/INDEX.md). `retrieval.py` needs about 8.5 GB more RAM (fits the T4 machine).
 - Sampling on both T4s: `joint_novo.py --part i --parts 2`, one process per GPU, concat and sort by `group`
   (submission 13's notebook, cell 2); about half of the 569 s [est.]. Use it: samples already differ run to run.
 - Predict alongside the joint step (verified, `claverru/casmi-speedup-overlap-t4`): joint + predict 686 s against

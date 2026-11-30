@@ -81,6 +81,7 @@ class MistFeatures:
         smiles: list[list[str]],
         workers: int,
     ) -> list[np.ndarray]:
+        self.model.require_annotation_rule()
         texts = sorted({text for part in smiles for text in part})
         if workers > 1 and len(texts) > POOLED:
             with multiprocessing.get_context("spawn").Pool(workers) as pool:

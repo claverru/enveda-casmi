@@ -17,9 +17,17 @@ from torch.utils.data import DataLoader, Dataset
 
 from enveda_casmi.chemistry import ADDUCTS
 from enveda_casmi.cli import CLISettings, describe
+from enveda_casmi.config import RULE_VERSIONS, load_config
 from enveda_casmi.data.dataset import FINGERPRINTS
 from enveda_casmi.mist.annotation import MERGED_FRAGMENTS, merged
 from enveda_casmi.mist.model import FINAL_BITS, Mist
+from enveda_casmi.provenance import manifest_rule_version, require_inputs
+from enveda_casmi.training.lightning import (
+    HOLD_OUT_ROLE,
+    LABELLED_SOURCE,
+    fold_roles,
+    natural_product_structures,
+)
 from enveda_casmi.training.runs import (
     COOLDOWN_SEED,
     configure_process,
@@ -27,6 +35,7 @@ from enveda_casmi.training.runs import (
     cooldown_start,
     cooldown_steps,
     linear_decay,
+    resumed_optimizer,
 )
 
 COSINE_WEIGHT = 1.0
@@ -37,7 +46,7 @@ PEAK_DROP = 0.1
 INTENSITY_JITTER = 0.2
 GRADIENT_CLIP = 5.0
 ISOMER_TEMPERATURE = 0.05
-CROSS_FOLDS = 2
+COPY_SEED_STEP = 10007
 
 
 class FinetuneCLI(CLISettings):
@@ -69,8 +78,11 @@ class FinetuneCLI(CLISettings):
         "a listwise softmax cross-entropy over the cosine of the final prediction "
         "to the truth's fingerprint and to its same-formula pool decoys' (up to 16, "
         "temperature 0.05), the truth as the positive. "
-        "With --fold k, trains only on structures whose index modulo 2 is not k, so "
-        "the checkpoint reads fold k out of sample (the bit refiner's cross-fit). "
+        "With --fold k, validates that --annotations matches fold k (0..fold_count-1) "
+        "and has zero overlap with fold k's hold-out structures from roles.parquet. "
+        "With --np-weight W and --e180-weight E, weights natural-product (COCONUT / "
+        "enveda-np-examples) and non-NP enveda-180 structures per pass by fresh-draw "
+        "replication/subsampling. "
         "With --topology W (a build_topology_targets.py folder in --topology-targets), "
         "three heads on the pooled embedding add W x each of: BCE over the "
         "ring-system labels, Poisson NLL of the twelve topology counts, cross-entropy "
@@ -83,6 +95,25 @@ class FinetuneCLI(CLISettings):
     released: Path = Field(description="Released MIST checkpoint (mist_msg_aug.ckpt)")
     annotations: Path = Field(description="Folder of build_mist_annotations.py")
     output: Path = Field(description="Run directory to write")
+    config: Path = Field(
+        default=Path("configs/baseline.yaml"),
+        description="Experiment YAML file, for roles.parquet",
+    )
+    fold: int = Field(
+        default=0,
+        ge=0,
+        description="Validation fold held out (0..fold_count-1)",
+    )
+    np_weight: float = Field(
+        default=1.0,
+        gt=0,
+        description="Per-pass sampling weight on COCONUT / natural-product structures",
+    )
+    e180_weight: float = Field(
+        default=1.0,
+        gt=0,
+        description="Per-pass sampling weight on non-NP enveda-180 structures",
+    )
     epochs: int = Field(
         default=12,
         description="Passes over the capped training rows; steps are epochs x batches a pass",
@@ -146,9 +177,6 @@ class FinetuneCLI(CLISettings):
         default=0.0,
         description="Weight of the same-formula isomer contrastive term; 0 leaves it out",
     )
-    fold: int | None = Field(
-        default=None, description="Cross-fit fold held out (structure index modulo 2)"
-    )
     rank_weight: float = Field(
         default=0.0,
         description="Weight of a bit-ranking term: cross-entropy of a softmax over the "
@@ -169,21 +197,113 @@ class FinetuneCLI(CLISettings):
         run(self)
 
 
+def weighted_capped(
+    rows: pl.DataFrame, cli: FinetuneCLI, seed: int
+) -> pl.DataFrame:
+    copies = math.ceil(max(1.0, cli.np_weight, cli.e180_weight))
+    if copies == 1 and cli.np_weight == 1.0 and cli.e180_weight == 1.0:
+        return rows.filter(
+            pl.int_range(pl.len())
+            .shuffle(seed=seed)
+            .over("structure", "adduct_id", "band")
+            < cli.per_group
+        ).with_columns(copy=pl.lit(0, pl.Int32))
+    structures = (
+        rows.group_by("structure")
+        .agg(
+            is_np=pl.col("is_np").any(),
+            e180_only=(pl.col("ingest_lib") == "enveda-180").all(),
+        )
+        .sort("structure")
+    )
+    weights = np.where(
+        structures["is_np"].to_numpy(),
+        cli.np_weight,
+        np.where(structures["e180_only"].to_numpy(), cli.e180_weight, 1.0),
+    )
+    ids = structures["structure"].to_numpy()
+    parts = []
+    for copy_index in range(copies):
+        copy_seed = seed + COPY_SEED_STEP * copy_index
+        probs = np.clip(weights - copy_index, 0.0, 1.0)
+        rng = np.random.default_rng(copy_seed)
+        kept = ids[(probs >= 1.0) | (rng.random(len(ids)) < probs)]
+        if not len(kept):
+            continue
+        part = (
+            rows.filter(pl.col("structure").is_in(pl.Series(kept).implode()))
+            .filter(
+                pl.int_range(pl.len())
+                .shuffle(seed=copy_seed)
+                .over("structure", "adduct_id", "band")
+                < cli.per_group
+            )
+            .with_columns(copy=pl.lit(copy_index, pl.Int32))
+        )
+        parts.append(part)
+    return pl.concat(parts)
+
+
+def effective_shares(capped: pl.DataFrame, cli: FinetuneCLI) -> dict:
+    if cli.pooled:
+        units = (
+            capped.with_columns(
+                slot=pl.int_range(pl.len()).over("structure", "copy") // cli.pooled
+            )
+            .group_by("structure", "copy", "slot")
+            .agg(
+                is_np=pl.col("is_np").any(),
+                is_e180=(pl.col("ingest_lib") == "enveda-180").all(),
+            )
+        )
+    elif cli.merged:
+        units = (
+            capped.with_columns(
+                slot=pl.int_range(pl.len()).over("structure", "adduct_id", "copy")
+                // cli.merged
+            )
+            .group_by("structure", "adduct_id", "copy", "slot")
+            .agg(
+                is_np=pl.col("is_np").any(),
+                is_e180=(pl.col("ingest_lib") == "enveda-180").all(),
+            )
+        )
+    else:
+        units = capped.select(
+            "is_np", is_e180=pl.col("ingest_lib") == "enveda-180"
+        )
+    total = max(units.height, 1)
+    np_count = units.filter("is_np").height
+    e180_count = units.filter(~pl.col("is_np") & pl.col("is_e180")).height
+    other_count = total - np_count - e180_count
+    return {
+        "effective_examples_per_pass": units.height,
+        "effective_np_share": round(np_count / total, 4),
+        "effective_e180_share": round(e180_count / total, 4),
+        "effective_other_share": round(other_count / total, 4),
+    }
+
+
 def pass_batches(
     rows: pl.DataFrame, cli: FinetuneCLI, seed: int, size: int
 ) -> list[np.ndarray]:
-    capped = rows.filter(
-        pl.int_range(pl.len()).shuffle(seed=seed).over("structure", "adduct_id", "band")
-        < cli.per_group
-    )
+    capped = weighted_capped(rows, cli, seed)
     random = np.random.default_rng(seed)
     if cli.pooled:
         return grouped_batches(
-            capped, ["structure"], cli.pooled, cli.batch_size // cli.pooled, random
+            capped,
+            ["structure", "copy"],
+            cli.pooled,
+            cli.batch_size // cli.pooled,
+            random,
         )
     if cli.merged:
         return grouped_batches(
-            capped, ["structure", "adduct_id"], cli.merged, cli.batch_size, random
+            capped,
+            ["structure", "adduct_id", "copy"],
+            cli.merged,
+            cli.batch_size,
+            random,
         )
     drawn = capped["position"].to_numpy()
     drawn = drawn[random.permutation(len(drawn))]
@@ -362,8 +482,7 @@ def unpacked(packed: torch.Tensor) -> torch.Tensor:
     return bits.flatten(1)[:, :FINAL_BITS].float()
 
 
-@torch.compile
-def augmented(intensities: torch.Tensor) -> torch.Tensor:
+def augment_intensities(intensities: torch.Tensor) -> torch.Tensor:
     fragments = intensities > 0
     fragments[:, 0] = False
     chosen = torch.rand(len(intensities), 1, device=intensities.device)
@@ -374,6 +493,9 @@ def augmented(intensities: torch.Tensor) -> torch.Tensor:
     values = torch.where(chosen, values / top.clamp_min(1e-8), values)
     dropped = chosen & (torch.rand_like(intensities) < PEAK_DROP)
     return torch.where(dropped, 0.0, values)
+
+
+augmented = torch.compile(augment_intensities)
 
 
 def cosine_distance(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -473,8 +595,12 @@ def topology_loss(heads: tuple[torch.Tensor, ...], batch: dict) -> tuple:
     labels = unpacked(batch["rings"])[:, : rings.shape[1]]
     ring_loss = F.binary_cross_entropy_with_logits(rings, labels)
     known = batch["counts"][:, 0] >= 0
-    count_loss = F.poisson_nll_loss(
-        counts[known], batch["counts"][known].float(), log_input=True
+    count_loss = (
+        F.poisson_nll_loss(
+            counts[known], batch["counts"][known].float(), log_input=True
+        )
+        if known.any()
+        else counts.sum() * 0
     )
     named = batch["pathway"] >= 0
     pathway_loss = (
@@ -492,7 +618,11 @@ class FinetuneModule(L.LightningModule):
         self.steps = steps
         self.cooldown_state = None
         self.model = Mist.released(
-            cli.released, torch.device("cpu"), cli.merged > 0, cli.merged_fragments
+            cli.released,
+            torch.device("cpu"),
+            cli.merged > 0,
+            cli.merged_fragments,
+            manifest_rule_version(cli.annotations),
         ).train()
         self.topology = None
         if cli.topology:
@@ -579,10 +709,23 @@ class FinetuneModule(L.LightningModule):
             )
         )
 
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        if self.topology is None:
+            return list(self.model.parameters())
+        return [*self.model.parameters(), *self.topology.heads.parameters()]
+
     def configure_gradient_clipping(
         self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
     ) -> None:
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), GRADIENT_CLIP)
+        torch.nn.utils.clip_grad_norm_(self.trainable_parameters(), GRADIENT_CLIP)
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        trained = checkpoint["mist"]["settings"].get("annotation_rule_version", 1)
+        if trained != self.model.settings["annotation_rule_version"]:
+            raise ValueError(
+                f"checkpoint was trained on annotation rule {trained}, this run "
+                f"on rule {self.model.settings['annotation_rule_version']}"
+            )
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         checkpoint["mist"] = self.model.checkpoint()
@@ -591,13 +734,13 @@ class FinetuneModule(L.LightningModule):
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+            self.trainable_parameters(),
             lr=self.cli.learning_rate,
             weight_decay=self.cli.weight_decay,
-            fused=True,
+            fused=self.device.type == "cuda",
         )
         if self.cooldown_state is not None:
-            optimizer.load_state_dict(self.cooldown_state)
+            resumed_optimizer(optimizer, self.cooldown_state)
             scheduler = linear_decay(optimizer, self.steps)
         else:
             scheduler = constant_schedule(optimizer, self.cli.warmup)
@@ -607,12 +750,68 @@ class FinetuneModule(L.LightningModule):
         }
 
 
+def validate_manifest_fold(directory: Path, fold: int) -> None:
+    manifest_path = directory / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        built_fold = manifest.get("settings", {}).get("fold", 0)
+        if built_fold != fold:
+            raise ValueError(
+                f"{directory} was built for fold {built_fold}, not fold {fold}"
+            )
+
+
+def validate_simulated(
+    directory: Path, held_roles: pl.DataFrame, fold: int
+) -> pl.DataFrame:
+    validate_manifest_fold(directory, fold)
+    if manifest_rule_version(directory) != RULE_VERSIONS["mist-annotations"]:
+        raise ValueError(f"{directory} was built under another annotation rule")
+    schema = pl.read_parquet_schema(directory / "rows.parquet")
+    if "metric_key" not in schema:
+        raise ValueError(
+            f"{directory / 'rows.parquet'} is missing metric_key for fold {fold} validation"
+        )
+    simulated = pl.read_parquet(
+        directory / "rows.parquet", columns=["structure", "metric_key"]
+    )
+    held_keys = held_roles["metric_key"].unique()
+    sim_overlap = simulated.filter(
+        pl.col("metric_key").is_in(held_keys.implode())
+    ).height
+    if sim_overlap:
+        raise ValueError(
+            f"{directory} overlaps fold {fold} hold-out on {sim_overlap} rows"
+        )
+    return simulated
+
+
 def run(cli: FinetuneCLI) -> None:
     configure_process(cli.threads)
     L.seed_everything(cli.seed, workers=True)
+    config = load_config(cli.config)
+    validate_manifest_fold(cli.annotations, cli.fold)
+    require_inputs(cli.annotations, config.roles_dir, config.multiplex_dir)
     rows = pl.read_parquet(cli.annotations / "rows.parquet")
-    if cli.fold is not None:
-        rows = rows.filter(pl.col("structure") % CROSS_FOLDS != cli.fold)
+    real_rows = rows.height
+    held_roles = fold_roles(config, cli.fold).filter(
+        pl.col("source") == LABELLED_SOURCE, pl.col("role") == HOLD_OUT_ROLE
+    )
+    held = held_roles["structure"]
+    overlap = rows.filter(
+        pl.col("structure").is_in(held.cast(rows["structure"].dtype).implode())
+    ).height
+    if overlap:
+        raise ValueError(
+            f"{cli.annotations} overlaps fold {cli.fold} hold-out on {overlap} rows"
+        )
+    simulated = (
+        validate_simulated(cli.simulated, held_roles, cli.fold)
+        if cli.simulated is not None
+        else None
+    )
+    np_ids = natural_product_structures(config).cast(rows["structure"].dtype).implode()
+    rows = rows.with_columns(is_np=pl.col("structure").is_in(np_ids))
     sources = [(cli.annotations, cli.annotations / FINGERPRINTS)]
     simulated_size = round(cli.batch_size * cli.simulated_share) if cli.simulated else 0
     if (simulated_size or cli.merged) and cli.pooled:
@@ -646,10 +845,7 @@ def run(cli: FinetuneCLI) -> None:
     batches = batches[:steps]
     simulated_stats = {}
     if simulated_size:
-        simulated = pl.read_parquet(
-            cli.simulated / "rows.parquet", columns=["structure"]
-        )
-        draws = rows.height + simulated_draws(
+        draws = real_rows + simulated_draws(
             simulated.height, steps, simulated_size, seed + draw
         )
         batches = [np.concatenate(pair) for pair in zip(batches, draws)]
@@ -661,16 +857,14 @@ def run(cli: FinetuneCLI) -> None:
             "simulated_passes": round(steps * simulated_size / simulated.height, 3),
         }
     cli.output.mkdir(parents=True, exist_ok=True)
-    first = rows.filter(
-        pl.int_range(pl.len())
-        .shuffle(seed=cli.seed)
-        .over("structure", "adduct_id", "band")
-        < cli.per_group
-    )
+    first = weighted_capped(rows, cli, cli.seed)
     stats = {
+        "fold": cli.fold,
+        "held_out_overlap": overlap,
         "training_rows": rows.height,
         "training_structures": rows["structure"].n_unique(),
         "capped_rows_per_pass": first.height,
+        **effective_shares(first, cli),
         "batches_per_pass": per_pass,
         "steps": steps,
         "passes": cli.epochs,
@@ -698,7 +892,7 @@ def run(cli: FinetuneCLI) -> None:
     )
     module = FinetuneModule(cli, steps)
     if cooling:
-        module.cooldown_state = cooldown_start(module, cli.cooldown_from)
+        module.cooldown_state, _ = cooldown_start(module, cli.cooldown_from)
     dataset = AnnotatedBatches(
         batches,
         sources,

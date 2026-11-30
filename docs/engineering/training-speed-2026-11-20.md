@@ -1,8 +1,9 @@
 # Training-speed audit of the three length runs (2026-11-20)
 
 Read-only audit (code and docs, nothing run) of the encoder screen, the MIST fine-tune and the joint fine-tune of
-[training length](../ongoing/training-length.md), before their constant-rate runs. History of the fixes:
-[training speed](training-speed.md). Tags: [code] read in the current files, [local] measured on this machine
+[training length](../validation/length-recipe.md), before their constant-rate runs. History of the fixes:
+[training speed](training-speed.md); all components and what each trainer applies:
+[optimisation reference](optimization-reference.md). Tags: [code] read in the current files, [local] measured on this machine
 (by whom is stated), [inference] reasoned from code, [est.] not measured. Equivalence: **eq** = same numbers to
 rounding, **beh** = behaviour-changing, needs a read first.
 
@@ -53,7 +54,7 @@ Now [local, earlier runs]: 0.31-0.32 s a step, 99.7% GPU, 22.3 of 24.6 GB. 1,443
 
 | # | Change | Saving | Equiv. | Effort |
 |---|---|---|---|---|
-| 1 | Training pair path on one triangle of nested real pairs (the eval path): the pair MLP on 65² pairs a row is about 90% of the FLOPs [inference] | about 1.5-1.9× a step, 1.3-1.7 h [est.; CPU 21.8 → 11.2 s at 65 tokens] | **beh**: (i, j) and (j, i) share dropout draws ([MIST fine-tune](../validation/runs/mist-finetune.md)) | small, needs a read |
+| 1 | Training pair path on one triangle of nested real pairs (the eval path): the pair MLP on 65² pairs a row is about 90% of the FLOPs [inference] | about 1.5-1.9× a step, 1.3-1.7 h [est.; CPU 21.8 → 11.2 s at 65 tokens] | **beh**: (i, j) and (j, i) share dropout draws ([MIST fine-tune](../validation/runs/mist-finetune/INDEX.md)) | small, needs a read |
 | 2 | Launch with the justfile's environment (`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `TMPDIR`, `TORCHINDUCTOR_CACHE_DIR`); the script is not a `just` recipe, so only its launcher sets them [code] | none when all is well; avoids the 6× WSL spill at 22.3 GB and a full `/tmp` | eq | launcher |
 | 3 | `save_last="link"` | 0.5 s and 288 MB a checkpoint [local] | eq | one word |
 
@@ -82,26 +83,6 @@ Now [local, `joint-finetune-e2e-merged-64-carrier`]: 1.33-1.35 steps a second (0
   stripped from checkpoints, the merge done in the loader.
 - Not checked: whether the 8 workers keep up (the collate merges 4 candidates × up to 64 fragments a molecule in
   NumPy). `speed.txt` and `nvidia-smi` in the first 200 steps show it; raise `--workers` if the GPU dips.
-
-## Inventory of what is applied
-
-| Optimization | Encoder screen | MIST | Joint | Elsewhere |
-|---|---|---|---|---|
-| `torch.compile` | losses, `dynamic=True`; validation eager | model, augmentation, loss; static shapes | losses, denoiser, MIST, `dynamic=True` | decoder pretraining `reduce-overhead` (CUDA graphs); GeMS and ranker `dynamic=True` |
-| Compiler settings (`recompile_limit` 32, `specialize_float`, no duck shapes, no shape padding) | yes | defaults | yes | pretrainers |
-| bf16 autocast | yes | yes | yes | all trainers; fp16 at inference |
-| TF32 | no | no | no | ICEBERG predictor, ranker (`matmul_precision high`); about zero gain under bf16 [inference] |
-| Fused AdamW, clip in the module | yes | yes | yes | all |
-| Loader | 12 workers, pinned, persistent, mmap caches | 4 workers, pinned, persistent, prefetch 4, mmap | 8 workers, pinned, persistent, mmap | — |
-| Batching | size-sorted pools, pair cap, `MIN_BATCH` 2 | constant | as the screen | atom budget in ICEBERG |
-| Packed peak encoder, view-split attention, float32 `encode_mz` | yes | — | yes | GeMS |
-| Fused kNN search, bf16 bank, eager memory ops | yes | — | yes | — |
-| Gradient checkpointing | — | — | MIST above 21 tokens | — |
-| CUDA graphs | no (memory write in the step) | no (GPU-bound) | no | decoder pretraining |
-| `expandable_segments`, `TMPDIR`, inductor cache | justfile | launcher only | launcher only | queue scripts, kernel |
-| Per-step logs | every 10 | every 100 | every 10 | — |
-| Host syncs in the step | one a search chunk | none | one a search chunk; `speed.txt` every 100 | — |
-| Validation shortcuts | none | none in loop | 256 molecules, cached batches | GPU nearest Tanimoto, packed votes |
 
 ## Order
 

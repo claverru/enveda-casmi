@@ -1,3 +1,4 @@
+import math
 from functools import lru_cache
 from itertools import pairwise
 
@@ -15,7 +16,9 @@ INTENSITY_FLOOR = 0.001
 PPM = 20.0
 PPM_FLOOR_MZ = 200.0
 PRECURSOR_MARGIN = 1.0
-TABLE_CACHE = 64
+TABLE_CACHE = 8
+HEAVY_CAP = 250_000
+ROWS_CAP = 10_000_000
 MASSES = np.array(
     [
         Chem.GetPeriodicTable().GetMostCommonIsotopeMass(name)
@@ -44,6 +47,12 @@ CARRIER_LOSS = {
     "[M+CH2O2-H]-": "[M-H]-",
     "[M+Cl]-": "[M-H]-",
 }
+WATER_LOSS = {
+    "[M-H2O+H]+": ("[M+H]+", 1),
+    "[M-2H2O+H]+": ("[M+H]+", 2),
+    "[M-H2O-H]-": ("[M-H]-", 1),
+}
+OXYGEN = FORMULA_ELEMENTS.index("O")
 
 
 def ion_mass(adduct: str) -> float:
@@ -65,15 +74,21 @@ ION_MASSES = np.array([ion_mass(name) for name in ADDUCTS])
 def subformula_table(formula: bytes) -> tuple[np.ndarray, np.ndarray]:
     counts = np.frombuffer(formula, dtype=np.int16)
     present = np.flatnonzero(counts[1:] > 0) + 1
-    grids = np.indices(tuple(int(counts[index]) + 1 for index in present))
-    heavy = np.zeros((grids[0].size, len(counts)), np.int16)
-    heavy[:, present] = grids.reshape(len(present), -1).T
+    shape = tuple(int(counts[index]) + 1 for index in present)
+    if math.prod(shape) > HEAVY_CAP:
+        return np.zeros(0), np.zeros((0, len(counts)), np.int16)
+    combinations = math.prod(shape)
+    heavy = np.zeros((combinations, len(counts)), np.int16)
+    if len(present):
+        heavy[:, present] = np.indices(shape).reshape(len(present), combinations).T
     heavy_masses = heavy @ MASSES
     ceiling = np.floor(2.0 * (1.0 + 0.5 * (heavy @ RDBE)) + 1e-12).astype(np.int64)
     ceiling = np.minimum(ceiling, int(counts[0]))
     kept = ceiling >= 0
     heavy, heavy_masses, ceiling = heavy[kept], heavy_masses[kept], ceiling[kept]
     sizes = ceiling + 1
+    if int(sizes.sum()) > ROWS_CAP:
+        return np.zeros(0), np.zeros((0, len(counts)), np.int16)
     owners = np.repeat(np.arange(len(heavy)), sizes)
     hydrogens = np.arange(owners.size) - np.repeat(np.cumsum(sizes) - sizes, sizes)
     masses = heavy_masses[owners] + hydrogens * HYDROGEN
@@ -86,20 +101,34 @@ def subformula_table(formula: bytes) -> tuple[np.ndarray, np.ndarray]:
 def nearest_subformulas(
     masses: np.ndarray, targets: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    place = np.searchsorted(masses, targets).clip(1, len(masses) - 1)
-    nearest = np.where(
-        targets - masses[place - 1] <= masses[place] - targets, place - 1, place
-    )
+    place = np.searchsorted(masses, targets)
+    lower = np.maximum(place - 1, 0)
+    upper = np.minimum(place, len(masses) - 1)
+    nearest = np.where(targets - masses[lower] <= masses[upper] - targets, lower, upper)
     return nearest, np.abs(targets - masses[nearest])
+
+
+def unmatched(mzs: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray]:
+    return np.zeros(mzs.shape, bool), np.zeros((*mzs.shape, width), np.int16)
 
 
 def assign(
     formula: np.ndarray, adduct: int, mzs: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    masses, forms = subformula_table(np.asarray(formula, np.int16).tobytes())
+    counts = np.array(formula, np.int16)
+    name, waters = WATER_LOSS.get(ADDUCTS[adduct], (ADDUCTS[adduct], 0))
+    counts[0] -= 2 * waters
+    counts[OXYGEN] -= waters
+    if counts[0] < 0 or counts[OXYGEN] < 0 or not counts[1:].any():
+        return unmatched(mzs, len(counts))
+    masses, forms = subformula_table(counts.tobytes())
+    if not len(masses):
+        return unmatched(mzs, len(counts))
     values = mzs.astype(np.float64)
-    nearest, errors = nearest_subformulas(masses, values - ION_MASSES[adduct])
-    lost = CARRIER_LOSS.get(ADDUCTS[adduct])
+    nearest, errors = nearest_subformulas(
+        masses, values - ION_MASSES[ADDUCTS.index(name)]
+    )
+    lost = CARRIER_LOSS.get(name)
     if lost is not None:
         bare, bare_errors = nearest_subformulas(
             masses, values - ION_MASSES[ADDUCTS.index(lost)]

@@ -12,18 +12,31 @@ from pydantic_settings import CliApp
 from tqdm import tqdm
 
 from enveda_casmi.cli import CLISettings, describe
+from enveda_casmi.config import load_config
+from enveda_casmi.crossencoder.analogue_match import write_analogue_match
 from enveda_casmi.crossencoder.batches import TOKEN_BUDGET, ListBatches, evaluation_plan
+from enveda_casmi.crossencoder.derivatives import write_derivatives
+from enveda_casmi.crossencoder.library_match import (
+    BANK_PEAKS_DIR,
+    write_library_match,
+)
 from enveda_casmi.crossencoder.peaks import (
     assemble,
+    check_store,
     glacier_predictor,
+    iceberg_predictor,
     predict_missing,
     predicted_folder,
     query_arrays,
     wanted_pairs,
 )
+from enveda_casmi.crossencoder.priors import write_set_priors
+from enveda_casmi.crossencoder.stages import Candidates, Encode, Pool
 from enveda_casmi.crossencoder.store import (
     CONDITION_CLASSES,
     CONDITION_SLOTS,
+    DEFAULT_PRIOR_WIDTH,
+    DEPTH_LISTED,
     MEMBERS,
     MOLECULES,
     OWN_ROWS,
@@ -38,11 +51,15 @@ from enveda_casmi.crossencoder.store import (
     STRUCTURES_DIR,
     WORLDS,
     candidate_file,
+    channel_enabled,
     novo_file,
     pack_directory,
+    prior_width_of,
+    validate_prior_width,
 )
-from enveda_casmi.crossencoder.training import RankerModule, loader
+from enveda_casmi.crossencoder.training import RankerModule, excluded, loader
 from enveda_casmi.crossencoder.worlds import BANNED, query_frame
+from enveda_casmi.data.dataset import KEYS
 from enveda_casmi.data.spectra import (
     NEGATIVE_ADDUCT_IDS,
     POSITIVE_ADDUCT_IDS,
@@ -50,9 +67,12 @@ from enveda_casmi.data.spectra import (
 )
 from enveda_casmi.evaluation.metrics import SEPARATOR, validate_submission
 from enveda_casmi.glacier.training import ConditionedGlacier
+from enveda_casmi.iceberg.model import Iceberg
 from enveda_casmi.inference.generation import FALLBACK_SMILES
+from enveda_casmi.inference.library_shield import apply_library_shield
+from enveda_casmi.inference.ranker_iceberg import RankedList, RankerIceberg
 from enveda_casmi.kaggle import discover_data_root
-from scripts.adhoc.build_crossencoder_caches import Candidates, Encode, Pool
+from enveda_casmi.modular.joint import strip_removed_config
 
 PACK = "joint"
 SPLIT = "test"
@@ -69,11 +89,16 @@ class PredictRankerCLI(CLISettings):
         "peaks and conditions, the joint model's fused probabilities, encoder tokens "
         "and spectral lists (Encode), the pool lists cut by the pre-ranker "
         "(Pool), the joint_novo.py de novo lists (merged-64 recipe, top 25 by count), "
-        "the merged candidate tables with priors and scalars (Candidates), the "
-        "GLACIER peaks of every candidate under the query's conditions and the bank's "
-        "measured-peak store (bank-references of build_crossencoder_caches.py) linked "
-        "as the set's reference store; the ranker scores the class-2 lists and the "
-        "top 25 by score are written"
+        "the merged candidate tables with priors and scalars (Candidates), direct "
+        "raw-peak library matching and cross-mass analogue propagation (when enabled "
+        "by the checkpoint, using --bank-peaks and bank_extra's bank_peaks/), the "
+        "predicted peaks of every candidate under the query's conditions from each "
+        "forward model the checkpoint was trained with (GLACIER, ICEBERG; none when it "
+        "excludes the predicted family), the extra "
+        "candidate priors (depositor classes, adduct-pattern likelihoods), and the "
+        "bank's measured-peak store (bank-references of "
+        "build_crossencoder_caches.py) linked as the set's reference store; the "
+        "ranker scores the class-2 lists and the top 25 by score are written"
     )
 
     joint: Path = Field(description="Folder of scripts.pipeline.export_joint")
@@ -82,10 +107,23 @@ class PredictRankerCLI(CLISettings):
         description="joint_novo.py outputs (--samples 64), one per GPU share, as a "
         "JSON list"
     )
-    glacier: Path = Field(description="Fine-tuned ten-adduct GLACIER glacier.pt")
+    glacier: Path | None = Field(
+        default=None,
+        description="Fine-tuned ten-adduct GLACIER glacier.pt (rankers with predicted "
+        "GLACIER peaks)",
+    )
+    iceberg: Path | None = Field(
+        default=None,
+        description="Fine-tuned ICEBERG iceberg.pt, needed when the checkpoint's "
+        "forward models include iceberg",
+    )
     references: Path = Field(
         description="Folder holding reference/ written by build_crossencoder_caches.py "
         "bank-references"
+    )
+    priors: Path = Field(
+        description="Folder with depositors.parquet and adducts.npz from "
+        "fit_adduct_prior.py, for the candidate priors"
     )
     output: Path = Field(description="Submission CSV to write")
     work: Path = Field(description="Directory for the set and its caches")
@@ -101,6 +139,11 @@ class PredictRankerCLI(CLISettings):
         default=Path("data/prepared/retrieval-v1-62af54aa18f0"),
         description="Retrieval cache directory",
     )
+    pool_keys: Path | None = Field(
+        default=None,
+        description="Metric-key codes of the structure pool in pool order "
+        "(claverru/casmi-pool-keys keys.parquet); defaults to the pool's",
+    )
     structures: Path = Field(
         default=STRUCTURES_DIR,
         description="Bundle with the labelled structure keys and prior arrays",
@@ -110,51 +153,146 @@ class PredictRankerCLI(CLISettings):
         default=None,
         description="Stored member names read in place of decoding the pool rows",
     )
+    depth: int | None = Field(
+        default=None,
+        description="Pre-ranker candidates kept per molecule in the pool lists; "
+        "defaults to the checkpoint's training depth",
+    )
+    rerank: bool = Field(
+        default=False,
+        description="The champion's ICEBERG step after the ranker: on lists whose best "
+        "spectral score is under .90, reorder the top 25 by ICEBERG's entropy "
+        "similarity at each spectrum's own energy, z-scored at share .5 of the spread "
+        "of the ranker's GLACIER vote (score minus the score with predicted peaks "
+        "dropped), rank 1 locked at whole-list softmax .5; needs --iceberg",
+    )
     device: str = Field(default="cuda", description="Torch device")
     threads: int = Field(default=4, description="Torch threads")
     workers: int = Field(
         default=4, description="Decoding, parsing and GLACIER featurization processes"
     )
     glacier_batch: int = Field(default=64, description="GLACIER batch")
+    iceberg_batch: int = Field(
+        default=128, description="Structures per ICEBERG forward pass"
+    )
     tokens: int = Field(
         default=TOKEN_BUDGET, description="Padded stream tokens a batch"
     )
+    bank_extra: Path | None = Field(
+        default=None,
+        description="Outside bank rows of export_bank_extra.py, merged into the "
+        "spectral lists and the structure set; pass the same folder as --references",
+    )
+    bank_peaks: Path | None = Field(
+        default=None,
+        description="Folder holding bank_peaks/ from build_crossencoder_caches.py "
+        "bank-peaks, required when the checkpoint uses direct raw-peak library matching",
+    )
+    library_shield: bool = Field(
+        default=False,
+        description="Inference-only raw-peak library matching and Class-1 rank-1 shield "
+        "over bank_peaks and bank_extra within +-10 ppm neutral mass; needs --bank-peaks",
+    )
 
-    def cli_cmd(self) -> None:
-        torch.set_num_threads(self.threads)
-        device = torch.device(self.device if torch.cuda.is_available() else "cpu")
-        data_root = self.data_root or discover_data_root()
-        timings = {}
+    def validate_inputs(self) -> tuple[dict, int, list[str]]:
+        options = checkpoint_options(self.checkpoint)
+        validate_checkpoint_options(options, self.priors)
+        depth = self.depth or options.get("depth", DEPTH_LISTED)
+        forward = (
+            []
+            if "predicted" in options["exclude"]
+            else options.get("forward_models", ["glacier"])
+        )
+        if "glacier" in forward and self.glacier is None:
+            raise ValueError("the ranker reads GLACIER peaks: pass --glacier")
+        if "iceberg" in forward and self.iceberg is None:
+            raise ValueError("the ranker reads ICEBERG peaks: pass --iceberg")
+        if self.rerank and self.iceberg is None:
+            raise ValueError("the ICEBERG rerank needs --iceberg")
+        if (
+            self.rerank
+            and "predicted" in options["exclude"]
+            and not options.get("reference_peaks", False)
+        ):
+            raise ValueError(
+                "the ICEBERG rerank votes on predicted peaks, which this checkpoint excludes"
+            )
+        keys = self.pool / KEYS if self.pool_keys is None else self.pool_keys
+        if not keys.is_file():
+            raise FileNotFoundError(
+                f"{keys} is missing: mount claverru/casmi-pool-keys and pass --pool-keys"
+            )
+        excluded_channels = tuple(options["exclude"])
+        use_library_match = channel_enabled(
+            options.get("library_match", False), "library_match", excluded_channels
+        )
+        use_analogue_match = channel_enabled(
+            options.get("analogue_match", False), "analogue_match", excluded_channels
+        )
+        if use_library_match or use_analogue_match or self.library_shield:
+            if self.bank_peaks is None:
+                raise ValueError("raw-peak library matching/shield needs --bank-peaks")
+            if (
+                self.bank_extra is not None
+                and not (self.bank_extra / BANK_PEAKS_DIR).is_dir()
+            ):
+                raise ValueError(
+                    f"{self.bank_extra} misses {BANK_PEAKS_DIR}/: run "
+                    "build_crossencoder_caches.py bank-peaks --extra"
+                )
+        return options, depth, forward
 
-        def timed(name, action):
-            started = time.perf_counter()
-            action()
-            gc.collect()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            timings[name] = round(time.perf_counter() - started, 1)
-            print(json.dumps({name: timings[name]}), flush=True)
-
-        config = written_config(self.joint, self.work)
-        common = {"output": self.work, "config": config, "threads": self.threads}
-        packed = common | {"pack": PACK}
+    def build_caches(
+        self,
+        data_root: Path,
+        config: Path,
+        options: dict,
+        depth: int,
+        forward: list[str],
+        device: torch.device,
+        timed,
+    ) -> None:
+        packed = {
+            "output": self.work,
+            "config": config,
+            "threads": self.threads,
+            "pack": PACK,
+            "bank_extra": self.bank_extra,
+        }
+        sources = {
+            "pool": self.pool,
+            "retrieval_dir": self.retrieval,
+            "structures": self.structures,
+            "workers": self.workers,
+            "depth": depth,
+        }
         timed("set", lambda: build_set(data_root, self.work, config))
         timed("references", lambda: link_references(self.references, self.work))
         timed(
             "encode",
             lambda: Encode(**packed, joint=self.joint, device=str(device)).cli_cmd(),
         )
-        sources = {
-            "pool": self.pool,
-            "retrieval_dir": self.retrieval,
-            "structures": self.structures,
-            "workers": self.workers,
-        }
         timed(
             "pool",
             lambda: Pool(**packed, **sources, device=str(device)).cli_cmd(),
         )
         timed("novo", lambda: stage_novo(self.novo, self.work))
+        excluded_channels = tuple(options["exclude"])
+        timed(
+            "derivatives",
+            lambda: write_derivatives(
+                self.work,
+                pack_directory(self.work, PACK),
+                load_config(config),
+                self.pool,
+                self.retrieval,
+                self.member_names,
+                self.workers,
+                worlds=(1,),
+                split=SPLIT,
+                exclude_holdout_noncoc=False,
+            ),
+        )
         timed(
             "candidates",
             lambda: Candidates(
@@ -162,25 +300,120 @@ class PredictRankerCLI(CLISettings):
                 **sources,
                 members=self.members,
                 member_names=self.member_names,
+                pool_keys=self.pool_keys,
             ).cli_cmd(),
         )
-        timed(
-            "predicted",
-            lambda: predicted_peaks(
-                self.work, self.glacier, self.glacier_batch, self.workers, device
+        if channel_enabled(
+            options.get("library_match", False), "library_match", excluded_channels
+        ):
+            timed(
+                "library_match",
+                lambda: write_library_match(
+                    self.work,
+                    pack_directory(self.work, PACK),
+                    self.bank_peaks,
+                    load_config(config),
+                    device,
+                    extra_peaks_path=self.bank_extra,
+                ),
+            )
+        if channel_enabled(
+            options.get("analogue_match", False), "analogue_match", excluded_channels
+        ):
+            timed(
+                "analogue_match",
+                lambda: write_analogue_match(
+                    self.work,
+                    pack_directory(self.work, PACK),
+                    self.bank_peaks,
+                    load_config(config),
+                    device,
+                    extra_peaks_path=self.bank_extra,
+                ),
+            )
+        if "priors" not in options["exclude"]:
+            timed("priors", lambda: write_set_priors(self.work, self.priors))
+        predictors = {
+            "glacier": lambda: glacier_predictor(
+                ConditionedGlacier.load(self.glacier, device),
+                self.glacier_batch,
+                self.workers,
+                device,
             ),
-        )
-        ranked = {}
+            "iceberg": lambda: iceberg_predictor(
+                Iceberg.load(self.iceberg, device), self.iceberg_batch
+            ),
+        }
+        weights = {"glacier": self.glacier, "iceberg": self.iceberg}
+        for name in forward:
+            timed(
+                "predicted" if name == "glacier" else name,
+                lambda name=name: predicted_peaks(
+                    self.work, name, predictors[name](), weights[name]
+                ),
+            )
+
+    def score_molecules(
+        self,
+        data_root: Path,
+        config: Path,
+        options: dict,
+        depth: int,
+        device: torch.device,
+        timed,
+    ) -> dict[str, list[str]]:
+        ranked: dict[str, RankedList] = {}
         timed(
             "score",
             lambda: ranked.update(
-                ranker_lists(self.work, self.checkpoint, self.tokens, device)
+                ranker_lists(
+                    self.work,
+                    self.checkpoint,
+                    options,
+                    depth,
+                    self.tokens,
+                    device,
+                    self.rerank,
+                )
             ),
         )
+        if self.library_shield:
+            timed(
+                "library_shield",
+                lambda: ranked.update(
+                    apply_library_shield(
+                        data_root,
+                        load_config(config),
+                        ranked,
+                        self.bank_peaks,
+                        device,
+                        extra_peaks_path=self.bank_extra,
+                    )[0]
+                ),
+            )
+        if not self.rerank:
+            return {name: item.smiles for name, item in ranked.items()}
+        reranked: dict[str, list[str]] = {}
+        timed(
+            "rerank",
+            lambda: reranked.update(
+                rerank_iceberg(
+                    self.iceberg,
+                    self.iceberg_batch,
+                    data_root,
+                    config,
+                    ranked,
+                    device,
+                )
+            ),
+        )
+        return reranked
+
+    def write_submission(self, data_root: Path, found: dict[str, list[str]]) -> None:
         molecules = pl.read_parquet(self.work / MOLECULES)["molecule_id"].to_list()
         submission = pl.DataFrame(
             [
-                (name, SEPARATOR.join(ranked.get(name) or [FALLBACK_SMILES]))
+                (name, SEPARATOR.join(found.get(name) or [FALLBACK_SMILES]))
                 for name in molecules
             ],
             schema=["molecule_id", "smiles"],
@@ -191,11 +424,32 @@ class PredictRankerCLI(CLISettings):
         )
         self.output.parent.mkdir(parents=True, exist_ok=True)
         submission.write_csv(self.output)
+
+    def cli_cmd(self) -> None:
+        torch.set_num_threads(self.threads)
+        device = torch.device(self.device if torch.cuda.is_available() else "cpu")
+        data_root = self.data_root or discover_data_root()
+        timings: dict[str, float] = {}
+
+        def timed(name: str, action) -> None:
+            started = time.perf_counter()
+            action()
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            timings[name] = round(time.perf_counter() - started, 1)
+            print(json.dumps({name: timings[name]}), flush=True)
+
+        options, depth, forward = self.validate_inputs()
+        config = written_config(self.joint, self.work)
+        self.build_caches(data_root, config, options, depth, forward, device, timed)
+        found = self.score_molecules(data_root, config, options, depth, device, timed)
+        self.write_submission(data_root, found)
         print(json.dumps({"timings": timings}), flush=True)
 
 
 def written_config(joint: Path, work: Path) -> Path:
-    resolved = yaml.safe_load((joint / CONFIG).read_text())
+    resolved = strip_removed_config(yaml.safe_load((joint / CONFIG).read_text()))
     resolved["paths"]["data_root"] = str(joint.resolve())
     resolved["trainer"]["num_workers"] = 0
     work.mkdir(parents=True, exist_ok=True)
@@ -205,8 +459,6 @@ def written_config(joint: Path, work: Path) -> Path:
 
 
 def build_set(data_root: Path, work: Path, config: Path) -> None:
-    from enveda_casmi.config import load_config
-
     spectra = pl.read_parquet(data_root / "test.parquet")
     features = spectrum_features(spectra)
     grouped = features.group_by("molecule_id", maintain_order=True).agg(
@@ -227,6 +479,7 @@ def build_set(data_root: Path, work: Path, config: Path) -> None:
         coconut=pl.lit(False),
         novel=pl.lit(False),
         nearest=pl.lit(0.0),
+        massspecgym_train=pl.lit(False),
         split=pl.lit(SPLIT),
         exact_copy=pl.lit(False),
     )
@@ -238,7 +491,7 @@ def build_set(data_root: Path, work: Path, config: Path) -> None:
     )
     np.save(work / REFERENCE, np.zeros((size, 2), bool))
     np.save(work / PARTNERS, np.arange(size))
-    molecules, spectra = query_frame(work)
+    _, spectra = query_frame(work)
     for name, array in query_arrays(spectra, load_config(config), size).items():
         np.save(work / name, array)
 
@@ -254,7 +507,24 @@ def link_references(source: Path, work: Path) -> None:
     np.save(folder / OWN_ROWS, np.full((size, CONDITION_CLASSES), -1, np.int32))
 
 
+def rerank_iceberg(
+    path: Path,
+    batch: int,
+    data_root: Path,
+    config: Path,
+    ranked: dict[str, RankedList],
+    device: torch.device,
+) -> dict[str, list[str]]:
+    found, counts = RankerIceberg.load(path, batch, device).reordered(
+        data_root, load_config(config), ranked
+    )
+    print(json.dumps({"rerank": counts}), flush=True)
+    return found
+
+
 def stage_novo(paths: tuple[Path, ...], work: Path) -> None:
+    if not paths:
+        raise ValueError("at least one --novo shard is required")
     frame = pl.concat(
         [
             pl.read_parquet(
@@ -266,15 +536,51 @@ def stage_novo(paths: tuple[Path, ...], work: Path) -> None:
         pl.col("novo_smiles").list.head(GUESSES),
         pl.col("novo_counts").list.head(GUESSES),
     )
+    dups = frame.filter(pl.col("molecule_id").is_duplicated())["molecule_id"].unique()
+    if len(dups):
+        raise ValueError(
+            f"overlapping --novo shards: {len(dups)} duplicate molecule_ids "
+            f"(e.g. {dups.head(5).to_list()})"
+        )
+    expected = set(
+        pl.read_parquet(work / MOLECULES, columns=["molecule_id"])[
+            "molecule_id"
+        ].to_list()
+    )
+    missing = sorted(expected - set(frame["molecule_id"].to_list()))
+    if missing:
+        raise ValueError(
+            f"incomplete --novo shards: {len(missing)} missing molecule_ids "
+            f"(e.g. {missing[:5]})"
+        )
     target = pack_directory(work, PACK)
     target.mkdir(parents=True, exist_ok=True)
     frame.write_parquet(target / novo_file(True, SPLIT))
 
 
+def validate_checkpoint_options(options: dict, priors: Path) -> None:
+    if options.get("analogues") or options.get("own_reference"):
+        raise ValueError(
+            "predict_ranker.py does not support checkpoints with analogues or "
+            "own_reference enabled"
+        )
+    if "priors" not in options["exclude"]:
+        validate_prior_width(
+            prior_width_of(priors),
+            options.get("prior_width", DEFAULT_PRIOR_WIDTH),
+            f"--priors {priors}",
+        )
+
+
+def checkpoint_options(checkpoint: Path) -> dict:
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    return saved["hyper_parameters"]["options"]
+
+
 def predicted_peaks(
-    work: Path, weights: Path, batch: int, workers: int, device: torch.device
+    work: Path, forward: str, predictor, weights: Path | None = None
 ) -> None:
-    table = pl.read_parquet(work / STRUCTURES, columns=["smiles"])
+    table = pl.read_parquet(work / STRUCTURES, columns=["key", "smiles"])
     candidates = [
         pl.read_parquet(
             pack_directory(work, PACK) / candidate_file(world),
@@ -282,28 +588,29 @@ def predicted_peaks(
         )
         for world in range(len(WORLDS))
     ]
-    pairs = wanted_pairs(candidates, np.load(work / CONDITION_SLOTS), table.height)
-    folder = predicted_folder(work)
-    model = ConditionedGlacier.load(weights, device)
-    added = predict_missing(
-        folder,
-        pairs,
-        table["smiles"].to_list(),
-        glacier_predictor(model, batch, workers, device),
-        "glacier",
-    )
-    assemble(folder, table.height)
+    pairs = wanted_pairs(candidates, np.load(work / CONDITION_SLOTS))
+    folder = predicted_folder(work, forward)
+    if weights is not None:
+        check_store(folder, {"model": forward, "weights": str(weights.resolve())})
+    added = predict_missing(folder, table, pairs, predictor, forward)
+    assemble(folder, folder, table["key"])
     print(f"{len(pairs)} pairs wanted, {added} predicted", flush=True)
 
 
 def ranker_lists(
-    work: Path, checkpoint: Path, tokens: int, device: torch.device
-) -> dict[str, list[str]]:
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    options = saved["hyper_parameters"]["options"] | {
+    work: Path,
+    checkpoint: Path,
+    options: dict,
+    depth: int,
+    tokens: int,
+    device: torch.device,
+    vote: bool = False,
+) -> dict[str, RankedList]:
+    options = options | {
         "root": str(work),
         "pack": str(pack_directory(work, PACK)),
         "compile": False,
+        "depth": depth,
     }
     module = RankerModule.load_from_checkpoint(
         checkpoint, map_location="cpu", options=options
@@ -312,10 +619,20 @@ def ranker_lists(
     module.to(device).eval()
     cache = module.cache
     lists = cache.lists[CLASS_TWO]
-    present = cache.eligible(CLASS_TWO, cache.split(SPLIT))
+    split_indices = cache.split(SPLIT)
+    present = cache.eligible(CLASS_TWO, split_indices)
     smiles = cache.structures["smiles"].to_list()
     names = cache.molecules["molecule_id"].to_list()
-    found = {}
+    found = {
+        names[int(index)]: RankedList(
+            [],
+            np.zeros(0, np.float32),
+            np.zeros(0, np.float32) if vote else None,
+            0.0,
+            0.0,
+        )
+        for index in split_indices
+    }
     if not len(present):
         return found
     plan, worlds = evaluation_plan(cache, present, CLASS_TWO, tokens)
@@ -328,13 +645,25 @@ def ranker_lists(
             torch.autocast(device.type, dtype=torch.bfloat16, enabled=half),
         ):
             scores = module.model(batch).float().cpu().numpy()
+            if vote:
+                blind = excluded(
+                    batch | {"drops": batch["drops"].clone()}, ["predicted"]
+                )
+                delta = scores - module.model(blind).float().cpu().numpy()
+        scalars = batch["scalars"].float().cpu().numpy()
         for place, item in enumerate(batch["molecules"].cpu().numpy()):
             span = lists.span(int(item))
             size = span.stop - span.start
-            order = np.argsort(-scores[place, :size], kind="stable")[:GUESSES]
-            found[names[int(item)]] = [
-                smiles[lists.sids[span][index]] for index in order
-            ]
+            row = scores[place, :size]
+            order = np.argsort(-row, kind="stable")[:GUESSES]
+            spectral = scalars[place, :size, 0] > 0
+            found[names[int(item)]] = RankedList(
+                [smiles[lists.sids[span][index]] for index in order],
+                row[order],
+                delta[place, :size][order] if vote else None,
+                float(row.max() + np.log(np.exp(row - row.max()).sum())),
+                float(scalars[place, :size, 1][spectral].max(initial=0.0)),
+            )
     return found
 
 

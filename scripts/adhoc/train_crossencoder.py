@@ -7,20 +7,23 @@ import pytorch_lightning as L
 import torch
 from pydantic import BaseModel, Field
 from pydantic_settings import CliApp, CliSubCommand
-from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.callbacks import Callback, LearningRateMonitor, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger
 from tqdm import tqdm
 
 from enveda_casmi.cli import CLISettings, command, describe
+from enveda_casmi.config import load_config
 from enveda_casmi.crossencoder.batches import TOKEN_BUDGET, ListBatches, evaluation_plan
 from enveda_casmi.crossencoder.store import (
     CLASS_WEIGHTS,
     DEPTH_LISTED,
     GUESSES,
     MATCHED_SHARE,
+    READ_FOLD,
     WORLDS,
     Cache,
     pack_directory,
+    validate_prior_width,
 )
 from enveda_casmi.crossencoder.training import (
     EXCLUDABLE,
@@ -32,16 +35,87 @@ from enveda_casmi.crossencoder.training import (
     loader,
     training_set,
 )
+from enveda_casmi.training.splits import LABELLED_SOURCE, role_table
 
+KEY_BLOCK = 14
 SEED = 20261116
 LEARNING_RATE = 3e-4
 PRIOR_DROP = 0.3
+PATIENCE = 4
+BOARD = "board_like_mrr25"
+
+
+def absolute_step(saved: dict) -> int:
+    return saved["global_step"] + saved["hyper_parameters"]["options"].get(
+        "start_step", 0
+    )
+
+
+class EpochReads(Callback):
+    def __init__(
+        self, folder: Path, per_epoch: int, floor: int, start: int, earlier: Path | None
+    ):
+        self.folder = folder
+        self.per_epoch = per_epoch
+        self.floor = floor
+        self.start = start
+        self.history = []
+        if earlier is not None and earlier.exists():
+            for line in earlier.read_text().splitlines():
+                item = json.loads(line)
+                if item["step"] <= start:
+                    self.history.append(item[BOARD])
+                    with (folder / "reads.jsonl").open("a") as handle:
+                        handle.write(line + "\n")
+
+    def on_validation_end(self, trainer, module) -> None:
+        if trainer.sanity_checking or trainer.global_step == 0:
+            return
+        step = self.start + trainer.global_step
+        epoch = round(step / self.per_epoch)
+        value = float(trainer.callback_metrics[BOARD])
+        trainer.save_checkpoint(self.folder / "checkpoints" / f"epoch-{epoch}.ckpt")
+        self.history.append(value)
+        line = {"epoch": epoch, "step": step, BOARD: value}
+        with (self.folder / "reads.jsonl").open("a") as handle:
+            handle.write(json.dumps(line) + "\n")
+        print(json.dumps(line), flush=True)
+        best = max(self.history)
+        if (
+            epoch >= self.floor
+            and len(self.history) > PATIENCE
+            and all(item < best for item in self.history[-PATIENCE:])
+        ):
+            print(json.dumps({"stop": epoch, "best": best}), flush=True)
+            trainer.should_stop = True
+
+
+class EpochSave(Callback):
+    def __init__(self, folder: Path, per_epoch: int, start: int):
+        self.folder = folder
+        self.per_epoch = max(per_epoch, 1)
+        self.start = start
+        self.saved = set()
+
+    def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx) -> None:
+        step = self.start + trainer.global_step
+        if step > 0 and step % self.per_epoch == 0:
+            epoch = step // self.per_epoch
+            if epoch not in self.saved:
+                self.saved.add(epoch)
+                trainer.save_checkpoint(
+                    self.folder / "checkpoints" / f"epoch-{epoch}.ckpt"
+                )
 
 
 class Fit(BaseModel):
     model_config = describe(
-        "Trains the one-model ranker listwise (Lightning, bf16, fused AdamW, warm-up "
-        "then cosine). Every list draws its world first (class 1 : 2 : 3 = .17 : .45 : "
+        "Trains the one-model ranker listwise (Lightning, bf16, fused AdamW, a linear "
+        "warm-up over 3% of an epoch, then the constant rate; validation, the board-like "
+        "read (board_like_mrr25) and a full checkpoint checkpoints/epoch-<n>.ckpt every "
+        "epoch, stopping once four reads in a row fall below the best (not before --min-epochs); --cooldown-from "
+        "branches a linear decay to zero over --cooldown-epochs from a saved epoch "
+        "checkpoint on the same batch plan). Every list draws its world first (class 1 : 2 : 3 = .17 : .45 : "
         ".38) and then a molecule that can train in it, with the realised shares "
         "logged each epoch; the list is the truth, its 31 nearest candidates by base "
         "score, every spectral and de novo candidate and a random fill to 64 (the "
@@ -52,7 +126,7 @@ class Fit(BaseModel):
         "30 percent, priors dropped to the unknown vector at --prior-drop, optional "
         "calibrated bit noise. A family named in --exclude is not loaded or built at all, "
         "in training, validation and scoring. The training loss is logged during "
-        "training; validation runs once after the last epoch on the held-out molecules "
+        "training; validation runs once after the last epoch on the --read-fold molecules "
         "of the three worlds (class 2 also with rolled queries, whose list scalars are "
         "zeroed), and that is the read; the last checkpoint is the model. Writes "
         "metrics/, checkpoints/ and options.json"
@@ -61,7 +135,28 @@ class Fit(BaseModel):
     root: Path = Field(description="Set directory with the caches")
     pack: str = Field(description="Joint pack name")
     output: Path = Field(description="Run folder to write")
-    epochs: int = Field(default=4, description="Passes over the training molecules")
+    read_fold: int = Field(
+        default=READ_FOLD,
+        description="Inner fold read after the last epoch; the other folds train "
+        "(the extra set's molecules of this fold are left out too)",
+    )
+    epochs: int = Field(
+        default=4, description="Passes over the training molecules, at most"
+    )
+    min_epochs: int = Field(
+        default=1, description="No stop by the read rule before this epoch"
+    )
+    resume: Path | None = Field(
+        default=None,
+        description="Epoch checkpoint of a constant run to continue at the constant rate "
+        "(weights, Adam state, the same batch plan and the run's earlier reads)",
+    )
+    cooldown_from: Path | None = Field(
+        default=None, description="Epoch checkpoint of a constant run to cool down from"
+    )
+    cooldown_epochs: float = Field(
+        default=0.1, description="Length of the linear decay to zero, in epochs"
+    )
     depth: int = Field(
         default=DEPTH_LISTED,
         description="Fingerprint-cut depth read from the pack's lists (100, 200 or 250)",
@@ -89,10 +184,10 @@ class Fit(BaseModel):
     )
     extra_root: Path | None = Field(
         default=None,
-        description="Set directory of class-2-world truths (build_crossencoder_sets.py "
-        "external --source multiplex, run through the shared stages) whose lists join "
-        "the training: a share of each epoch's class-2 draws, priors off, and same-formula "
-        "candidates at Tanimoto .8 or more to the label left out of the softmax",
+        description="Set directory of class-2-world truths (build_crossencoder_lists.py "
+        "multiplex, run through the shared stages) whose lists join "
+        "the training: a share of each epoch's class-2 draws, priors off, every "
+        "candidate in the hard list and the softmax as in the main set",
     )
     extra_pack: str | None = Field(
         default=None, description="Joint pack name of the extra set (default: --pack)"
@@ -100,7 +195,7 @@ class Fit(BaseModel):
     extra_share: float = Field(
         default=0.25,
         description="With --extra-root, the share of each epoch's class-2 draws taken "
-        "from the extra set, replacing the same number of tier-A class-2 draws",
+        "from the extra set, replacing the same number of main-set class-2 draws",
     )
     compile: bool = Field(default=False, description="torch.compile the training step")
     workers: int = Field(default=6, description="Loader processes")
@@ -108,11 +203,6 @@ class Fit(BaseModel):
     reader_loss: bool = Field(
         default=False,
         description="Add a listwise loss on the reader logit alone (arm B)",
-    )
-    prior_tower: bool = Field(
-        default=False,
-        description="Priors leave the stream for an additive zero-initialised head; "
-        "the bank flag joins the scalar token (arm G)",
     )
     spectral_margin: bool = Field(
         default=False,
@@ -188,7 +278,18 @@ class Fit(BaseModel):
         description="A labelled candidate shows measured peaks in place of GLACIER's "
         "prediction where it has a spectrum of the condition's adduct (the set's "
         "`references` stage; the class-1 truth reads its rows outside banned.npz), "
-        "with a third energy id and the spectrum's own instrument",
+        "with a third energy id and the spectrum's own instrument; ICEBERG's block "
+        "stays predicted (needs glacier in --forward-models); with the predicted "
+        "family excluded, candidates carry only their measured blocks and no forward "
+        "model's peaks",
+    )
+    reference_match: bool = Field(
+        default=False,
+        description="Two candidate scalars from the measured blocks --reference-peaks "
+        "shows: the best and the mean over conditions of the square-root-intensity "
+        "cosine between the query's match peaks of the condition and the measured "
+        "peaks (MATCH_TOLERANCE), 0 without a block and when the predicted family "
+        "drops (needs --reference-peaks)",
     )
     forward_models: tuple[str, ...] = Field(
         default=("glacier",),
@@ -197,10 +298,129 @@ class Fit(BaseModel):
         "(iceberg) stores, as a JSON list; more than one, or ICEBERG alone, adds a "
         "learned source embedding",
     )
+    drop_seen_w0: bool = Field(
+        default=False,
+        description="Leave molecules in MassSpecGym's training fold (massspecgym_train, "
+        "seen by the released forward-model weights) out of the class-1 training pool, "
+        "so class-1 lists keep their real forward-model peaks; the class weights still "
+        "give class 1 its share, drawn from the remaining molecules",
+    )
+    mask_seen_share: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description="With --mask-seen-forward, the share of massspecgym_train molecules "
+        "masked (a fixed subset drawn with --seed); the rest keep their forward-model "
+        "peaks",
+    )
+    mask_seen_forward: bool = Field(
+        default=False,
+        description="In training lists only, hide the forward-model predicted peaks "
+        "(every model in --forward-models) of all candidates of a list whose "
+        "molecule is in MassSpecGym's training fold (massspecgym_train, seen by the "
+        "released forward-model weights; class 1 only), as an absent condition; "
+        "measured reference blocks stay",
+    )
+    match_statistics: bool = Field(
+        default=False,
+        description="Forward-peak match statistics per candidate and condition (spectral "
+        "entropy similarity, sqrt-cosine and the share of query intensity explained, as "
+        "the mean and the maximum over conditions, into the scalar token) and per "
+        "predicted peak (continuous m/z error to the nearest query peak, signed height "
+        "difference when matched, into the match features)",
+    )
+    energy_bands: bool = Field(
+        default=False,
+        description="Match the 20 eV predicted peaks against the condition's query peaks "
+        "at 30 eV or less and the 40 eV ones against those above (spectra without an "
+        "energy in both; match_band_mz.npy and match_band_height.npy of the set)",
+    )
+    library_match: bool = Field(
+        default=False,
+        description="Direct raw peak-to-peak spectral entropy match scalars per labelled "
+        "candidate across all allowed bank spectra (direct, same-adduct, shifted, "
+        "query mean, matched peaks, exactness and list gap; needs the pack's "
+        "`library-match` stage)",
+    )
+    analogue_match: bool = Field(
+        default=False,
+        description="Strictly cross-mass (0.05..200 Da) library analogue propagation "
+        "scalars per candidate over top-80 bank analogues (foreign sim^3/6/1*Tan, "
+        "weighted/best/top1 Tan, 24-edit biochemical mass-shift ap3/sim, and list "
+        "gaps/rr; needs the pack's `analogue-match` stage)",
+    )
+    derivatives: bool = Field(
+        default=False,
+        description="1-step biosynthetic derivative candidate channel (deriv flag, "
+        "reciprocal rank, parent cosine; needs candidates built after the pack's "
+        "`derivatives` stage)",
+    )
+    forward_drop: float = Field(
+        default=0.0,
+        description="In training lists only, hide every forward model's predicted peaks "
+        "of a list with this probability, drawn anew each time the list is batched "
+        "(beside --mask-seen-forward, so a missing block does not mark MassSpecGym "
+        "molecules)",
+    )
     dropped_libraries: tuple[str, ...] = Field(
         default=(),
         description="Libraries whose molecules leave the class-2 and class-3 training "
         "worlds (class 1 keeps them), as a JSON list",
+    )
+    e180_weight: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Relative sampling weight for enveda-180 molecules in class-2 and "
+        "class-3 training (1.0 = unweighted; <1.0 downweights synthetics vs natural products)",
+    )
+    np_weight: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Relative sampling weight for COCONUT natural-product molecules in "
+        "class-2 and class-3 training (1.0 = unweighted)",
+    )
+    decoupled_priors: bool = Field(
+        default=False,
+        description="Remove priors from scalar_tokens and add a small post-Reader "
+        "MLP prior_head(priors) directly to the output logits",
+    )
+    prior_width: int | None = Field(
+        default=None,
+        gt=0,
+        description="Number of leading prior columns fed to the ranker (defaults to "
+        "the cache's full prior_width; set 16 to drop v3 priors on a v3 cache)",
+    )
+    cosine: bool = Field(
+        default=False,
+        description="Cosine LR decay to zero over --epochs after 3% warmup (sub 53 schedule)",
+    )
+    extra_novo_blind: bool = Field(
+        default=False,
+        description="With --extra-root, the extra set's lists carry no de novo "
+        "scalars (in_novo, novo_share, novo_reciprocal zeroed), as their priors are "
+        "dropped, so its surer de novo draws do not teach the ranker to promote the "
+        "de novo leader",
+    )
+    exclude_keys: Path | None = Field(
+        default=None,
+        description="Parquet with ik14 column whose molecules are excluded from training, "
+        "with every labelled structure whose metric or raw key blocks match it",
+    )
+    config: Path = Field(
+        default=Path("configs/baseline.yaml"),
+        description="Experiment YAML file (role table for --exclude-keys)",
+    )
+    add_root: Path | None = Field(
+        default=None,
+        description="Additional full-citizen OOF set directory joined with priors on across all trainable worlds",
+    )
+    add_pack: str | None = Field(
+        default=None,
+        description="Pack name of --add-root (default: --pack)",
+    )
+    skip_val: bool = Field(
+        default=False,
+        description="Skip internal fold-0 validation (limit_val_batches=0) and save epoch checkpoints for external OOD selection",
     )
 
     def cli_cmd(self) -> None:
@@ -212,8 +432,35 @@ class Fit(BaseModel):
             raise ValueError("--own-reference cannot combine with --analogues")
         if self.own_reference and self.extra_root is not None:
             raise ValueError("--own-reference cannot combine with --extra-root")
-        if self.prior_tower and self.extra_root is not None:
-            raise ValueError("--prior-tower cannot combine with --extra-root")
+        if self.reference_match and not self.reference_peaks:
+            raise ValueError("--reference-match needs --reference-peaks")
+        if self.extra_novo_blind and self.extra_root is None:
+            raise ValueError("--extra-novo-blind needs --extra-root")
+        if self.mask_seen_forward and "predicted" in self.exclude:
+            raise ValueError("--mask-seen-forward needs predicted peaks")
+        if self.mask_seen_forward and self.extra_root is not None:
+            raise ValueError("--mask-seen-forward cannot combine with --extra-root")
+        if self.drop_seen_w0 and self.extra_root is not None:
+            raise ValueError("--drop-seen-w0 cannot combine with --extra-root")
+        if self.energy_bands and self.extra_root is not None:
+            raise ValueError("--energy-bands cannot combine with --extra-root")
+        if self.forward_drop > 0 and self.extra_root is not None:
+            raise ValueError("--forward-drop cannot combine with --extra-root")
+        if self.forward_drop > 0 and "predicted" in self.exclude:
+            raise ValueError("--forward-drop needs predicted peaks")
+        unknown = [name for name in self.exclude if name not in EXCLUDABLE]
+        if unknown:
+            raise ValueError(f"unknown --exclude entries: {', '.join(unknown)}")
+        if self.library_match and "library_match" in self.exclude:
+            raise ValueError(
+                "--library-match cannot combine with --exclude library_match"
+            )
+        if self.analogue_match and "analogue_match" in self.exclude:
+            raise ValueError(
+                "--analogue-match cannot combine with --exclude analogue_match"
+            )
+        if self.derivatives and "derivatives" in self.exclude:
+            raise ValueError("--derivatives cannot combine with --exclude derivatives")
         self.output.mkdir(parents=True, exist_ok=False)
         pack = pack_directory(self.root, self.pack)
         exclude = tuple(self.exclude)
@@ -227,7 +474,15 @@ class Fit(BaseModel):
             self.own_reference,
             self.reference_peaks,
             tuple(self.forward_models),
+            self.energy_bands,
+            self.library_match,
+            self.analogue_match,
+            self.derivatives,
         )
+        prior_width = (
+            cache.prior_width if self.prior_width is None else self.prior_width
+        )
+        validate_prior_width(cache.prior_width, prior_width, str(self.root))
         extra = None
         if self.extra_root is not None:
             extra = Cache(
@@ -235,8 +490,72 @@ class Fit(BaseModel):
                 pack_directory(self.extra_root, self.extra_pack or self.pack),
                 self.depth,
                 exclude,
+                margin=self.spectral_margin,
+                reference_peaks=self.reference_peaks,
                 forward_models=tuple(self.forward_models),
+                energy_bands=self.energy_bands,
+                library_match=self.library_match,
+                analogue_match=self.analogue_match,
+                derivatives=self.derivatives,
             )
+            if extra.prior_width != cache.prior_width:
+                raise ValueError(
+                    f"extra prior_width {extra.prior_width} differs from main prior_width {cache.prior_width}"
+                )
+        added = None
+        if self.add_root is not None:
+            if self.extra_root is not None:
+                raise ValueError("--add-root cannot combine with --extra-root")
+            added = Cache(
+                self.add_root,
+                pack_directory(self.add_root, self.add_pack or self.pack),
+                self.depth,
+                exclude,
+                self.analogues,
+                self.spectral_margin,
+                self.own_reference,
+                reference_peaks=self.reference_peaks,
+                forward_models=tuple(self.forward_models),
+                energy_bands=self.energy_bands,
+                library_match=self.library_match,
+                analogue_match=self.analogue_match,
+                derivatives=self.derivatives,
+            )
+            validate_prior_width(added.prior_width, prior_width, str(self.add_root))
+        excluded_keys = None
+        if self.exclude_keys is not None:
+            listed = pl.read_parquet(self.exclude_keys, columns=["ik14"])["ik14"]
+            blocks = (
+                role_table(load_config(self.config))
+                .filter(pl.col("source") == LABELLED_SOURCE)
+                .select(
+                    metric=pl.col("metric_key").str.slice(0, KEY_BLOCK),
+                    block=pl.concat_list(
+                        pl.col("metric_key").str.slice(0, KEY_BLOCK),
+                        pl.col("raw_keys").list.eval(
+                            pl.element().str.slice(0, KEY_BLOCK)
+                        ),
+                    ),
+                )
+                .explode("block")
+            )
+            excluded_keys = set(listed.to_list()) | set(
+                blocks.filter(pl.col("block").is_in(listed.implode()))["metric"]
+                .drop_nulls()
+                .to_list()
+            )
+        masked = None
+        if self.mask_seen_forward:
+            masked = cache.molecules["massspecgym_train"].to_numpy()
+            if self.mask_seen_share < 1.0:
+                draw = np.random.default_rng(self.seed).random(len(masked))
+                masked = masked & (draw < self.mask_seen_share)
+        added_masked = None
+        if masked is not None and added is not None:
+            added_masked = added.molecules["massspecgym_train"].to_numpy()
+            if self.mask_seen_share < 1.0:
+                draw = np.random.default_rng(self.seed + 1).random(len(added_masked))
+                added_masked = added_masked & (draw < self.mask_seen_share)
         train, shares = training_set(
             cache,
             self.tokens,
@@ -244,17 +563,92 @@ class Fit(BaseModel):
             self.seed,
             self.prior_drop,
             not self.whole_lists,
+            self.read_fold,
             tuple(self.dropped_libraries),
             extra,
             self.extra_share,
             tuple(self.class_weights),
+            self.extra_novo_blind,
+            masked,
+            self.forward_drop,
+            self.e180_weight,
+            self.np_weight,
+            excluded_keys,
+            added,
+            self.drop_seen_w0,
+            added_masked,
         )
+        masked_share = None
+        if masked is not None:
+            main = getattr(train, "parts", [train])[0]
+            masked_share = float(masked[np.concatenate(main.molecules)].mean())
+            print(f"masked training lists: {masked_share:.3f}", flush=True)
         steps = len(train)
+        per_epoch = steps // self.epochs
+        start = 0
+        cooldown = None
+        if self.resume is not None and self.cooldown_from is not None:
+            raise ValueError("--resume and --cooldown-from exclude each other")
+        if self.resume is not None:
+            saved = torch.load(self.resume, map_location="cpu", weights_only=False)
+            start = absolute_step(saved)
+            train = torch.utils.data.Subset(train, range(start, steps))
+            steps -= start
+        if self.cooldown_from is not None:
+            if self.cooldown_epochs <= 0:
+                raise ValueError("--cooldown-epochs must be positive")
+            saved = torch.load(
+                self.cooldown_from, map_location="cpu", weights_only=False
+            )
+            start = absolute_step(saved)
+            cooldown = max(1, round(self.cooldown_epochs * per_epoch))
+            needed = max(
+                self.epochs + 1,
+                int(np.ceil((start + cooldown) / max(per_epoch, 1))),
+            )
+            while len(train) < start + cooldown:
+                previous = len(train)
+                train, shares = training_set(
+                    cache,
+                    self.tokens,
+                    needed,
+                    self.seed,
+                    self.prior_drop,
+                    not self.whole_lists,
+                    self.read_fold,
+                    tuple(self.dropped_libraries),
+                    extra,
+                    self.extra_share,
+                    tuple(self.class_weights),
+                    self.extra_novo_blind,
+                    masked,
+                    self.forward_drop,
+                    self.e180_weight,
+                    self.np_weight,
+                    excluded_keys,
+                    added,
+                    self.drop_seen_w0,
+                    added_masked,
+                )
+                if len(train) <= previous:
+                    raise ValueError(
+                        f"training plan has {len(train)} batches; need {start + cooldown}"
+                    )
+                needed += 1
+            train = torch.utils.data.Subset(train, range(start, start + cooldown))
+            steps = cooldown
         options = {
             "root": str(self.root),
             "pack": str(pack),
             "depth": self.depth,
+            "read_fold": self.read_fold,
             "steps": steps,
+            "steps_per_epoch": per_epoch,
+            "cooldown_from": None if cooldown is None else str(self.cooldown_from),
+            "resume_from": None if self.resume is None else str(self.resume),
+            "cooldown_steps": cooldown,
+            "start_step": start,
+            "min_epochs": self.min_epochs,
             "learning_rate": self.learning_rate,
             "prior_drop": self.prior_drop,
             "matched_share": MATCHED_SHARE,
@@ -267,7 +661,6 @@ class Fit(BaseModel):
             "seed": self.seed,
             "dropped_libraries": list(self.dropped_libraries),
             "reader_loss": self.reader_loss,
-            "prior_tower": self.prior_tower,
             "peak_frequency": self.peak_frequency,
             "spectral_margin": self.spectral_margin,
             "discriminative_bits": self.discriminative_bits,
@@ -281,10 +674,32 @@ class Fit(BaseModel):
             "analogues": self.analogues,
             "own_reference": self.own_reference,
             "reference_peaks": self.reference_peaks,
+            "reference_match": self.reference_match,
             "forward_models": list(self.forward_models),
             "extra_root": None if extra is None else str(self.extra_root),
             "extra_pack": None if extra is None else str(extra.pack),
             "extra_share": None if extra is None else self.extra_share,
+            "extra_novo_blind": self.extra_novo_blind,
+            "add_root": None if added is None else str(self.add_root),
+            "add_pack": None if added is None else str(added.pack),
+            "exclude_keys": None
+            if self.exclude_keys is None
+            else str(self.exclude_keys),
+            "mask_seen_forward": self.mask_seen_forward,
+            "drop_seen_w0": self.drop_seen_w0,
+            "mask_seen_share": self.mask_seen_share,
+            "forward_drop": self.forward_drop,
+            "match_statistics": self.match_statistics,
+            "energy_bands": self.energy_bands,
+            "library_match": self.library_match,
+            "analogue_match": self.analogue_match,
+            "derivatives": self.derivatives,
+            "e180_weight": self.e180_weight,
+            "np_weight": self.np_weight,
+            "decoupled_priors": self.decoupled_priors,
+            "prior_width": prior_width,
+            "cosine": self.cosine,
+            "masked_share": masked_share,
         }
         (self.output / "options.json").write_text(json.dumps(options, indent=2))
         checkpoints = ModelCheckpoint(
@@ -295,28 +710,52 @@ class Fit(BaseModel):
             save_top_k=0,
             save_last=True,
         )
+        no_val = self.skip_val or self.read_fold < 0
+        (self.output / "checkpoints").mkdir(exist_ok=True)
+        callbacks = [checkpoints, LearningRateMonitor("step")]
+        if not cooldown:
+            callbacks.append(
+                EpochSave(self.output, per_epoch, start)
+                if no_val
+                else EpochReads(
+                    self.output,
+                    per_epoch,
+                    self.min_epochs,
+                    start,
+                    None
+                    if self.resume is None
+                    else self.resume.parent.parent / "reads.jsonl",
+                )
+            )
         trainer = L.Trainer(
             accelerator="gpu",
             devices=1,
             precision="bf16-mixed",
             max_steps=steps,
             max_epochs=1,
+            val_check_interval=steps if cooldown else min(per_epoch, max(steps, 1)),
+            limit_val_batches=0 if no_val else 1.0,
             gradient_clip_val=1.0,
             logger=CSVLogger(self.output, name="metrics", version=""),
-            callbacks=[checkpoints, LearningRateMonitor("step")],
+            callbacks=callbacks,
             log_every_n_steps=100,
             enable_model_summary=False,
             num_sanity_val_steps=0,
         )
         module = RankerModule(options, cache)
-        trainer.fit(
-            module,
-            loader(train, self.workers),
-            [
+        if start:
+            module.load_state_dict(saved["state_dict"])
+        val_loaders = (
+            None
+            if no_val
+            else [
                 loader(item, max(self.workers // 2, 1))
-                for item in evaluation_sets(cache, self.tokens, self.seed)
-            ],
+                for item in evaluation_sets(
+                    cache, self.tokens, self.seed, self.read_fold
+                )
+            ]
         )
+        trainer.fit(module, loader(train, self.workers), val_loaders)
 
 
 class Score(BaseModel):
@@ -329,7 +768,10 @@ class Score(BaseModel):
     root: Path = Field(description="Set directory with the caches")
     pack: str = Field(description="Joint pack name")
     checkpoint: Path = Field(description="Lightning checkpoint")
-    split: str = Field(description="Molecule split: heldout, train or validation")
+    split: str = Field(description="Molecule split: heldout or an external set's")
+    fold: int | None = Field(
+        default=None, description="Inner fold of the split to score (default: all)"
+    )
     depth: int | None = Field(
         default=None, description="Fingerprint-cut depth (default: the run's)"
     )
@@ -342,11 +784,11 @@ class Score(BaseModel):
         default=TOKEN_BUDGET, description="Padded stream tokens a batch"
     )
     workers: int = Field(default=4, description="Loader processes")
-    prior_scale: float = Field(
-        default=1.0, description="Scale of the prior head's term (prior-tower runs)"
-    )
 
     def cli_cmd(self) -> None:
+        unknown = [name for name in self.drop if name not in EXCLUDABLE]
+        if unknown:
+            raise ValueError(f"unknown --drop entries: {', '.join(unknown)}")
         device = torch.device("cuda")
         saved = torch.load(self.checkpoint, map_location="cpu", weights_only=False)
         options = saved["hyper_parameters"]["options"] | {
@@ -360,10 +802,18 @@ class Score(BaseModel):
             self.checkpoint, map_location="cpu", options=options
         )
         module.setup("test")
-        module.model.prior_scale = self.prior_scale
         module.to(device).eval()
         cache = module.cache
+        if (
+            "priors" not in options["exclude"]
+            and cache.prior_width < module.model.prior_width
+        ):
+            raise ValueError(
+                f"cache prior_width {cache.prior_width} is smaller than checkpoint prior_width {module.model.prior_width}"
+            )
         members = cache.split(self.split)
+        if self.fold is not None:
+            members = np.intersect1d(members, cache.fold(self.fold))
         parts = []
         for world in range(len(WORLDS)):
             lists = cache.lists[world]

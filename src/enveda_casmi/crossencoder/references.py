@@ -20,7 +20,7 @@ from enveda_casmi.crossencoder.store import (
     REFERENCE_MZ,
     REFERENCE_SPECTRA,
 )
-from enveda_casmi.data.spectra import ADDUCTS
+from enveda_casmi.data.spectra import ADDUCTS, mass_corrections
 from enveda_casmi.glacier.training import INSTRUMENT_IDS, instrument_class
 from enveda_casmi.training.lightning import labelled_spectra
 
@@ -29,8 +29,8 @@ GLACIER_INDEX = {name: index for index, name in enumerate(GLACIER_ADDUCTS)}
 
 
 def bank_spectra(config, owners: np.ndarray) -> pl.DataFrame:
-    rows = labelled_spectra(config).select(
-        "row", "structure", "count", "adduct_id", "timstof"
+    rows = mass_corrections(labelled_spectra(config)).select(
+        "row", "structure", "count", "adduct_id", "timstof", "peak_shift"
     )
     rows = rows.filter(pl.Series((owners >= 0)[rows["row"].to_numpy()]))
     rows = rows.filter(pl.col("count") > 0)
@@ -43,6 +43,7 @@ def bank_spectra(config, owners: np.ndarray) -> pl.DataFrame:
         pl.col("row").cast(pl.Int64),
         pl.col("structure").cast(pl.Int64),
         pl.col("count").cast(pl.Int64),
+        "peak_shift",
         adduct=pl.col("adduct_id")
         .cast(pl.Int64)
         .replace_strict(mapping, default=-1, return_dtype=pl.Int64),
@@ -86,12 +87,13 @@ def block_arrays(
     block = ordered["block"].to_numpy()
     place = ordered["place"].to_numpy()
     own = ordered["spectrum_instrument"].to_numpy()
+    shifts = ordered["peak_shift"].to_numpy().astype(np.float32)
     for start in tqdm(range(0, len(rows), READ_CHUNK), desc="reference spectra"):
         part = slice(start, start + READ_CHUNK)
         peaks = np.asarray(mzs[rows[part], :PREDICTED_EACH])
         tops = np.asarray(intensities[rows[part], :PREDICTED_EACH]).astype(np.float64)
         tops = tops / np.maximum(tops.max(axis=1, keepdims=True), 1e-12)
-        peaks = np.where(tops > 0, peaks, 0.0)
+        peaks = np.where(tops > 0, peaks + shifts[part, None], 0.0)
         columns = place[part, None] * PREDICTED_EACH + np.arange(PREDICTED_EACH)
         mz[block[part, None], columns] = peaks
         height[block[part, None], columns] = tops
@@ -158,7 +160,7 @@ def build_store(
     )
     picked_shared = chosen_spectra(shared, bank)
     picked_own = chosen_spectra(own, bank, lost)
-    columns = ["block", "row", "place", "spectrum_instrument"]
+    columns = ["block", "row", "place", "spectrum_instrument", "peak_shift"]
     chosen = pl.concat([picked_shared.select(columns), picked_own.select(columns)])
     total = start + own.height
     instruments = np.concatenate(

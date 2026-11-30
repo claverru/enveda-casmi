@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn.attention.varlen import varlen_attn
 
 HALF = (torch.float16, torch.bfloat16)
+GATE_INIT = 1e-5
 
 
 def fused_kernels(device: torch.device) -> bool:
@@ -53,21 +54,13 @@ def self_attention(
     attention: nn.MultiheadAttention,
     tokens: torch.Tensor,
     padding: torch.Tensor | None,
+    norms: tuple[nn.Module, nn.Module] | None = None,
 ) -> torch.Tensor:
     projected = F.linear(tokens, attention.in_proj_weight, attention.in_proj_bias)
-    return attend(attention, *heads_of(projected, 3, attention.num_heads), padding)
-
-
-def cross_attention(
-    attention: nn.MultiheadAttention,
-    tokens: torch.Tensor,
-    memory: torch.Tensor,
-    padding: torch.Tensor,
-) -> torch.Tensor:
-    dim, heads = attention.embed_dim, attention.num_heads
-    weight, bias = attention.in_proj_weight, attention.in_proj_bias
-    queries = projected_heads(tokens, weight[:dim], bias[:dim], heads)
-    keys, values = heads_of(F.linear(memory, weight[dim:], bias[dim:]), 2, heads)
+    queries, keys, values = heads_of(projected, 3, attention.num_heads)
+    if norms is not None:
+        queries = norms[0](queries).to(values.dtype)
+        keys = norms[1](keys).to(values.dtype)
     return attend(attention, queries, keys, values, padding)
 
 
@@ -76,26 +69,14 @@ def feed_forward(layer: nn.Module, tokens: torch.Tensor) -> torch.Tensor:
 
 
 def encoder_layer(
-    layer: nn.TransformerEncoderLayer, tokens: torch.Tensor, padding: torch.Tensor
+    layer: nn.TransformerEncoderLayer,
+    tokens: torch.Tensor,
+    padding: torch.Tensor,
+    norms: tuple[nn.Module, nn.Module] | None = None,
 ) -> torch.Tensor:
-    mixed = self_attention(layer.self_attn, layer.norm1(tokens), padding)
+    mixed = self_attention(layer.self_attn, layer.norm1(tokens), padding, norms)
     tokens = tokens + layer.dropout1(mixed)
     return tokens + layer.dropout2(feed_forward(layer, layer.norm2(tokens)))
-
-
-def decoder_layer(
-    layer: nn.TransformerDecoderLayer,
-    tokens: torch.Tensor,
-    memory: torch.Tensor,
-    padding: torch.Tensor,
-) -> torch.Tensor:
-    mixed = self_attention(layer.self_attn, layer.norm1(tokens), None)
-    tokens = tokens + layer.dropout1(mixed)
-    crossed = cross_attention(
-        layer.multihead_attn, layer.norm2(tokens), memory, padding
-    )
-    tokens = tokens + layer.dropout2(crossed)
-    return tokens + layer.dropout3(feed_forward(layer, layer.norm3(tokens)))
 
 
 @dataclass(frozen=True)
@@ -124,15 +105,42 @@ class PackedLayout:
         )
 
 
+class DepthMixer(nn.Module):
+    def __init__(self, depth: int, dim: int, latest: bool):
+        super().__init__()
+        weights = torch.ones(depth, dim)
+        if latest:
+            weights[:-1] = 0.0
+        self.weights = nn.Parameter(weights)
+        self.gate = nn.Parameter(torch.randn(dim) * GATE_INIT)
+
+    def forward(self, stack: list[torch.Tensor]) -> torch.Tensor:
+        layers = torch.stack(stack)
+        shape = (len(stack), *([1] * (layers.dim() - 2)), layers.shape[-1])
+        gate = F.relu((layers * self.gate.to(layers.dtype)).sum(-1, keepdim=True))
+        return (layers * (self.weights.view(shape).to(layers.dtype) + gate)).sum(0)
+
+
 def packed_attention(
     attention: nn.MultiheadAttention,
-    tokens: torch.Tensor,
+    tokens: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     layout: PackedLayout,
     norms: tuple[nn.Module, nn.Module],
 ) -> torch.Tensor:
-    total, dim = tokens.shape
-    projected = F.linear(tokens, attention.in_proj_weight, attention.in_proj_bias)
-    queries, keys, values = projected.view(total, 3, attention.num_heads, -1).unbind(1)
+    if isinstance(tokens, tuple):
+        weights = attention.in_proj_weight.chunk(3)
+        biases = attention.in_proj_bias.chunk(3)
+        total, dim = tokens[0].shape
+        queries, keys, values = (
+            F.linear(part, weight, bias).view(total, attention.num_heads, -1)
+            for part, weight, bias in zip(tokens, weights, biases, strict=True)
+        )
+    else:
+        total, dim = tokens.shape
+        projected = F.linear(tokens, attention.in_proj_weight, attention.in_proj_bias)
+        queries, keys, values = projected.view(
+            total, 3, attention.num_heads, -1
+        ).unbind(1)
     parts = (
         norms[0](queries).to(values.dtype),
         norms[1](keys).to(values.dtype),
@@ -140,7 +148,7 @@ def packed_attention(
     )
     drop = attention.dropout if attention.training else 0.0
     width = layout.valid.shape[1]
-    if parts[0].dtype in HALF and not drop and fused_kernels(tokens.device):
+    if parts[0].dtype in HALF and not drop and fused_kernels(values.device):
         mixed = varlen_attn(*parts, layout.starts, layout.starts, width, width)
     else:
         padded = [layout.unpack(part).transpose(1, 2) for part in parts]
@@ -156,7 +164,13 @@ def packed_layer(
     tokens: torch.Tensor,
     layout: PackedLayout,
     norms: tuple[nn.Module, nn.Module],
+    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    mixed = packed_attention(layer.self_attn, layer.norm1(tokens), layout, norms)
+    attended = (
+        layer.norm1(tokens)
+        if inputs is None
+        else tuple(layer.norm1(part) for part in inputs)
+    )
+    mixed = packed_attention(layer.self_attn, attended, layout, norms)
     tokens = tokens + layer.dropout1(mixed)
     return tokens + layer.dropout2(feed_forward(layer, layer.norm2(tokens)))

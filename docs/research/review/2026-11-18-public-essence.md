@@ -55,7 +55,7 @@ fit that excludes what simulation cannot identify, board-set weights, and a froz
 
 **Ours.** One learned fingerprint (encoder bits, kNN prior, MIST, fused) decides the pool cut from about 2,400
 to 100, the base score, the de novo conditioning, most scorer inputs and the union [local,
-[one-model ranker](../../ongoing/one-model-ranker.md#what-it-replaces)]. Its failures follow distance from the
+[one-model ranker](../encoder/one-model-ranker-design.md#what-it-replaces)]. Its failures follow distance from the
 library, not isomer closeness [local, [ranker ideas](2026-11-17-ranker-ideas.md#diagnosis)]. When it
 misreads, every stage inherits the misreading and none can dissent. "One encoder" is our rule; theirs is the
 opposite.
@@ -151,7 +151,7 @@ board gains did come from new models, so this limits losses and does not replace
 ## The one-model ranker
 
 It is a model change, the kind that transfers, and "the board decides, one change" is right. Four premises of
-the [design](../../ongoing/one-model-ranker.md) run against the findings:
+the [design](../encoder/one-model-ranker-design.md) run against the findings:
 
 | Premise | Finding | Change in principle |
 |---|---|---|

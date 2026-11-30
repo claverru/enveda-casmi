@@ -14,7 +14,7 @@ Measured 2026-11-11, CPU only, no model run: fold-0 validation of `ft-gate-h` (t
 - **Update 2026-11-11 evening: removed from the inference.** Inside the full candidate scorer the analogue features
   did not transfer to test-like data: on the timsTOF set the MLP scorer with them scored .806 on the natural-product
   subset against .864 without them (and the step features), and the whole set .697-.698 against .759
-  ([ranker capacity against domain](../evaluation/timstof-eval-set.md#ranker-capacity-against-domain)). The search also cost
+  ([ranker capacity against domain](../evaluation/timstof-eval-set/set-and-results.md#ranker-capacity-against-domain)). The search also cost
   7.6 of 25.5 min on the Kaggle T4. `src/enveda_casmi/inference/analogues.py` was deleted; the probe below stays as
   the record.
 

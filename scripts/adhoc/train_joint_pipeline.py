@@ -19,38 +19,41 @@ from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import (
     SIDE_STRUCTURES,
-    STRUCTURES,
     MoleculeDataset,
     batch_to,
     data_loader,
+    spectrum_tensors,
+    token_layout,
 )
-from enveda_casmi.formulas import FORMULA_SCALE
+from enveda_casmi.evaluation.encoder_ood import EncoderOODEvaluator
 from enveda_casmi.mist.annotation import merged
+from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.modular.fingerprints import (
     FRAGMENT_SPECTRA,
-    mist_fingerprints,
+    blended_mist_fingerprints,
+    group_spectra,
     mist_fragments,
 )
-from enveda_casmi.modular.formulas import FORMULA_TOP, encoder_formulas
+from enveda_casmi.modular.formulas import FORMULA_TOP
 from enveda_casmi.modular.joint import (
     REBUILT_BUFFERS,
     FragmentStates,
     JointModel,
     Switches,
-    blend,
     mist_weights,
+    strip_removed_config,
 )
-from enveda_casmi.modular.structures import sample_structures
+from enveda_casmi.provenance import require_inputs
 from enveda_casmi.training.lightning import (
     FADE_EPOCHS,
     FADE_RATE,
     PRECISION_BITS,
+    bank_rows,
     multiplex_rows,
     role_rows,
     spare_row,
-    timstof_queries,
 )
-from enveda_casmi.training.losses import chosen_nll, graph_losses
+from enveda_casmi.training.losses import graph_losses
 from enveda_casmi.training.pretraining import DECODER_PREFIXES
 from enveda_casmi.training.runs import (
     COOLDOWN_SEED,
@@ -64,22 +67,15 @@ from enveda_casmi.training.runs import (
     cooldown_start,
     cooldown_steps,
     linear_decay,
+    resumed_optimizer,
     run_trainer,
 )
 
 sys.path.insert(0, str(Path(__file__).parent))
-from evaluate_joint_pipeline import (
-    chosen_groups,
-    condition_rows,
-    encoder_config,
-    molecule_spectra,
-)
+from finetune_decoder_standalone import UNKNOWN_STRUCTURE, sampled_ood
 from finetune_mist import augmented, fingerprint_loss
-from read_mist_read_fold import SCOPES, IsomerRead
 
-ENCODER_MOLECULES = 100_000
-ISOMER_LISTS = Path("outputs/experiments/mist-read-fold")
-ISOMER_SCOPE = SCOPES[0]
+OOD_CACHE = Path("outputs/training/decoder-clean-fold0-cache")
 FORMULA_WEIGHT = 0.1
 FINGERPRINT_WEIGHT = 0.1
 MIST_LEARNING_RATE = 1e-4
@@ -87,9 +83,10 @@ FUSION_LEARNING_RATE = 1e-3
 MIST_WEIGHT_DECAY = 1e-6
 TIMING_START = 50
 SPEED_STEPS = 100
-VALIDATION_BATCH = 64
-VALIDATION_SAMPLES = 16
-VALIDATION_MIST_BATCH = 64
+READ_BATCH = 64
+READ_SAMPLES = 16
+READ_MIST_BATCH = 64
+READS = "ood-reads.jsonl"
 
 
 class JointCLI(CLISettings):
@@ -100,7 +97,7 @@ class JointCLI(CLISettings):
         "molecule's cached candidates (truth plus the screen's best others) are the "
         "softmax of the head's log density plus the 2 ppm mass-error term (no votes "
         "in training: the memory gives them only in evaluation). Fingerprint: the "
-        "mean of the encoder's bit probabilities (head plus kNN prior) and MIST's, "
+        "plain 0.5/0.5 mixture of the encoder's bit probabilities (head plus kNN prior) and MIST's, "
         "MIST on up to --spectra-per-molecule random spectra of the molecule's set "
         "annotated under each candidate, averaged over them and mixed by those "
         "weights; a MIST trained with finetune_mist.py --merged reads instead one "
@@ -114,16 +111,23 @@ class JointCLI(CLISettings):
         "augmentation) + 0.1 the encoder's bit BCE + the encoder's retrieval loss at "
         "its config weight. Molecule batches as in fine-tuning (size-bucketed, "
         "library weights, sampled spectrum sets); fused AdamW (encoder and decoder at "
-        "the config's rate, MIST at 1e-4), trainer.warmup_steps of linear warm-up then "
+        "the config's rate or --learning-rate, MIST at 1e-4), trainer.warmup_steps of linear warm-up then "
         "the rates held constant, a full checkpoint (weights and AdamW state) every "
         "epoch; --cooldown-from branches a linear decay to zero over "
-        "--cooldown-fraction of an epoch from one of them, then runs the epoch "
-        "validation once into cooldown.json; clip 1, bf16, "
-        "compiled. At each epoch end, a light validation on an evenly spaced 256 of "
-        "evaluate_joint_pipeline.py's molecules with the training memory as it "
-        "stands (formula list with votes, 16 samples): val/found, "
-        "val/reciprocal_rank, val/bit_recall (true bits in the blended "
-        "fingerprint's top 64), val/formula_top1 in metrics.csv. Appends 'step "
+        "--cooldown-fraction of an epoch from one of them, then runs the OOD read "
+        "once at --cooldown-samples into cooldown.json; clip 1, bf16, "
+        "compiled. Unless the encoder is frozen, the kNN memory is rebuilt from the "
+        "bank (training and validation spectra) with the encoder in eval mode at "
+        "the start of training (a resume included), of every epoch and before every "
+        "OOD read; the OOD read runs MIST in float32, as inference does. At each epoch end, "
+        "the OOD read on the 587 clean OOD molecules of "
+        "decoder-clean-fold0-cache: bit probabilities live from the joint (formula "
+        "lists with votes, encoder bits blended 0.5/0.5 with MIST), 16 "
+        "decoder samples per molecule on the true formulas (val/truth_rate, "
+        "val/found, val/mrr25, val/valid_fraction, per subset; val/bit_recall: "
+        "true bits in the blend's top 64), and encoder_ood.py's encoder read "
+        "(val/ood/...), in metrics.csv and one line per epoch in ood-reads.jsonl. "
+        "Appends 'step "
         "steps/s' every 100 steps to speed.txt (validation excluded). Writes "
         "data.json, timing.json, metrics/, checkpoints/ (JointModel.load reads them; "
         "the kNN memory is rebuilt at evaluation)"
@@ -138,6 +142,11 @@ class JointCLI(CLISettings):
     output: Path = Field(description="Run directory to write")
     steps: int | None = Field(
         default=None, description="Optimizer steps; trainer.epochs passes by default"
+    )
+    learning_rate: float | None = Field(
+        default=None,
+        gt=0,
+        description="Encoder and decoder rate in place of the encoder config's",
     )
     cooldown_from: Path | None = Field(
         default=None,
@@ -163,10 +172,6 @@ class JointCLI(CLISettings):
         default=None,
         description="Fragments (top by intensity) kept in MIST's input on the decoder "
         "branch in training; its fingerprint loss and evaluation see the full input",
-    )
-    mist_weight: float = Field(
-        default=0.5,
-        description="Weight of MIST in the fingerprint blend with the encoder (0: encoder only)",
     )
     teacher_fade: bool = Field(
         default=False,
@@ -219,9 +224,21 @@ class JointCLI(CLISettings):
         default=False,
         description="Encoder fingerprint = its kNN prior alone: no bit head, no bit BCE",
     )
+    cross_residuals: bool = Field(
+        default=False,
+        description="DeepCrossAttention residuals (arXiv 2502.06785) in the encoder's "
+        "peak layers and the decoder's graph layers: each attention's query, key and "
+        "value inputs are learned mixtures of all earlier layer outputs, identical to "
+        "the plain residuals at the start",
+    )
     epoch_validation: bool = Field(
         default=True,
-        description="The light per-epoch validation on 256 molecules (logging only)",
+        description="The per-epoch OOD read (logging only) and the cooldown's read",
+    )
+    cooldown_samples: int = Field(
+        default=64,
+        gt=0,
+        description="Decoder samples per molecule in the cooldown's OOD read",
     )
 
     def cli_cmd(self) -> None:
@@ -365,6 +382,9 @@ def merged_inputs(
 
 
 def training_rows(config: ExperimentConfig, annotations: Path) -> pl.DataFrame:
+    require_inputs(
+        annotations, config.spectra_dir, config.roles_dir, config.multiplex_dir
+    )
     train, _, _ = role_rows(config)
     side = multiplex_rows(config, certain_only=True)
     train = pl.concat(
@@ -382,189 +402,130 @@ def training_rows(config: ExperimentConfig, annotations: Path) -> pl.DataFrame:
     )
 
 
-def molecule_batches(rows: pl.DataFrame, config: ExperimentConfig) -> tuple:
-    dataset = MoleculeDataset(rows, config, training=False)
-    items = [dataset[int(group)] for group in chosen_groups(dataset, None)]
-    batches = [
-        dataset.collate(items[start : start + VALIDATION_BATCH])
-        for start in range(0, len(items), VALIDATION_BATCH)
-    ]
-    structures = dataset.group_structures[[item["group"] for item in items]]
-    graphs = dataset.graphs
-    truth_bits = torch.from_numpy(
-        np.unpackbits(np.array(graphs.fingerprints[structures]), axis=1)[
-            :, : config.fingerprint.bits
-        ].astype(np.float32)
-    )
-    return batches, (
-        np.asarray(graphs.formulas[structures]).astype(np.int64),
-        truth_bits,
+def fragment_part(
+    fragments: FragmentStates | None, part: slice
+) -> FragmentStates | None:
+    if fragments is None:
+        return None
+    kept = (fragments.owners >= part.start) & (fragments.owners < part.stop)
+    return FragmentStates(
+        fragments.states[kept],
+        fragments.intensities[kept],
+        fragments.owners[kept] - part.start,
+        fragments.slots[kept],
     )
 
 
-class EpochValidation:
-    def __init__(self, cli: JointCLI):
-        config = encoder_config(cli.encoder)
-        _, validation, _ = role_rows(config)
+class OODRead:
+    def __init__(self, config: ExperimentConfig):
         self.config = config
-        self.seed = cli.seed
-        self.mist_weight = cli.mist_weight
-        self.dataset = MoleculeDataset(validation, config, training=False)
-        groups = chosen_groups(self.dataset, None)
-        items = [self.dataset[int(group)] for group in groups]
-        self.batches = [
-            self.dataset.collate(items[start : start + VALIDATION_BATCH])
-            for start in range(0, len(items), VALIDATION_BATCH)
-        ]
-        self.spectra = molecule_spectra(self.dataset, items, config)
-        structures = self.dataset.group_structures[groups]
-        keys = pl.read_parquet(
-            config.structures_dir / STRUCTURES, columns=["metric_key"]
-        )["metric_key"]
-        self.molecules = pl.DataFrame({"metric_key": keys.gather(structures)})
-        graphs = self.dataset.graphs
-        self.truths = np.asarray(graphs.formulas[structures]).astype(np.int64)
-        self.truth_bits = torch.from_numpy(
-            np.unpackbits(np.array(graphs.fingerprints[structures]), axis=1)[
-                :, : config.fingerprint.bits
-            ].astype(np.float32)
+        self.encoder = EncoderOODEvaluator(config)
+        meta = pl.read_parquet(OOD_CACHE / "ood_meta.parquet")
+        joined = meta.join(
+            self.encoder.meta.with_row_index("place").select(
+                "place", "subset", "molecule_id", suite_mass="query_mass"
+            ),
+            on=["subset", "molecule_id"],
+            how="left",
+            maintain_order="left",
         )
-        self.encoder_sets(config)
+        if joined["place"].null_count() or not np.allclose(
+            joined["query_mass"], joined["suite_mass"]
+        ):
+            raise ValueError(f"{OOD_CACHE} molecules differ from the OOD suites")
+        places = joined["place"].to_numpy()
+        self.positions = [self.encoder.positions[place] for place in places]
+        self.spectra = group_spectra(self.encoder.arrays, self.positions)
+        self.masses = meta["query_mass"].to_numpy().astype(np.float64)
+        self.structures = meta["structure"].to_numpy().astype(np.int64)
+        self.formulas = np.load(OOD_CACHE / "ood_formulas.npy")
+        self.answers = meta["metric_key"].to_list()
+        self.subsets = meta["subset"].to_list()
+        self.truth_bits = torch.from_numpy(self.encoder.fingerprints[places])
 
-    def encoder_sets(self, config: ExperimentConfig) -> None:
-        resolved = config.model_dump(mode="json")
-        resolved["validation"] |= {"subset": "encoder", "molecules": ENCODER_MOLECULES}
-        _, rows, _ = role_rows(ExperimentConfig.model_validate(resolved))
-        self.encoder_batches, self.encoder_truths = molecule_batches(rows, config)
-        self.retrieval_batches, _ = molecule_batches(timstof_queries(config), config)
-        self.isomer = IsomerRead(config, ISOMER_LISTS)
-
-    def encoder_read(self, joint: JointModel, device: torch.device) -> dict:
-        model = joint.model
-        means, log_variances, masses, votes, bits = [], [], [], [], []
-        for batch in self.encoder_batches:
-            outputs = joint.formula(batch_to(batch, device))
-            means.append(outputs.mean.float())
-            log_variances.append(outputs.log_variance.float())
-            masses.append(batch["neutral_masses"].numpy())
-            votes.extend(outputs.votes)
+    def encoded(self, joint: JointModel, device: torch.device) -> tuple:
+        banked = len(joint.model.encoder.memory.fingerprints)
+        own = np.where(self.structures < banked, self.structures, UNKNOWN_STRUCTURE)
+        lists, bits = [], []
+        for start in range(0, len(self.positions), READ_BATCH):
+            positions = self.positions[start : start + READ_BATCH]
+            indices = np.concatenate(positions)
+            raw = spectrum_tensors(self.encoder.arrays, indices, indices)
+            counts = (raw["mzs"] > 0).sum(dim=1).numpy()
+            batch = batch_to(raw, device)
+            owners = np.repeat(np.arange(len(positions)), [len(p) for p in positions])
+            batch["spectrum_molecule"] = torch.from_numpy(owners).to(device)
+            batch |= token_layout(counts, owners, len(positions))
+            batch["spectrum_structures"] = torch.from_numpy(
+                own[start : start + READ_BATCH][owners]
+            ).to(device)
+            outputs = joint.formula(batch)
+            masses = torch.tensor(
+                self.masses[start : start + READ_BATCH],
+                dtype=torch.float64,
+                device=device,
+            )
+            lists.extend(outputs.formula.lists(masses, outputs.votes, FORMULA_TOP))
             bits.append(outputs.bits.float())
-        lists = encoder_formulas(
-            torch.cat(means).cpu().numpy(),
-            torch.cat(log_variances).cpu().numpy(),
-            np.concatenate(masses),
-            votes,
-            self.config.generation.mass_tolerance_ppm,
-            FORMULA_TOP,
-        )
-        formulas, truth_bits = self.encoder_truths
-        top = torch.cat(bits).topk(PRECISION_BITS, dim=1).indices
-        truth_bits = truth_bits.to(device)
-        recall = (
-            truth_bits.gather(1, top).sum(dim=1) / truth_bits.sum(dim=1).clamp(min=1)
-        ).mean()
-        top1 = np.mean(
-            [
-                len(item.formulas) > 0 and bool((item.formulas[0] == truth).all())
-                for item, truth in zip(lists, formulas, strict=True)
-            ]
-        )
-        retrieval, weight = 0.0, 0
-        for batch in self.retrieval_batches:
-            tokens = model.encoder(batch_to(batch, device))
-            retrieval += tokens.retrieval.item() * batch["molecules"]
-            weight += batch["molecules"]
-        ranks = self.isomer.tables(joint.fingerprint, VALIDATION_MIST_BATCH, device)
-        return {
-            "encoder_bit_recall": recall.item(),
-            "encoder_formula_top1": float(top1),
-            "timstof_retrieval": retrieval / max(weight, 1),
-            "mist_isomer_rr": ranks[ISOMER_SCOPE]["rr"].mean(),
-        }
+        return lists, torch.cat(bits)
 
-    def measure(self, joint: JointModel, device: torch.device) -> dict:
-        model = joint.model
+    def measure(self, joint: JointModel, device: torch.device, samples: int) -> dict:
         modes = [(module, module.training) for module in joint.modules()]
         joint.eval()
         torch.cuda.empty_cache()
-        truth_bits = self.truth_bits.to(device, non_blocking=True)
-        means, log_variances, masses, votes, bits = [], [], [], [], []
-        with (
-            torch.random.fork_rng(devices=[device]),
-            torch.inference_mode(),
-            torch.autocast(device.type, torch.bfloat16),
-        ):
-            torch.manual_seed(self.seed)
-            for batch in self.batches:
-                outputs = joint.formula(batch_to(batch, device))
-                means.append(outputs.mean.float())
-                log_variances.append(outputs.log_variance.float())
-                masses.append(batch["neutral_masses"].numpy())
-                votes.extend(outputs.votes)
-                bits.append(outputs.bits.float())
-            lists = encoder_formulas(
-                torch.cat(means).cpu().numpy(),
-                torch.cat(log_variances).cpu().numpy(),
-                np.concatenate(masses),
-                votes,
-                self.config.generation.mass_tolerance_ppm,
-                FORMULA_TOP,
-            )
-            mixed = mist_fingerprints(
-                joint.fingerprint, self.spectra, lists, VALIDATION_MIST_BATCH, device
-            )
-            probabilities = blend(
-                torch.cat(bits),
-                torch.from_numpy(mixed).to(device),
-                self.mist_weight,
-            )
-            top = probabilities.topk(PRECISION_BITS, dim=1).indices
-            recall = (
-                truth_bits.gather(1, top).sum(dim=1)
-                / truth_bits.sum(dim=1).clamp(min=1)
-            ).mean()
+        with torch.inference_mode():
+            with torch.autocast(device.type, torch.bfloat16):
+                lists, probabilities = self.encoded(joint, device)
             fragments = None
+            probabilities, _ = blended_mist_fingerprints(
+                joint.fingerprint,
+                self.spectra,
+                lists,
+                probabilities,
+                READ_MIST_BATCH,
+                device,
+            )
             if joint.fragments is not None:
                 fragments = FragmentStates(
                     *mist_fragments(
                         joint.fingerprint,
                         self.spectra,
                         lists,
-                        VALIDATION_MIST_BATCH,
+                        READ_MIST_BATCH,
                         device,
                     )
                 )
-            results = sample_structures(
-                model,
-                joint.tokens(probabilities, fragments),
-                lists,
-                VALIDATION_SAMPLES,
-                self.config,
-                np.random.default_rng(self.seed),
-            )
-            encoder = self.encoder_read(joint, device)
+            truth_bits = self.truth_bits.to(device)
+            top = probabilities.topk(PRECISION_BITS, dim=1).indices
+            recall = (
+                truth_bits.gather(1, top).sum(dim=1)
+                / truth_bits.sum(dim=1).clamp(min=1)
+            ).mean()
+        decoder = sampled_ood(
+            joint.model,
+            self.config,
+            lambda part: joint.tokens(
+                probabilities[part], fragment_part(fragments, part)
+            ),
+            self.formulas,
+            self.answers,
+            self.subsets,
+            device,
+            samples,
+        )
+        encoder = self.encoder.evaluate(joint.model, device)
         for module, training in modes:
             module.train(training)
         torch.cuda.empty_cache()
-        rows = pl.DataFrame(
-            condition_rows("joint", results, lists, self.molecules, self.truths)
-        )
-        return {
-            "found": rows["found"].mean(),
-            "reciprocal_rank": rows["reciprocal_rank"].mean(),
-            "bit_recall": recall.item(),
-            "formula_top1": rows["formula_top1"].mean(),
-            **encoder,
-        }
+        return decoder | {"bit_recall": recall.item()} | encoder
 
 
 class EpochSampler(Sampler):
-    def __init__(self, inner: Sampler, seed: int, first_epoch: int, skip: int):
+    def __init__(self, inner: Sampler, seed: int, epoch: int, skip: int):
         self.inner = inner
         self.seed = seed
-        self.first_epoch = first_epoch
         self.skip = skip
-        self.epoch = 0
+        self.epoch = epoch
 
     def __len__(self) -> int:
         return len(self.inner)
@@ -574,7 +535,7 @@ class EpochSampler(Sampler):
 
     def __iter__(self):
         with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(self.seed + self.first_epoch + self.epoch)
+            torch.manual_seed(self.seed + self.epoch)
             batches = list(self.inner)
         skip, self.skip = self.skip, 0
         yield from batches[skip:]
@@ -586,16 +547,21 @@ class JointModule(ClippedModule):
         cli: JointCLI,
         config: ExperimentConfig,
         steps: int,
-        validation: EpochValidation | None,
+        validation: OODRead | None,
     ):
         super().__init__()
         self.cli = cli
         self.config = config
         self.steps = steps
         self.skipped_steps = 0
+        self.step_offset = 0
+        self.epoch_offset = 0
         self.cooldown_state = None
         self.validation = validation
         self.validation_seconds = 0.0
+        self.refresh_seconds = 0.0
+        self.bank = None
+        self.refreshed_at = None
         self.joint = JointModel.released(
             config,
             cli.encoder,
@@ -604,6 +570,7 @@ class JointModule(ClippedModule):
             cli.prior_only,
             cli.fragment_tokens,
         )
+        self.joint.fingerprint.require_annotation_rule()
         self.noised_bits = None
         if cli.bit_noise:
             from enveda_casmi.modular.joint import noised_bits
@@ -611,7 +578,6 @@ class JointModule(ClippedModule):
             self.noised_bits = noised_bits
         self.switches = Switches(
             cli.fragment_cap,
-            cli.mist_weight,
             cli.frozen_encoder,
             cli.detach_encoder_bits,
             cli.detach_mist,
@@ -626,15 +592,38 @@ class JointModule(ClippedModule):
         self.speed_mark = None
         self.register_buffer("teacher", torch.zeros(()), persistent=False)
 
+    def train(self, mode: bool = True) -> "JointModule":
+        super().train(mode)
+        if self.cli.frozen_encoder:
+            self.joint.model.encoder.eval()
+            if hasattr(self.joint.model, "formula_chain"):
+                self.joint.model.formula_chain.eval()
+        if self.cli.frozen_mist:
+            self.joint.fingerprint.eval()
+        return self
+
     def on_fit_start(self) -> None:
+        if self.skipped_steps:
+            loop = self.trainer.fit_loop.epoch_loop
+            progress = loop.automatic_optimization.optim_progress.optimizer.step
+            progress.total.completed = self.skipped_steps
+            loop._batches_that_stepped = self.skipped_steps
+        _, val_rows, held_rows = role_rows(self.config)
+        self.joint.model.encoder.memory.reset()
         self.joint.model.encoder.memory.load_side(
             self.config.multiplex_dir / SIDE_STRUCTURES,
-            spare_row(role_rows(self.config)[1]),
+            spare_row(val_rows),
+        )
+        self.bank = MoleculeDataset(
+            bank_rows(self.config, held_rows), self.config, training=False
         )
         configure_compiler()
         compile_denoiser(self.joint.model)
         self.joint.fingerprint.compile(dynamic=True)
         self.compiled_losses = torch.compile(self.losses, dynamic=True)
+
+    def on_train_start(self) -> None:
+        self.refreshed_bank()
 
     def losses(self, batch: dict) -> tuple[dict, torch.Tensor]:
         batch["mist_intensities"] = augmented(
@@ -661,20 +650,15 @@ class JointModule(ClippedModule):
             every_graph=True,
         )
         if not self.cli.frozen_encoder:
-            owners = batch["formula_owners"]
-            residual = batch["formula_choices"] / FORMULA_SCALE - encoded.mean[owners]
-            variance = encoded.log_variance[owners]
-            choices = -0.5 * (residual**2 * (-variance).exp() + variance).sum(dim=-1)
-            formula = chosen_nll(choices.float(), owners, batch["formula_sizes"])
-            losses["formula"] = FORMULA_WEIGHT * formula
+            losses["formula"] = FORMULA_WEIGHT * encoded.formula.loss(
+                batch, jitter=True
+            )
         if not self.cli.frozen_mist:
             losses["fingerprint"] = FINGERPRINT_WEIGHT * fingerprint_loss(
                 outputs.fingerprints, batch["fingerprints"][batch["mist_owners"]]
             )
         if self.cli.frozen_encoder:
             return losses, outputs.weights[:, 0].mean()
-        if getattr(outputs, "fusion_loss", None) is not None:
-            losses["fusion"] = outputs.fusion_loss
         losses["retrieval"] = self.config.trainer.retrieval_weight * encoded.retrieval
         if not self.cli.prior_only:
             losses["encoder_fingerprint"] = (
@@ -687,7 +671,9 @@ class JointModule(ClippedModule):
 
     def training_step(self, batch: dict, index: int) -> torch.Tensor:
         step = self.global_step
-        done = step / (FADE_EPOCHS * self.trainer.num_training_batches)
+        done = (step + self.step_offset) / (
+            FADE_EPOCHS * self.trainer.num_training_batches
+        )
         floor = math.exp(-FADE_RATE)
         if self.cli.teacher_fade:
             self.teacher.fill_(
@@ -723,13 +709,35 @@ class JointModule(ClippedModule):
             )
         return total
 
-    def on_train_epoch_end(self) -> None:
-        if self.validation is None:
+    def refreshed_bank(self) -> None:
+        if self.refreshed_at == self.global_step or (
+            self.cli.frozen_encoder and self.refreshed_at is not None
+        ):
             return
         started = time.perf_counter()
-        metrics = self.validation.measure(self.joint, self.device)
-        for name, value in metrics.items():
-            self.log(f"val/{name}", value, on_step=False, on_epoch=True)
+        refresh_memory(self.joint.model.encoder, self.bank)
+        self.refreshed_at = self.global_step
+        seconds = time.perf_counter() - started
+        if TIMING_START <= self.global_step < self.steps - 1:
+            self.refresh_seconds += seconds
+        self.speed_mark = None
+        print(
+            json.dumps(
+                {"step": self.global_step, "refresh_seconds": round(seconds, 1)}
+            ),
+            flush=True,
+        )
+
+    def on_train_epoch_start(self) -> None:
+        self.trainer.train_dataloader.batch_sampler.set_epoch(
+            self.epoch_offset + self.current_epoch
+        )
+        self.refreshed_bank()
+
+    def ood_read(self, samples: int) -> dict:
+        self.refreshed_bank()
+        started = time.perf_counter()
+        metrics = self.validation.measure(self.joint, self.device, samples)
         seconds = time.perf_counter() - started
         if self.global_step < self.steps - 1:
             self.validation_seconds += seconds
@@ -740,6 +748,20 @@ class JointModule(ClippedModule):
             + json.dumps({name: round(value, 4) for name, value in metrics.items()}),
             flush=True,
         )
+        return metrics
+
+    def on_train_epoch_end(self) -> None:
+        if self.validation is None or self.cli.cooldown_from is not None:
+            return
+        metrics = self.ood_read(READ_SAMPLES)
+        for name, value in metrics.items():
+            self.log(f"val/{name}", value, on_step=False, on_epoch=True)
+        record = {
+            "epoch": self.epoch_offset + self.current_epoch,
+            "step": self.global_step,
+        }
+        with (self.cli.output / READS).open("a") as stream:
+            stream.write(json.dumps(record | metrics) + "\n")
 
     def on_train_end(self) -> None:
         start, stop = self.marks.get(TIMING_START), self.marks.get(self.steps - 1)
@@ -747,11 +769,12 @@ class JointModule(ClippedModule):
             "steps": self.trainer.global_step,
             "peak_cuda_gib": torch.cuda.max_memory_allocated() / 2**30,
             "validation_seconds": self.validation_seconds,
+            "refresh_seconds": self.refresh_seconds,
         }
         if start is not None and stop is not None:
             timing["ms_per_step_after_warmup"] = (
                 1000
-                * (stop - start - self.validation_seconds)
+                * (stop - start - self.validation_seconds - self.refresh_seconds)
                 / (self.steps - 1 - TIMING_START)
             )
         (self.cli.output / "timing.json").write_text(json.dumps(timing, indent=2))
@@ -767,6 +790,13 @@ class JointModule(ClippedModule):
         }
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
+        trained = checkpoint["fingerprint_settings"].get("annotation_rule_version", 1)
+        current = self.joint.fingerprint.settings["annotation_rule_version"]
+        if trained != current:
+            raise ValueError(
+                f"checkpoint was trained on annotation rule {trained}, this run "
+                f"on rule {current}"
+            )
         checkpoint["state_dict"] |= {
             name: value
             for name, value in self.state_dict().items()
@@ -787,7 +817,7 @@ class JointModule(ClippedModule):
                     if self.joint.fragments is None
                     else list(self.joint.fragments.parameters())
                 ),
-                "lr": trainer.learning_rate,
+                "lr": self.cli.learning_rate or trainer.learning_rate,
                 "weight_decay": trainer.weight_decay,
             }
         ]
@@ -810,7 +840,7 @@ class JointModule(ClippedModule):
             )
         optimizer = torch.optim.AdamW(groups, fused=True)
         if self.cooldown_state is not None:
-            optimizer.load_state_dict(self.cooldown_state)
+            resumed_optimizer(optimizer, self.cooldown_state)
             scheduler = linear_decay(optimizer, self.steps)
         else:
             scheduler = constant_schedule(optimizer, trainer.warmup_steps)
@@ -826,9 +856,12 @@ def run(cli: JointCLI) -> None:
     configure_process(cli.threads)
     L.seed_everything(cli.seed, workers=True)
     saved = torch.load(cli.encoder, map_location="cpu", weights_only=False, mmap=True)
-    resolved = saved["hyper_parameters"]["config"]
+    resolved = strip_removed_config(saved["hyper_parameters"]["config"])
     del saved
     resolved["trainer"]["num_workers"] = cli.workers
+    resolved["model"]["cross_residuals"] = (
+        resolved["model"].get("cross_residuals", False) or cli.cross_residuals
+    )
     config = ExperimentConfig.model_validate(resolved)
     rows = training_rows(config, cli.annotations)
     if cli.fragment_tokens and cli.spectra_per_molecule > FRAGMENT_SPECTRA:
@@ -867,11 +900,16 @@ def run(cli: JointCLI) -> None:
     (cli.output / "data.json").write_text(json.dumps(stats, indent=2))
     print(json.dumps({k: v for k, v in stats.items() if k != "settings"}), flush=True)
     module = JointModule(
-        cli, config, steps, EpochValidation(cli) if cli.epoch_validation else None
+        cli,
+        config,
+        steps,
+        OODRead(config) if cli.epoch_validation else None,
     )
     done, full = 0, False
     if cooling:
-        module.cooldown_state = cooldown_start(module, cli.cooldown_from)
+        module.cooldown_state, module.step_offset = cooldown_start(
+            module, cli.cooldown_from
+        )
     if cli.resume is not None:
         saved = torch.load(cli.resume, map_location="cpu", weights_only=False)
         done, full = int(saved["global_step"]), "optimizer_states" in saved
@@ -879,6 +917,7 @@ def run(cli: JointCLI) -> None:
             module.on_load_checkpoint(saved)
             module.load_state_dict(saved["state_dict"])
             module.skipped_steps = done
+            module.epoch_offset = done // per_epoch
         del saved
         print(f"resuming at step {done} ({'full' if full else 'weights only'})")
     loader = DataLoader(
@@ -886,7 +925,7 @@ def run(cli: JointCLI) -> None:
         batch_sampler=EpochSampler(
             loader.batch_sampler,
             cli.seed + COOLDOWN_SEED if cooling else cli.seed,
-            0 if full else done // per_epoch,
+            done // per_epoch,
             done % per_epoch,
         ),
         collate_fn=loader.collate_fn,
@@ -907,7 +946,7 @@ def run(cli: JointCLI) -> None:
         config.trainer.precision,
         -(-steps // per_epoch),
         [checkpoints],
-        max_steps=steps if full or cli.resume is None else steps - done,
+        max_steps=steps,
         accelerator="gpu",
         devices=1,
         enable_model_summary=False,
@@ -918,7 +957,7 @@ def run(cli: JointCLI) -> None:
     if cooling and module.validation is not None:
         device = torch.device("cuda")
         module.to(device)
-        metrics = module.validation.measure(module.joint, device)
+        metrics = module.ood_read(cli.cooldown_samples)
         (cli.output / "cooldown.json").write_text(
             json.dumps(
                 {"from": str(cli.cooldown_from), "steps": steps} | metrics, indent=2

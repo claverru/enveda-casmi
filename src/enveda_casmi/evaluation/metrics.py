@@ -12,11 +12,11 @@ def board_like_mrr(rows: pl.DataFrame, column: str) -> float:
     kept = rows.filter(
         pl.col("novel") & ((pl.col("class") != "class 2") | ~pl.col("documented"))
     )
+    means = [kept.filter(pl.col("class") == name)[column].mean() for name in CLASSES]
+    if any(value is None for value in means):
+        return float("nan")
     return float(
-        sum(
-            prior * kept.filter(pl.col("class") == name)[column].mean()
-            for name, prior in zip(CLASSES, CLASS_PRIOR, strict=True)
-        )
+        sum(prior * value for prior, value in zip(CLASS_PRIOR, means, strict=True))
     )
 
 
@@ -61,6 +61,10 @@ def mean_reciprocal_rank(solution: pl.DataFrame, submission: pl.DataFrame) -> fl
         if answer_key is None:
             raise ValueError(f"Answer for {molecule} cannot be parsed: {answer!r}")
         total += reciprocal_rank(
-            [key(item) for item in parse_guesses(guesses.get(molecule, ""))], answer_key
+            [
+                key(item)
+                for item in parse_guesses(guesses.get(molecule, ""))[:MAX_GUESSES]
+            ],
+            answer_key,
         )
     return total / solution.height

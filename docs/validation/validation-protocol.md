@@ -7,7 +7,7 @@
   `scripts.tools.build_roles`, read by `role_rows` and `role_table` in `training/lightning.py`), assigns every
   structure: hold-out is hash fold 0 whole plus the Multiplex replay molecules, training is the rest; the 4 hold-out
   structures sharing an InChIKey first block with training moved to training, so no structure, metric key or first
-  block is in both. Rule, slices and per-training use: [data splits](../ongoing/data-splits.md). The old seeded
+  block is in both. Rule, slices and per-training use: [data splits](../data/data-splits.md). The old seeded
   2,048-molecule draw (`fold_rows`, `validation.folds`, `validation.libraries`, `validation.held_out`) is gone.
 - **Training rows.** Training-role spectra with a known adduct, a precursor error within
   `spectra.max_precursor_error_ppm` (computed from `neutral_mass` and the structure's mass, because the raw
@@ -19,7 +19,9 @@
 - **Validated sample.** The first `validation.molecules` structures of the read order, their test-adduct spectra
   within `generation.mass_tolerance_ppm`; smaller samples are nested in larger ones. Pseudo-molecules stay one per
   structure and library, spectra drawn at the training set size (median 3, at most 16). Reads before 2026-11-20
-  used the old draw and are not comparable with reads on the read fold.
+  used the old draw and are not comparable with reads on the read fold. Query rows keep their measured adduct and precursor, like the
+  test; reads before 2026-11-24 used the training-row adduct correction, which could carry the truth's mass
+  ([data rules](../data/data-rules.md#rules)).
 
 ## Scores
 
@@ -49,7 +51,7 @@ the situation of Classes 2 and 3 without a database. Close analogues of a held-o
 stay in training, which flatters Class 3. Class 1 is understated, because the model never sees
 validation structures while it may see Class 1 test structures. The class mix is unknown.
 
-Calibrating this against the public leaderboard is still to do.
+Leaderboard calibration lives in [local-board-calibration.md](../research/evaluation/local-board-calibration.md) (stack, subs 1–22) and [ranker-board-calibration/ood-validation.md](../research/evaluation/ranker-board-calibration/ood-validation.md) (one-model ranker 2-stage external OOD framework).
 
 ## Accepting a change
 

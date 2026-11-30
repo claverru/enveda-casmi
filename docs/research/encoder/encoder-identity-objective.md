@@ -168,7 +168,7 @@ structure, and every unmeasured isomer, becomes a training molecule with exact l
 - *Washing out:* the pattern of every earlier pretraining (more GeMS passes gave nothing after fine-tuning). The
   difference is that this stage teaches the fine-tune's own task on sixteen times the structures. The screen decides.
 - *Licence:* no external simulator (the open ones are trained on NIST [local,
-  [pretraining alternatives](pretraining-alternatives.md)]); the enumerator is ours, PubChem is public domain.
+  [pretraining alternatives](pretraining-alternatives/INDEX.md)]); the enumerator is ours, PubChem is public domain.
 
 **Cost.** Fragment tables at about 3,300 structures/s on 4 workers (the 20k token build: 630k candidates in
 3 min 13 s [local]): 1M in 5 min, 4.38M in 22 min. Training is the screen's step without the memory: 2M simulated

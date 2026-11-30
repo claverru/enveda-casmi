@@ -10,7 +10,7 @@ page by a web subagent on 2026-11-13, **[est.]** my estimate.
 
 **Status, 2026-11-14.** Refinement 1 (learned, energy-aware fragment model) and refinement 3 (per-peak fragment
 targets) ran and lost to the original simulator; simulated pairs mixed into the screen lost to the separate stage,
-which stays. GLACIER moved to its own line ([forward models](forward-models.md)). Results: [simulated-fragment
+which stays. GLACIER moved to its own line ([forward models](forward-models/INDEX.md)). Results: [simulated-fragment
 stage](../../validation/runs/simulated-fragments.md#variants-of-the-stage).
 
 ## Verdict
@@ -200,7 +200,7 @@ All [web], repository [coleygroup/ms-pred](https://github.com/coleygroup/ms-pred
 - **Licence and data.** MIT code; MassSpecGym is MIT on its dataset card and excludes NIST by statement. No separate
   terms are stated for the weights. The MassSpecGym-trained weights pass our rules; the NIST ones do not. Not
   verified: the ICEBERG 2 full text and training times. Adducts, speed and the isomer test of the open weights are
-  measured in [forward models](forward-models.md): GLACIER covers [M+H]+ only, ICEBERG `msg_all` adds [M+Na]+.
+  measured in [forward models](forward-models/INDEX.md): GLACIER covers [M+H]+ only, ICEBERG `msg_all` adds [M+Na]+.
 - **Evidence.** "MassSpecGym in the Wild" ([arXiv 2606.19624](https://arxiv.org/html/2606.19624v2)): GLACIER
   spectra at five energies for 4M molecules raised MIST's fingerprint Tanimoto from .262 to .433 (hit@1 9.6% →
   40.3%) in the leak-free setting. That is the same recipe as our stage with a better simulator.

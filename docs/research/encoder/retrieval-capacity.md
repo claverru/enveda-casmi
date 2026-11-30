@@ -42,7 +42,7 @@ the recommendation on how to continue is [retrieval next steps](retrieval-next-s
 ## The retrieval inference
 
 How `predict.py` builds and ranks the three lists, and every number below, is in the
-[timsTOF evaluation set](../evaluation/timstof-eval-set.md#retrieval-stage-of-the-inference):
+[timsTOF evaluation set](../evaluation/timstof-eval-set/set-and-results.md#retrieval-stage-of-the-inference):
 
 | Inference | timsTOF set ↑ | validation, cross-validated weighted ↑ |
 |---|---|---|
@@ -56,11 +56,11 @@ How `predict.py` builds and ranks the three lists, and every number below, is in
 Decisions:
 
 - **Linear scorer, not an MLP:** every non-linear ranker fails the visible-test check
-  ([rank-1 safety](../evaluation/timstof-eval-set.md#rank-1-safety-the-visible-test),
-  [ranker capacity](../evaluation/timstof-eval-set.md#ranker-capacity-against-domain)).
+  ([rank-1 safety](../evaluation/timstof-eval-set/set-and-results.md#rank-1-safety-the-visible-test),
+  [ranker capacity](../evaluation/timstof-eval-set/set-and-results.md#ranker-capacity-against-domain)).
 - **Learned database pre-ranker at depth 100:** recall@100 .833 → .956; depth 250 (.976 recall) adds nothing to the
-  score ([pre-ranking](../evaluation/timstof-eval-set.md#database-pre-ranking),
-  [ablation](../evaluation/timstof-eval-set.md#feature-ablation-of-the-linear-scorer)).
+  score ([pre-ranking](../evaluation/timstof-eval-set/set-and-results.md#database-pre-ranking),
+  [ablation](../evaluation/timstof-eval-set/set-and-results.md#feature-ablation-of-the-linear-scorer)).
 - **Re-ranking features:** [candidate re-ranking](candidate-reranking.md) (fixed match features, fragmentation,
   database priors); the analogue channel and threshold-step features were removed because they did not transfer
   ([analogue channel](analogue-channel.md)).
@@ -71,7 +71,7 @@ Decisions:
   2 of 158 are beyond, both spike-ins from another lab.
 - **Not worth it:** a bank over every spectrum (+2% rows).
 - **Evaluation caveats:** the visible test is not electron-corrected and the `enveda-np-examples` group is in-sample
-  for the scorers ([caveats](../evaluation/timstof-eval-set.md#caveats-found-2026-11-11-evening)).
+  for the scorers ([caveats](../evaluation/timstof-eval-set/set-and-results.md#caveats-found-2026-11-11-evening)).
 
 Later changes to the data behind retrieval (graphless retrieval rows, the bank rule, no hold-out in the submission
 bundle) are in [data rules](../../data/data-rules.md).

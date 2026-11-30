@@ -1,4 +1,154 @@
-# Deletion candidates (audit 2026-11-14)
+# Deletion candidates
+
+Latest audit first. The 2026-11-29 deletion (about 13:00, all SAFE rows, 155 GiB freed) is recorded in [deletion-audit-2026-11-29.md](deletion-audit-2026-11-29.md); the rows it removed are gone from the tables below. Nothing here is deleted without the user's go-ahead, per item.
+
+## Audit 2026-11-25
+
+**Done 2026-11-25 (user: "Delete safe class"):** deleted every [Safe](#safe-2026-11-25-about-340-gib) row (117 files and the
+screens' dangling `last.ckpt` links); `/` went from 851G to 511G used (445G free). The decision rows are untouched.
+
+Read-only audit at 09:10 CET. Nothing was deleted. `/` was 851G used of 1007G, 105G free (`outputs` 615G: `training`
+458G, `experiments` 133G, `kaggle` 19G; `data` 129G). The space is in full `train.py` checkpoints, about 3.2 GB each with
+optimizer state. Only `*.ckpt` files go; configs, metrics, validation parquets and picks stay, per the
+[retention rule](../validation/run-artifacts.md#retention-rule). GiB come from `st_blocks`, with no hard links outside
+each group.
+
+### Safe, 2026-11-25 (about 340 GiB)
+
+| Path (`outputs/training/`, `*.ckpt` only) | GiB | Why |
+|---|---|---|
+| `encoder-screen-roles-{bit-setloss,formula-conditioned-bits,chain-isomer-score}` | 150.3 | Runs 3, 4 and 6, closed, their code removed ([queue](../validation/runs/encoder-roles-queue.md)) |
+| `encoder-screen-roles-{nodetector,formula-chain}`, `encoder-screen-roles-2e-4` except `cooldown/epoch-epoch=7/final.ckpt` | 105.6 | Runs 1 and 2, superseded by run 5 (list-free chain). `2e-4`'s kept file is the encoder of the baseline joint `joint-roles-1e-4` and of `joint-annotations-64-roles` |
+| `encoder-screen-roles-formula-chain-listfree` except `averages/e5-11.ckpt` and `averages/e5-11-bank.ckpt` | 58.8 | Run 5: its epochs and cooldowns. The epochs 5-11 average (the current encoder, the input of the DCA joint) stays |
+| `smoke-*`, `experiments/modular-pipeline/smoke-joint-listfree-dca` | 25.6 | Smoke runs |
+
+These include 44.3 GiB of `cooldown/*/metrics/checkpoints/epoch=0-step=266.ckpt`, Lightning copies of each cooldown's
+`final.ckpt`.
+
+### Needs a decision, 2026-11-25 (about 115 GiB)
+
+| Path | GiB | Why kept so far |
+|---|---|---|
+| `training/pretrain-full-t512/checkpoints`, `training/pretrain-full-t512-cool2-s1500000/checkpoints` | 41.0 | Decoder pretraining states. Every `decoder.pt` stays, and the joints read `pretrain-full-t512-cool2-s1500000/decoder.pt`. Only needed to pretrain the decoder further |
+| `training/encoder-screen-roles-mist-distill-dca{,-bayes}` | 29.6 | Earlier code of the current MIST-distill line ([line](../validation/runs/encoder-e2e-joint.md)) |
+| `experiments/modular-pipeline/joint-roles` | 13.1 | The 2e-4 joint (`casmi-joint-novo-roles-2e-4` on Kaggle) |
+| `training/encoder-screen-roles-mist-distill-dca-e2e` epochs 0-3 | 11.9 | Active run; epochs 4-6 stay for the resume and an average |
+| `experiments/modular-pipeline/joint-roles-1e-4` except `cooldown-epoch/` | 11.5 | Its pick, `cooldown-epoch/step-7604` (the baseline, shipped as `casmi-joint-novo-roles`), stays |
+| `experiments/modular-pipeline/joint-roles-listfree-dca` epochs 1-5 | 7.5 | Stopped DCA joint; epoch 6 (`step-11406`, its best p̂) stays for a cooldown or resume |
+
+Left alone: `data/` (current inputs; `data/external/gems`, 23 GB, kept by the user on 2026-11-14), `one-model-ranker/`
+(fold-0 sets, the GLACIER store and runs in use), `kaggle/` staging of shipped notebooks, `~/.cache/torchinductor` (4.8 GB).
+
+## Audit 2026-11-20
+
+**Done 2026-11-20 (user: "very deep, keep just what we need"):** / went from 735G to 310G used (646G free). Deleted every
+[Safe](#safe-2026-11-20) row; from the decision class `outputs/kaggle/magma-labels` (on Kaggle, user: leave it there),
+`iceberg-gen/inten/dags`, the `result/retrieval-bundle/model.pt` downloads, the `joint-retrieval-*` bundles (and
+`joint-retrieval-merged-64`), the `gate-512*`, `gate-a2*`, `gate-scorer*` and `gate-x0*` bundles with their
+submission staging, the `ft-512-{a2,b3}` checkpoints, `encoder-ft-512-b3`, `outputs/analysis/database-membership`,
+and `data/prepared/{spectra-v3-1088fcc5c072,spectra-v2-9f0d26c510ae,pretraining-v1.1-4a732d200b2c}`; also the
+`encoder-screen-roles` checkpoints (user: rerun at a lower rate), `~/.cache/torchinductor`, stale `~/.cache/enveda-tmp`
+files and `uv cache clean` (11.1 GiB; the environments keep their hard links). Held until today's two submissions are
+picked: the old joint Kaggle staging, `one-model-ranker/{tier-a-own-timstof,validation}`, `kernel-replay-tims` and the
+ranker runs, the `encoder-screen-512-gems-3p` checkpoint, and `tims-bench/all_sorted_library_spectra.parquet`.
+Then, on Submission's answer: deleted the old joint staging (`joint-novo-{v1,v2,v3,v5,v6,fusion}`, the non-champion
+builds' `joint/` folders, `submission-gate-512-joint-novo{,-iceberg}`), the large files of
+`one-model-ranker/{tier-a-own-timstof,validation}`, `kernel-replay-tims`, every checkpoint under `one-model-ranker/runs`,
+and the TIMS-Bench full library (30 GiB; / at 280G used, 676G free). Kept for today's submissions:
+`submission-base-fast`, `submission-glacier-iceberg-ft`, `joint-novo-v4`, `glacier-rerank-v14` and the versions it
+hard-links, `hidden-repro/dataset-rerank`, `forward-models/iceberg-gen`, `forward-models/{ms-pred,env-cuda}`,
+`data/raw`, `data/prepared/visible-test`; and `encoder-screen-512-gems-3p` (the decoder benchmark's encoder).
+
+Read-only audit on 2026-11-20 at 18:00 CET, while `encoder-screen-roles` trained (started 17:36). Nothing was
+deleted. `/` was 732G used of 1007G, 224G free (`data` 113G, `outputs` 480G: `experiments` 249G, `training` 132G,
+`kaggle` 70G, `bundles` 37G). The next two days need about 190 GB. The [role table](data-splits.md)
+supersedes everything built on the old validation draw and on tier A for new work.
+
+Same method as [2026-11-14](#audit-2026-11-14). GiB is what a deletion frees, from `find -printf '%i %n %b'`: a
+hard-linked file counts only when all its links are in the deleted set. Checkpoint rows cover `checkpoints/` only.
+Rows marked "≥ 50 MB" count files of 50 MB or more, so configs, logs, reports, code and small tables stay, per the
+[retention rule](../validation/run-artifacts.md#retention-rule). Refs are files naming the path, written as
+ongoing / other docs / code (`scripts`, `src`, `configs`, `justfile`) / queue scripts under `outputs` from the last
+3 days (every such hit is a finished chain unless the row says otherwise).
+
+| Class | Frees |
+|---|---|
+| [Safe](#safe-2026-11-20) | about 272 GiB in the repository, plus up to 10.9 GiB from `uv cache prune` (the 9.1 GiB of stale `~/.cache/enveda-tmp` files were cleared during the audit) |
+| [Probably safe, needs a decision](#probably-safe-needs-a-decision-2026-11-20) | about 132 GiB in the repository, plus 18 GiB of `~/.cache/torchinductor` |
+
+The Safe rows alone cover the 190 GB need.
+
+### Safe, 2026-11-20
+
+Built on the old split or on a closed line. Nothing in a maintained script, an ongoing plan or a pending queue reads it.
+Largest first.
+
+| Path | GiB | Why | Refs |
+|---|---|---|---|
+| `outputs/experiments/modular-pipeline/` (≥ 50 MB): 22 joint runs `joint-finetune`, `joint-finetune-e2e-{66k-mist,attention-head,cross-fit-mist,merged-32-step17k-mist,merged-mist,sim-coconut-mist}`, `joint-finetune-e2e-merged-64-{carrier,fusion,fusion-trained,identity-cross,sim-encoder}`, `joint-finetune-{encoder-only,fragment-cap,prior-only,teacher-fade}`, `joint-finetune-frozen-encoder{,-detach-mist,-detach-mist-all-spectra,-frozen-mist,-frozen-mist-fragment-tokens,-frozen-mist-mist-only,-frozen-mist-rank-loss-mist}`; `joint-profile{,-blend}`, `profiles`; the caches `joint-annotations{,-20,-32,-64,-64-carrier}` (13.8). Not `joint-finetune-e2e-merged-64-mist` | 58.2 | Old-split joint runs and annotation caches (user list) | 0 / 14 / 1 (`build_joint_annotations.py` output) / 7 |
+| `outputs/training/` checkpoints of 19 old-split 512 screens: `encoder-screen-512-gems-3p-{attention-layers4,attention-grouped,attention-head,attention-k128,attention-k512,peak-targets,identity-cross,identity-cross-profile,augment-cap150,augment-cap150-profile,mixed-readout,simulated,simulated-prior-dropout,formula-only,formula-only-weight1,full-formula-list,control-current-code}`, `regression-hunt-{current,old-sampler}` | 57.6 | Old-split screens, all read; `encoder-screen-roles` replaces the line | 0 / 19 / 0 / 7 |
+| `outputs/training/crossencoder-stage1*` checkpoints | 32.8 | Stage-1 cross-encoder line, closed ([postmortem](../research/review/2026-11-17-cross-encoder-postmortem.md)); the one-model ranker replaced it | 0 / 5 / 0 / 0 |
+| `outputs/experiments/joint-retrieval/` (≥ 50 MB) except `joint-retrieval/v4blend` | 28.4 | Decision reads of joint v6 and the simulated-fragment encoder, done and not shipped. `step5` symlinks point into `v4blend`, which stays | 0 / 4 / 0 / 9 |
+| Checkpoints of `outputs/training/ft-512-{x0,gems-3p,gems-3p-two-per-batch,gems-3p-simulated}` (13.3) and `ft-{gate,fixed}-h` (3.8) | 17.1 | Old-split fine-tunes; the 512 line moved to the joint model, and the bundles hold the exported `ft-gate-h` weights | 0 / 40 / 0 / 0 |
+| `outputs/training/banks` | 16.4 | kNN bank cache, recreated on first use | Registry: safe to delete; code 7 (the builder) |
+| MIST (≥ 50 MB) in `outputs/experiments/mist/`: `annotations{,-20,-32,-64,-64-carrier,-simulated-coconut}`, `isomer-decoys`, `refiner-inputs`, `bit-radii` (6.1); `finetune-{all-adducts,all-adducts-66k,isomer-contrastive-66k,merged-20-fold0-20k,merged-20-fold1-20k,merged-32-66k,merged-64-carrier-20k,merged-64-carrier-topology-20k,merged-spectra-66k,radius-weighted-66k,rank-loss,sim-coconut-66k}` (10.2). Not `finetune-merged-64-20k` or `annotations-64-roles` | 16.3 | Old MIST caches (user list) and fine-tunes of closed variants. `finetune-all-adducts` is the default of `evaluate_joint_pipeline.py`, an old-split read | 0 / 13 / 3 / 10 |
+| Class-2 table experiments (≥ 50 MB): `mist-memory-offset` 2.4, `gbdt-plain-novo` 1.4, `gbdt-plain-final` 1.4 (keep `final-rows-plain.parquet`, the default of `build_crossencoder_sets.py`), `flare` 1.3, `mist-formula-judge` 0.5, `peak-substructure` 0.4 | 8.5 | Old-split tables of the GBDT and class-2 line, which the ranker replaced. Shipped weights inside are hard links of `glacier-rerank-v*` and free nothing. `step5` (the ranker's sub-21 bar) and `forward-models/comparator` (reused by the ranker) are left out | 0 / 36 / 23 (adhoc probe defaults) / 8 |
+| `outputs/experiments/one-model-ranker/{tier-a,tier-a-own-c23,tier-a-own-rows}` (≥ 50 MB) | 15.2 | Tier-A ranker caches (user list); their `predicted/` stores (1.7 GiB each) are per set, and reusing them is not wired ([open items](../validation/runs/one-model-ranker/implementation.md#open-items)); no symlink from another folder points into them | 2 (results) / 0 / 0 / 0 |
+| `outputs/experiments/forward-models/iceberg-finetune/` except `run/export`: `run/dags` 7.0, `data`, `run/checkpoints`, `profile`, `profile-full` | 9.1 | The intensity-only ICEBERG (`casmi-iceberg-finetuned` v2), superseded by the generator-plus-intensity v3. `run/export` is protected | 0 / 2 / 0 / 0; registry: profiles safe to delete |
+| `outputs/training/simulated-fragments-1m` | 2.1 | Data of the closed simulated-fragment screens | 0 / 5 / 0 / 0 |
+| `outputs/experiments/forward-models/{glacier-pool-coconut-finetuned,glacier-finetune-isomer-contrast,glacier-finetune-all-adducts}` | 1.9 | MIST-bottleneck simulated pool and two GLACIER fine-tunes the shipped `-tail` run replaced | 1 (comparator only) / 5 / 0 / 0 |
+| `outputs/training/{probe-fragment-tokens-class2-union,rank-candidates-20k,probe-candidate-tables-x0-512}` (≥ 50 MB) | 1.2 | Probes of closed lines | 0 / 4 / 0 / 1 |
+| `outputs/analysis/fpnet` | 1.0 | Third-party FPNet downloads for an offline comparison | Registry: safe to delete |
+| `~/.cache/enveda-tmp` files older than 3 h (`torchinductor_claudio` 5.8, `bundle-v6-converted` 2.8, `inductor-model-default` 0.4, 1,124 `pymp-*` folders) | 0 | Measured at 9.1 GiB at 18:00, then cleared outside this audit by 18:20 (the folder is now 832 KB); left here as a record | — |
+| `~/.cache/uv` via `uv cache prune` | ≤ 10.9 | 19 of its 31 GiB are hard links into `.venv` and `forward-models/env{,-cuda}`, so they free nothing (and those environments free about 0 on their own). 10.9 GiB of archives have no other link. uv 0.12.12 has no `--dry-run`, so prune's share is not measured and was not run | — |
+
+### Probably safe, needs a decision, 2026-11-20
+
+| Path | GiB | What would be lost | Refs |
+|---|---|---|---|
+| `outputs/kaggle/magma-labels` | 31.5 | Local MAGMa trees (`claverru/casmi-magma-labels` holds them). `iceberg-gen/data` rows are keyed to them; needed again only for the pending ICEBERG retrain on the new roles | 1 / 3 / 2 / 0 |
+| `~/.cache/torchinductor` entries older than 7 days | 18.0 | Compile warm-up. It is the running job's `TORCHINDUCTOR_CACHE_DIR`; only 0.25 of 19 GiB was accessed in the last 3 days. Clear only between jobs | 0 / 3 / 2 / 5 |
+| Joint Kaggle staging, together with the Safe joint rows: `outputs/kaggle/joint-novo-{v1,v2,v3,v5,v6,fusion}`, the `joint/` folders of `submission-gate-512-joint-{v3-coconut,v5-retrieval}` and `v6-tonight`, `submission-gate-512-joint-novo{,-iceberg}` | +14.8 | Local copies of non-champion joint datasets, all on Kaggle. They free nothing without the joint runs. `np-replay/joint-v5-patched` symlinks into `joint-novo-v5` | 1 / 11 / 0 / 4 |
+| `outputs/bundles/joint-retrieval-{sim,carrier,fusion,fusion-trained,identity-cross}` | 14.2 | Local retrieval bundles of the finished decision reads (registry: reference) | 0 / 3 / 0 / 5 |
+| `outputs/experiments/forward-models/iceberg-gen/inten/dags` | 10.1 | The shipped ICEBERG's intensity-training DAGs; `finetune_iceberg_inten.py generate` rebuilds them for an intensity retrain | 1 / 0 / 0 / 0 |
+| `outputs/experiments/one-model-ranker/{tier-a-own-timstof,validation}` (≥ 50 MB), `kernel-replay-tims` | 9.0 | Tier-A caches, but the ICEBERG-peaks store build paused by the user (17 of 33 chunks) and the pending `queue/70-iceberg-peaks.sh` read them ([ranker ICEBERG peaks](../validation/runs/one-model-ranker/iceberg-peaks.md)). Safe once that arm is dropped for the fold-0 re-baseline | 5 / 1 / 0 / 6 |
+| `result/retrieval-bundle/model.pt` in `outputs/kaggle/submission-gate-512-joint-{v5-retrieval,v4-retrieval-mist,v4-blend-refit}` | 8.5 | Downloaded kernel outputs (submissions 18 and 19 and an unsubmitted variant); the kernels rebuild them | 0 / 1 / 0 / 0 |
+| Checkpoints of `outputs/training/ft-512-{a2,b3}` | 6.7 | Training state of the `gate-512` and `gate-512-b3-gated` bundle models (the latter in the champion); the bundles hold the exports | 0 / 24 / 1 / 4 |
+| `outputs/bundles/gate-512{,-base,-full,-fixed,-fixed-full,-fixed-levers,-diag-*}` with `outputs/kaggle/submission-gate-512{,-fixed,-diag}`, together | 6.0 | Local copies of submissions 3-6; the Kaggle datasets stay | registry: current |
+| `outputs/bundles/{gate-a2,gate-a2-base,gate-a2-full,gate-scorer4-full,gate-scorer7-full}` with `outputs/kaggle/submission-gate-{a2,scorer7}`, together | 4.7 | Local copies of submissions 1-2 | registry: superseded or current evaluation |
+| Checkpoints in `outputs/experiments/one-model-ranker/runs/`: the 42 tier-A runs there on 2026-11-20 at 18:00 (written 2026-11-18 to 20), not `referenced-class1-e4`, `full-e4`, `all-peak-matches-e4` or any later run | 3.7 | Tier-A ranker arms; the fold-0 re-baseline replaces them | 3 / 1 / 1 / 1 |
+| `outputs/training/encoder-screen-512-gems-3p` checkpoint | 3.0 | The encoder fine-tune of submission 33's chain ([training length](../validation/length-recipe.md)); default of `evaluate_joint_pipeline.py` and `sample_joint_novo_lists.py` | 1 / 29 / 2 / 15 |
+| `outputs/analysis/database-membership` | 3.0 | The study's tables (carried over) | 0 / 14 / 0 / 0 |
+| `outputs/bundles/gate-x0{,-base,-head,-head-base}`, together | 2.9 | Stage-4 control and rejected head (carried over) | 0 / 6 / 0 / 0 |
+| `data/prepared/spectra-v3-1088fcc5c072` | 2.9 | 150-peak cache of the closed old-split E3 screen (registry: current for E3) | 0 / 2 / 0 / 0 |
+| `outputs/bundles/joint-retrieval-merged-64` | 2.8 | Local check bundle of the joint v4 retrieval (submissions 16 and 19); the kernel builds the same model | 0 / 2 / 0 / 1 (`encoder-audit/e1-kernel/run.sh`) |
+| `outputs/kaggle/encoder-ft-512-b3` | 2.7 | Staging of `casmi-ft-512-b3-encoder`, used by refit kernels the local refits replaced | 0 / 2 / 0 / 0 |
+| `data/external/tims-bench/all_sorted_library_spectra.parquet` | 2.2 | Rebuilding the timsTOF set from the full library (carried over) | 0 / 2 / 0 / 0 |
+| `data/prepared/spectra-v2-9f0d26c510ae` | 2.0 | Exact reruns of `gate-a2`-era tables (carried over) | 0 / 12 / 0 / 0 |
+| `data/prepared/pretraining-v1.1-4a732d200b2c` | 1.0 | 5M cache of short decoder pretrainings; default of `probe_pool_recalibration.py` | 0 / 13 / 1 / 0 |
+
+Not proposed again: `data/external/gems/GeMS_A.hdf5` (22.8 GiB), which the user kept on 2026-11-14.
+
+### Protected, 2026-11-20
+
+- **Running job:** `outputs/training/encoder-screen-roles`, `pre-512-gems-3p-cool`, the caches in `configs/baseline.yaml`
+  (structures-v2, spectra-v3-9f0d26c510ae, roles-v1, multiplex-v1, retrieval-v1, pretraining-v1.1-da70167cce11,
+  described-v1, `gems-a`), `forward-models/massspecgym` (read by `build_roles.py`), `data/raw`.
+- **Next runs:** `pretrain-full-t512` (its `pass-1.ckpt` is a same-size copy of `last.ckpt`, 3.2 GiB, kept until pass 2
+  resumes) and `pretrain-full-t512-cool`, `mist/annotations-64-roles`, `mist/finetune-merged-64-20k`, `mist-read-fold`,
+  `one-model-ranker/external/*`.
+- **Today's submission builds** (coordinator): the build folders of submissions 29-34
+  (`outputs/kaggle/submission-glacier-iceberg-ft`, `ranker-inference` with the run checkpoints `referenced-class1-e4`,
+  `full-e4` and `all-peak-matches-e4`), `submission-base-fast` and every dataset folder it mounts
+  (`gate-512-b3-gated-full` with `submission-gate-512-gated`, `joint-novo-v4` with
+  `modular-pipeline/joint-finetune-e2e-merged-64-mist` (1.7 GiB of its own), `member-names`) and the notebooks
+  `make_base.py` copies (`submission-gate-512-joint-v4-blend-refit/notebook`, `submission-gate-512-joint-v4-gbdt/notebook`,
+  `member-names/overlay-v14`), every
+  `outputs/kaggle/glacier-rerank*` dataset with `joint-retrieval/v4blend` (v14's weights), both ICEBERG exports
+  (`iceberg-gen/inten/export`, `iceberg-finetune/run/export` of submissions 29-30), the GLACIER weights
+  (`glacier-finetune-all-adducts-tail`, `weights/glacier-msg`).
+
+## Audit 2026-11-14
 
 **Done 2026-11-14:** every [Safe](#safe) row was deleted on the user's go-ahead (186 paths, / from 655G to 304G used); `GeMS_A.hdf5` kept by the user; the [needs-a-decision](#probably-safe-needs-a-decision) rows remain.
 
@@ -24,7 +174,7 @@ Protected and not listed: the running job's and the queued job's inputs and outp
 simulated-memory-screen`, the queue's next output), the caches in `configs/baseline.yaml`, `data/raw`, current
 Kaggle staging, `gate-512-b3-gated-full` and every bundle a current Kaggle dataset was built from.
 
-## Safe
+### Safe
 
 Closed or superseded per the registry or the docs, nothing in `scripts`, `src`, `configs` or a live queue reads
 it, and it is either reproducible or no longer needed. Largest first.
@@ -60,7 +210,7 @@ it, and it is either reproducible or no longer needed. Largest first.
 
 Orphans with no references (`spike-real-{new256,orig512,plain}`, the 18 unreferenced width-256 screens, `ft-512-gems-4p`, the stopped `simulated-fragments-4m`) are inside the rows above; the user confirmed their removal 2026-11-14.
 
-## Probably safe, needs a decision
+### Probably safe, needs a decision
 
 | Path | GiB | What would be lost | Evidence |
 |---|---|---|---|
@@ -79,7 +229,7 @@ Orphans with no references (`spike-real-{new256,orig512,plain}`, the 18 unrefere
 
 The 1,111 `pymp-*` folders in `~/.cache/enveda-tmp` are multiprocessing scratch; clear them only with no job running.
 
-## Keep
+### Keep
 
 Large items only.
 
@@ -98,7 +248,7 @@ Large items only.
 | `data/external/frigid` (without the tarball), `data/external/{duallgd,diffms}` (without the tarballs) | 2.5, 1.2 | `paths.frigid_*` in the config; DualLGD/DiffMS backlog idea is open |
 | `outputs/training/simulated-fragments-1m` | 2.0 | Data of the kept simulated stage and the merged screen |
 
-## Registry and disk mismatches
+### Registry and disk mismatches
 
 - `outputs/bundles/gate-512-fixed` exists but has no registry row of its own (only mentioned in the
   `gate-512-fixed-levers` row).

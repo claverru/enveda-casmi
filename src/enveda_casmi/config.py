@@ -32,8 +32,10 @@ RULE_VERSIONS = {
     "spectra": 3,
     "retrieval": 1,
     "member-names": 1,
-    "roles": 1,
-    "multiplex": 1,
+    "roles": 2,
+    "multiplex": 2,
+    "mist-annotations": 2,
+    "joint-annotations": 2,
 }
 
 
@@ -49,15 +51,12 @@ class ConfigModel(BaseModel):
 class PathsConfig(ConfigModel):
     data_root: Path
     output_root: Path
-    frigid_checkpoint: Path
-    frigid_tokenizer: Path
-    frigid_lengths: Path
     coconut: Path
     pubchem: Path
     decoder_weights: Path | None
     encoder_weights: Path | None
     gems: Path
-    peak_targets: Path | None = None
+    isomer_lists: Path | None = None
 
     @field_validator("*")
     @classmethod
@@ -88,6 +87,7 @@ class ValidationConfig(ConfigModel):
     fold_count: Annotated[int, Field(ge=2)]
     subset: Literal["encoder", "deciding"]
     molecules: PositiveInt
+    fold: Annotated[int, Field(ge=0)] = 0
 
 
 class ModelConfig(ConfigModel):
@@ -100,10 +100,9 @@ class ModelConfig(ConfigModel):
     graph_depth: PositiveInt
     heads: PositiveInt
     dropout: Annotated[float, Field(ge=0, lt=1)]
-    bit_candidates: PositiveInt = 256
-    detector_layers: PositiveInt = 2
-    bit_queries: Annotated[int, Field(ge=0)] = 0
-    bit_readout: Literal["separate", "mixed"] = "separate"
+    formula_head: Literal["gaussian", "chain", "listfree"] = "gaussian"
+    cross_residuals: bool = False
+    cross_own: bool = False
 
 
 class DiffusionConfig(ConfigModel):
@@ -126,8 +125,9 @@ class TrainerConfig(ConfigModel):
     detection_weight: Annotated[float, Field(ge=0)]
     warmup_steps: PositiveInt
     num_workers: Annotated[int, Field(ge=0)]
-    precision: Literal["32-true", "16-mixed", "bf16-mixed"]
+    precision: Literal["32-true", "bf16-mixed"]
     library_weights: dict[str, PositiveFloat]
+    np_weight: PositiveFloat = 1.0
     limit_train_batches: PositiveInt | None = None
     limit_val_batches: PositiveInt | None = None
     encoder_only: bool = False
@@ -140,8 +140,6 @@ class GenerationConfig(ConfigModel):
     guesses: Annotated[int, Field(gt=0, le=25)]
     mass_tolerance_ppm: PositiveFloat
     formula_temperature: PositiveFloat
-    refine_start: PositiveInt
-    frigid_samples: Annotated[int, Field(ge=0)]
 
 
 class PretrainingConfig(ConfigModel):
@@ -158,8 +156,8 @@ class EncoderPretrainingConfig(ConfigModel):
     learning_rate: PositiveFloat
     warmup_steps: PositiveInt
     pass_decay: Annotated[float, Field(gt=0, le=1)]
-    replace_fraction: Annotated[float, Field(gt=0, lt=1)]
-    donor_window: PositiveInt
+    replace_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.185
+    donor_window: PositiveInt = 8
 
 
 class ExperimentConfig(ConfigModel):
@@ -303,7 +301,8 @@ def parse_experiment_arguments[T: BaseModel](options: type[T]) -> tuple[T, dict]
     )
     overrides = parse_value(given)
     for key, value in overrides.get("paths", {}).items():
-        overrides["paths"][key] = str(Path(value).expanduser().resolve())
+        if value is not None:
+            overrides["paths"][key] = str(Path(value).expanduser().resolve())
     return arguments, overrides
 
 

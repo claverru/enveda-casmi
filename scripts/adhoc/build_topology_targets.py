@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import load_config
+from enveda_casmi.data.dataset import SIDE_STRUCTURES, STRUCTURES
 from scripts.adhoc.probe_topology_oracle import (
     CARBONYL,
     FURANOSE,
@@ -100,23 +101,31 @@ def run(cli: TopologyCLI) -> None:
         config.structures_dir / "structures.parquet",
         columns=["structure", "metric_key", "smiles"],
     ).sort("structure")
-    with zipfile.ZipFile(config.paths.coconut) as archive:
-        with archive.open(archive.namelist()[0]) as file:
-            coconut = pl.read_csv(
-                file.read(),
-                columns=[
-                    "canonical_smiles",
-                    "standard_inchi_key",
-                    "np_classifier_pathway",
-                ],
-                infer_schema=False,
-            )
+    labelled = structures.height
+    side = pl.read_parquet(
+        config.multiplex_dir / SIDE_STRUCTURES / STRUCTURES,
+        columns=["structure", "metric_key", "smiles"],
+    ).sort("structure")
+    structures = pl.concat([structures, side], how="vertical_relaxed")
+    with (
+        zipfile.ZipFile(config.paths.coconut) as archive,
+        archive.open(archive.namelist()[0]) as file,
+    ):
+        coconut = pl.read_csv(
+            file.read(),
+            columns=[
+                "canonical_smiles",
+                "standard_inchi_key",
+                "np_classifier_pathway",
+            ],
+            infer_schema=False,
+        )
     found = mapped(structures["smiles"].to_list(), cli.workers, "structures")
     pool = mapped(
         coconut["canonical_smiles"].fill_null("").to_list(), cli.workers, "coconut"
     )
     frequency = Counter()
-    for rings, _ in found + pool:
+    for rings, _ in found[:labelled] + pool:
         if rings:
             frequency.update(set(rings))
     vocabulary = [code for code, _ in frequency.most_common(RING_LABELS - 1)]

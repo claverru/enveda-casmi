@@ -1,5 +1,5 @@
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -20,22 +20,27 @@ from enveda_casmi.data.dataset import (
     token_layout,
 )
 from enveda_casmi.data.spectra import SpectrumArrays, mass_corrections
-from enveda_casmi.modeling.encoder import PRIOR_RANGE
-from enveda_casmi.modeling.model import LOG_VARIANCE_RANGE
-from enveda_casmi.modular.fingerprints import MoleculeSpectra, mist_fingerprints
-from enveda_casmi.modular.formulas import FORMULA_TOP, encoder_formulas
-from enveda_casmi.modular.joint import EncoderOutputs, JointModel, blend, load_memory
+from enveda_casmi.modular.fingerprints import (
+    MoleculeSpectra,
+    blended_mist_fingerprints,
+    group_spectra,
+)
+from enveda_casmi.modular.formulas import FORMULA_TOP, formula_state
+from enveda_casmi.modular.joint import (
+    EncoderOutputs,
+    JointModel,
+    load_memory,
+    strip_removed_config,
+)
 
 CHECKPOINT = "joint.pt"
 CONFIG = "config.yaml"
 MOLECULE_BATCH = 16
 MIST_BATCH = 512
-UNKNOWN_STRUCTURE = -2
-MIST_WEIGHT = 0.5
 
 
 def joint_config(folder: Path) -> ExperimentConfig:
-    resolved = yaml.safe_load((folder / CONFIG).read_text())
+    resolved = strip_removed_config(yaml.safe_load((folder / CONFIG).read_text()))
     resolved["paths"]["data_root"] = str(folder)
     resolved["trainer"]["num_workers"] = 0
     return ExperimentConfig.model_validate(resolved)
@@ -70,39 +75,22 @@ class Encoded:
     queries: torch.Tensor | None
     owners: torch.Tensor | None
     masses: np.ndarray
+    spectra: MoleculeSpectra
+    has_mist: np.ndarray
 
 
 def encode_batch(
     joint: JointModel, batch: dict, searched: bool
 ) -> tuple[EncoderOutputs, object, torch.Tensor | None]:
     encoder = joint.model.encoder
-    tokens, padding, strengths, precursor = encoder.backbone_tokens(batch)
-    spectrum, readout = encoder.mixed_memory(
-        tokens,
-        padding,
-        strengths,
-        batch["spectrum_molecule"],
-        batch["molecules"],
-        batch["token_width"],
-    )
-    mean, log_variance = joint.model.formula(spectrum.summary()).chunk(2, dim=-1)
-    log_variance = log_variance.clamp(*LOG_VARIANCE_RANGE)
-    prior, votes, retrieval = encoder.neighbour_prior(batch, precursor)
-    logits = encoder.predictor.logits(
-        readout,
-        padding,
-        batch["spectrum_molecule"],
-        torch.logit(prior.clamp(*PRIOR_RANGE)),
-        batch["peak_tokens"],
-        spectrum,
-    )
+    spectrum, own_logits, logits, votes, retrieval = encoder.encode_molecule(batch)
+    state = formula_state(joint.model, spectrum, joint.tolerance_ppm)
     outputs = EncoderOutputs(
-        mean, log_variance, retrieval, votes, logits, logits.float().sigmoid()
+        state, retrieval, votes, logits, logits.float().sigmoid(), own_logits
     )
     if not searched:
         return outputs, spectrum, None
-    plain = batch | {"timstof": torch.zeros_like(batch["timstof"])}
-    queries = joint.model.encoder.memory.encode(encoder.backbone_tokens(plain)[3])
+    queries = joint.model.encoder.memory.encode(encoder.backbone_tokens(batch)[3])
     return outputs, spectrum, queries.float()
 
 
@@ -126,7 +114,7 @@ def blended_bits(
     )
     if groups["molecule_id"].to_list() != molecule_ids:
         raise ValueError("spectra and molecules differ")
-    means, log_variances, votes, bits, queries, query_owners = [], [], [], [], [], []
+    lists, bits, queries, query_owners = [], [], [], []
     slices = list(groups.iter_slices(MOLECULE_BATCH))
     context = (
         exclusion.installed(joint.model.encoder.memory)
@@ -141,11 +129,13 @@ def blended_bits(
         for first, part in enumerate(tqdm(slices, desc="encode")):
             positions = part["position"].to_list()
             indices = np.concatenate(positions)
-            batch = batch_to(spectrum_tensors(arrays, indices, indices), device)
+            raw = spectrum_tensors(arrays, indices, indices)
+            filtered_counts = (raw["mzs"] > 0).sum(dim=1).numpy()
+            batch = batch_to(raw, device)
             sizes = [len(item) for item in positions]
             owners = np.repeat(np.arange(len(positions)), sizes)
             batch["spectrum_molecule"] = torch.from_numpy(owners).to(device)
-            batch |= token_layout(arrays.counts[indices], owners, len(positions))
+            batch |= token_layout(filtered_counts, owners, len(positions))
             start = first * MOLECULE_BATCH
             own = truths[start : start + len(positions)]
             batch["spectrum_structures"] = torch.from_numpy(own[owners]).to(device)
@@ -153,9 +143,11 @@ def blended_bits(
             if searched:
                 queries.append(found_queries)
                 query_owners.append(batch["spectrum_molecule"] + start)
-            means.append(outputs.mean.float().cpu().numpy())
-            log_variances.append(outputs.log_variance.float().cpu().numpy())
-            votes.extend(outputs.votes)
+            part_masses = torch.tensor(
+                part["neutral_mass"].to_numpy(), dtype=torch.float64, device=device
+            )
+            state = replace(outputs.formula, tolerance_ppm=tolerance)
+            lists.extend(state.lists(part_masses, outputs.votes, FORMULA_TOP))
             bits.append(outputs.bits.float())
             if peaks is not None:
                 kept = spectrum.values[:, :ENCODER_TOKENS]
@@ -165,40 +157,25 @@ def blended_bits(
                 counts[start : start + len(kept)] = (
                     (~spectrum.padding[:, :ENCODER_TOKENS]).sum(dim=1).cpu().numpy()
                 )
+    found = group_spectra(arrays, groups["position"])
+    encoder_bits = torch.cat(bits)
+    mixed, has_mist = blended_mist_fingerprints(
+        joint.fingerprint,
+        found,
+        lists,
+        encoder_bits,
+        MIST_BATCH,
+        device,
+    )
     masses = groups["neutral_mass"].to_numpy().astype(np.float64)
-    lists = encoder_formulas(
-        np.concatenate(means),
-        np.concatenate(log_variances),
-        masses,
-        votes,
-        tolerance,
-        FORMULA_TOP,
-    )
-    positions = np.concatenate([np.array(item) for item in groups["position"]])
-    owners = np.repeat(
-        np.arange(groups.height), [len(item) for item in groups["position"]]
-    )
-    mzs = arrays.mzs[positions]
-    found = MoleculeSpectra(
-        owners=owners,
-        mzs=mzs + arrays.peak_shifts[positions][:, None] * (mzs > 0),
-        heights=arrays.intensities[positions],
-        counts=arrays.counts[positions].astype(np.int64),
-        precursors=arrays.precursors[positions].astype(np.float64),
-        adducts=arrays.adducts[positions].astype(np.int64),
-    )
-    fingerprints = mist_fingerprints(
-        joint.fingerprint, found, lists, MIST_BATCH, device
-    )
-    mixed = blend(
-        torch.cat(bits), torch.from_numpy(fingerprints).to(device), MIST_WEIGHT
-    )
     return Encoded(
         mixed,
         lists,
         torch.cat(queries) if searched else None,
         torch.cat(query_owners) if searched else None,
         masses,
+        found,
+        has_mist,
     )
 
 

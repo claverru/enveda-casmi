@@ -109,9 +109,16 @@ def run(cli: DecoyCLI) -> None:
             desc="fingerprints",
         ):
             usable[start : start + len(found)] = found
-    places = np.arange(len(owners)) - np.searchsorted(owners, owners)
-    slots = np.full((len(stored), DECOYS), -1, np.int32)
-    slots[owners[usable], places[usable]] = np.flatnonzero(usable)
+    kept_indices = np.flatnonzero(usable)
+    kept_owners = owners[kept_indices]
+    places = np.arange(len(kept_owners)) - np.searchsorted(kept_owners, kept_owners)
+    within = places < DECOYS
+    ann_fp = cli.annotations / FINGERPRINTS
+    total_structures = (
+        len(np.load(ann_fp, mmap_mode="r")) if ann_fp.exists() else len(stored)
+    )
+    slots = np.full((total_structures, DECOYS), -1, np.int32)
+    slots[kept_owners[within], places[within]] = kept_indices[within]
     np.save(cli.output / "slots.npy", slots)
     counts = (slots[structures.to_numpy()] >= 0).sum(axis=1)
     stats = {

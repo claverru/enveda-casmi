@@ -4,14 +4,12 @@ seed: 20261101
 paths:
   data_root: ../data
   output_root: ../outputs/training
-  frigid_checkpoint: ../data/external/frigid/ckpt/frigid_pretrained_checkpoints/DLM.ckpt
-  frigid_tokenizer: ../data/external/frigid/tokenizer.json
-  frigid_lengths: ../data/external/frigid/lengths.npy
   coconut: ../data/external/coconut/coconut_csv-11-2026.zip
   pubchem: ../data/external/pubchem/CID-SMILES.gz
   decoder_weights: null
   encoder_weights: null
   gems: ../data/prepared/gems-a
+  isomer_lists: ../outputs/experiments/mist-read-fold
 
 spectra:
   max_peaks: 100
@@ -76,8 +74,6 @@ generation:
   guesses: 25
   mass_tolerance_ppm: 10.0
   formula_temperature: 1.0
-  refine_start: 5
-  frigid_samples: 0
 
 pretraining:
   epochs: 2

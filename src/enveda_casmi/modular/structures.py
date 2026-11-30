@@ -12,14 +12,14 @@ from enveda_casmi.modeling.tokens import SpectrumTokens
 from enveda_casmi.modular.formulas import FormulaList
 
 
-def sample_structures(
+def draw_structures(
     model,
     tokens: SpectrumTokens,
     lists: list[FormulaList],
     samples: int,
     config: ExperimentConfig,
     random: np.random.Generator,
-) -> list[Generation]:
+) -> GraphReader:
     collectors = [Collector(item.formulas, config) for item in lists]
     drawn = [
         (index, item.draw(samples, random))
@@ -38,5 +38,15 @@ def sample_structures(
                 model, tokens, reader.recorders, owners[chosen], formulas[chosen]
             )
             reader.submit()
-    reader.drain()
-    return [collector.result() for collector in collectors]
+    return reader
+
+
+def sample_structures(
+    model,
+    tokens: SpectrumTokens,
+    lists: list[FormulaList],
+    samples: int,
+    config: ExperimentConfig,
+    random: np.random.Generator,
+) -> list[Generation]:
+    return draw_structures(model, tokens, lists, samples, config, random).results()

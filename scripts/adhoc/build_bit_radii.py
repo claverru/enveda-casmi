@@ -51,7 +51,10 @@ def run(cli: BitRadiiCLI) -> None:
         .sort()
         .to_numpy()
     )
-    stored = np.load(config.structures_dir / FINGERPRINTS, mmap_mode="r")
+    labelled_stored = np.load(config.structures_dir / FINGERPRINTS, mmap_mode="r")
+    ann_fp = cli.annotations / FINGERPRINTS
+    stored = np.load(ann_fp, mmap_mode="r") if ann_fp.exists() else labelled_stored
+    structures = structures[structures < len(labelled_stored)]
     bits = config.fingerprint.bits
     masks = np.zeros(stored.shape, np.uint8)
     inner = np.zeros(bits, np.int64)

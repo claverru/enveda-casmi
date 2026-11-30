@@ -26,6 +26,18 @@ class ScoreCLI(CLISettings):
         run(self)
 
 
+def labels(paths: tuple[Path, ...]) -> list[str]:
+    stems = [path.resolve().with_suffix("").parts for path in paths]
+    if len(set(stems)) < len(stems):
+        raise ValueError(f"Submissions must be distinct files: {paths}")
+    depth = next(
+        size
+        for size in range(1, max(map(len, stems)) + 1)
+        if len({stem[-size:] for stem in stems}) == len(stems)
+    )
+    return ["/".join(stem[-depth:]) for stem in stems]
+
+
 def run(cli: ScoreCLI) -> None:
     molecules = pl.read_parquet(cli.root / "molecules.parquet")
     solution = pl.read_csv(cli.root / "solution.csv")
@@ -38,11 +50,12 @@ def run(cli: ScoreCLI) -> None:
 
     answers = {name: key(text) for name, text in solution.iter_rows()}
     frame = molecules.select("molecule_id", "class", "novel", "documented")
-    for path in cli.submissions:
+    names = labels(cli.submissions)
+    for path, label in zip(cli.submissions, names, strict=True):
         guesses = dict(pl.read_csv(path).iter_rows())
         frame = frame.with_columns(
             pl.Series(
-                path.stem,
+                label,
                 [
                     reciprocal_rank(
                         [key(item) for item in parse_guesses(guesses.get(name, ""))],
@@ -52,7 +65,6 @@ def run(cli: ScoreCLI) -> None:
                 ],
             )
         )
-    names = [path.stem for path in cli.submissions]
     subsets = {
         "all": pl.lit(True),
         "class 2": pl.col("class") == "class 2",

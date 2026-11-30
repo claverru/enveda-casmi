@@ -1,0 +1,59 @@
+--- a/scripts/adhoc/build_crossencoder_caches.py
++++ b/scripts/adhoc/build_crossencoder_caches.py
+@@ -360,13 +360,29 @@
+         self.prepared()
+ 
+ 
+-def store_keys(output: Path, packs: tuple[str, ...]) -> tuple[pl.DataFrame, np.ndarray]:
++def listed_rows(path: Path, max_depth: int | None) -> pl.DataFrame:
++    columns = ["molecule", "sid"]
++    if max_depth is None:
++        return pl.read_parquet(path, columns=columns)
++    keep = (
++        ((pl.col("fingerprint_rank") >= 0) & (pl.col("fingerprint_rank") < max_depth))
++        | (pl.col("spectral_rank") >= 0)
++        | (pl.col("novo_rank") >= 0)
++        | pl.col("truth")
++    )
++    ranks = ["fingerprint_rank", "spectral_rank", "novo_rank", "truth"]
++    if "deriv_rank" in pl.read_parquet_schema(path):
++        keep = keep | (pl.col("deriv_rank") >= 0)
++        ranks.append("deriv_rank")
++    return pl.read_parquet(path, columns=columns + ranks).filter(keep).select(columns)
++
++
++def store_keys(
++    output: Path, packs: tuple[str, ...], max_depth: int | None = None
++) -> tuple[pl.DataFrame, np.ndarray]:
+     table = pl.read_parquet(output / STRUCTURES, columns=["key", "smiles"])
+     candidates = [
+-        pl.read_parquet(
+-            pack_directory(output, name) / candidate_file(world),
+-            columns=["molecule", "sid"],
+-        )
++        listed_rows(pack_directory(output, name) / candidate_file(world), max_depth)
+         for name in packs
+         for world in range(len(WORLDS))
+     ]
+@@ -390,6 +406,12 @@
+     )
+ 
+     packs: tuple[str, ...] = Field(description="Pack names whose candidates are read")
++    max_depth: int | None = Field(
++        default=None,
++        description="Predict only the rows a list of this depth reads (fingerprint "
++        "rank below it, every spectral, de novo, derivative and truth row); all rows "
++        "when unset",
++    )
+     released: Path = Field(description="Released GLACIER best.ckpt")
+     checkpoint: Path = Field(description="Fine-tuned GLACIER checkpoint")
+     store: Path = Field(
+@@ -418,7 +440,7 @@
+                 "checkpoint": str(self.checkpoint.resolve()),
+             },
+         )
+-        table, pairs = store_keys(self.output, self.packs)
++        table, pairs = store_keys(self.output, self.packs, self.max_depth)
+         model = load_finetuned(self.checkpoint, self.released, device)
+         added = predict_missing(
+             self.store,

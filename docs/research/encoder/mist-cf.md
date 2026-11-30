@@ -13,7 +13,10 @@ step of the formula → MIST → decoder design; **closed, no go**: our encoder'
 | `data/external/mist-cf/mist_cf_fast_filter.ckpt` (fast filter) | `7e26802251551a23904cd57f3f2f691dfd4aefc8fd4c8fba8e5ee2059c624791` |
 
 From the Hugging Face dataset `roman-bushuiev/MassSpecGym` `models/` (MassSpecGym v1.5, MIT), trained on
-MassSpecGym, so allowed. Port: `src/enveda_casmi/mist_cf/` (`model.py`, `annotation.py`, `inference.py`).
+MassSpecGym, so allowed. Port: `src/enveda_casmi/mist_cf/` (`model.py`, `annotation.py`, `inference.py`), removed
+with `probe_mist_cf_formulas.py` and `build_mist_cf_annotations.py` on 2026-11-24 (in git history). A later review
+found the port's attention added +1 to padded peaks' scores instead of masking them, so batched scoring of candidates
+with different peak counts was off; the comparison below ran with that port.
 
 ## Comparison
 

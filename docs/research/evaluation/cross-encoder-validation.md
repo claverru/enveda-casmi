@@ -1,6 +1,6 @@
 # Cross-encoder validation protocol
 
-**Sets superseded (2026-11-20):** tiers A and B, `held_out.parquet` and the 990 molecules outside MassSpecGym training are replaced by the roles and read fold of [data splits](../../ongoing/data-splits.md); the leakage reasoning still applies.
+**Sets superseded (2026-11-20):** tiers A and B, `held_out.parquet` and the 990 molecules outside MassSpecGym training are replaced by the roles and read fold of [data splits](../../data/data-splits.md); the leakage reasoning still applies.
 
 How to judge the [spectrum-graph cross-encoder](../review/2026-11-16-deep-ranker-design.md) locally. Written
 2026-11-16 from the docs and tables on disk; nothing run. Tags: **[local]** our docs, **[board]** public leaderboard,
@@ -34,7 +34,7 @@ Three rules that follow from the board record:
 ## Which local read predicted the board
 
 Submissions 7-17 from [submissions.yaml](../../validation/submissions.yaml), [board-like metric](board-like-metric.md),
-[submissions table](timstof-eval-set.md#submissions) and the
+[submissions table](timstof-eval-set/kaggle-readiness.md#submissions) and the
 [direction memo](../review/2026-11-16-direction-memo.md). Local gains in points of board-like unless stated.
 
 | # | Change | Kind | Local read | Board | Read that called it |
@@ -93,7 +93,7 @@ from the training pool before the first run:
   merged-64 joint de novo list at 64 samples, same draw across worlds. The joint fine-tune and the MIST fine-tune
   excluded tier A (`held_out.parquet`, by structure, metric key and raw key), but the joint encoder started from the
   screen encoder, which held out only the 2,048 validation molecules [local,
-  [modular pipeline](../../validation/runs/modular-pipeline.md#leakage)]. So these de novo lists are honest for MIST and the
+  [modular pipeline](../../validation/runs/modular-pipeline/first-runs.md#leakage)]. So these de novo lists are honest for MIST and the
   fine-tune, not for the encoder's starting weights: never compare their level with validation's. Decoder
   pretraining did not see them: the joint decoder starts from `pretrain-full-t512-cool`, whose cache excludes every
   labelled structure ([pretraining caches](../../data/pretraining-caches.md)). About 12 min of GPU sampling at the visible-test rate

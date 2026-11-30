@@ -169,11 +169,11 @@ def run(cli: IsomerCLI) -> None:
         desc="molecules",
     ):
         queries = by_structure.get((structure,))
-        texts = group.sort("slot")["smiles"].to_list()
-        if queries is None or any((text, grid[0]) not in lookup for text in texts[:1]):
-            continue
-        texts = [text for text in texts if (text, grid[0]) in lookup]
-        if len(texts) < 2:
+        ordered = group.sort("slot")["smiles"].to_list()
+        texts = [
+            text for text in ordered if all((text, energy) in lookup for energy in grid)
+        ]
+        if queries is None or texts[:1] != ordered[:1] or len(texts) < 2:
             continue
         per_energy = [
             [

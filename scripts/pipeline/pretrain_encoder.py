@@ -8,7 +8,7 @@ from enveda_casmi.cli import describe
 from enveda_casmi.config import ConfigOptions, load_config, parse_experiment_arguments
 from enveda_casmi.data.gems import GemsSpectra, gems_loader
 from enveda_casmi.training.encoder_pretraining import EncoderPretrainingModule
-from enveda_casmi.training.runs import run_trainer, write_run
+from enveda_casmi.training.runs import resumed_step, run_trainer, write_run
 
 CHECKPOINT_STEPS = 20_000
 WEIGHTS = "encoder.pt"
@@ -45,18 +45,33 @@ def main() -> None:
     args, overrides = parse_experiment_arguments(EncoderPretrainOptions)
     config = load_config(args.config, overrides=overrides)
     run_dir = config.paths.output_root / args.run_id
+    if (
+        args.cooldown_from is not None
+        and args.continue_from is not None
+        and resumed_step(args.continue_from) >= args.cooldown_steps
+    ):
+        raise ValueError(
+            "--continue-from with --cooldown-from must be a checkpoint of that "
+            "cooldown, before --cooldown-steps"
+        )
     run_dir.mkdir(parents=True, exist_ok=False)
     resolved = config.model_dump(mode="json")
     write_run(run_dir, args.config, overrides, resolved)
-    torch.manual_seed(config.seed)
+    state = None
+    seed = config.seed
+    if args.cooldown_from is not None:
+        state = torch.load(args.cooldown_from, map_location="cpu", weights_only=False)
+        seed += int(state["global_step"]) + 1
+    if args.continue_from is not None:
+        seed += resumed_step(args.continue_from) + 1
+    torch.manual_seed(seed)
     dataset = GemsSpectra(config.paths.gems, config.spectra.min_peaks)
     loader = gems_loader(
         dataset, config.encoder_pretraining.batch_size, config.trainer.num_workers
     )
     module = EncoderPretrainingModule(resolved)
     limits = {}
-    if args.cooldown_from is not None:
-        state = torch.load(args.cooldown_from, map_location="cpu", weights_only=False)
+    if state is not None:
         module.load_state_dict(state["state_dict"])
         module.cooldown = (args.cooldown_steps, args.cooldown_rate)
         limits["max_steps"] = args.cooldown_steps

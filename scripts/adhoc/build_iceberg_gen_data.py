@@ -95,8 +95,7 @@ def validation_rows(cli: BuildCLI, config, held: pl.DataFrame) -> pl.DataFrame:
         pl.col("structure").cast(pl.Int64), "library"
     )
     chosen = (
-        held.filter(pl.col("source") == "probe-isomer-negatives-20k")
-        .join(libraries, on="structure")
+        held.join(libraries, on="structure")
         .filter(pl.col("library") != "enveda-180")
         .select("structure")
         .unique()
@@ -240,8 +239,9 @@ def run(cli: BuildCLI) -> None:
     config = load_config(cli.config)
     found = trees(cli.labels)
     rows, held, stats = training_rows(
-        SimpleNamespace(workers=cli.workers), config
+        SimpleNamespace(workers=cli.workers, fold=0, exclude_keys=None), config
     )
+    rows = rows.filter(pl.col("ingest_lib") != "multiplex")
     stats["training_rows_all_adducts"] = rows.height
     stats["training_rows_missing_energy_dropped"] = rows.filter(
         pl.col("energy").is_null()

@@ -2,7 +2,7 @@
 
 Design only, written 2026-11-11; nothing was run. Sources: the code at `2227ec1` plus working changes
 (`inference/pipeline.py`, `inference/ranking.py`, `modeling/bits.py`, `modeling/memory.py`, `training/lightning.py`),
-[timsTOF evaluation set](../evaluation/timstof-eval-set.md), [candidate re-ranking](candidate-reranking.md),
+[timsTOF evaluation set](../evaluation/timstof-eval-set/INDEX.md), [candidate re-ranking](candidate-reranking.md),
 [analogue channel](analogue-channel.md), [public notebooks](../public-notebooks.md). Tags: **[local]** measured in
 this repository, **[est.]** my estimate, **[lit.]** literature as recorded in our docs or from memory, not re-read
 today.

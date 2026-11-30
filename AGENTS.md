@@ -39,7 +39,9 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - Keep experiments reproducible: record configurations, random seeds, and validation results.
 - The user launches training, detached from agent sessions.
 - Check GPU usage before launching anything in GPU.
-- Don't run any long process (training, probe, simulation, etc) that hasn't been fully optimized. 
+- Before running any expected long process (training, probe, simulation, cache build, etc.), profile and accelerate it first.
+- Always give an ETA when running anything.
+- Before proposing experiments or changes, check [docs/validation/submissions.yaml](docs/validation/submissions.yaml), [docs/backlog/closed-ideas.md](docs/backlog/closed-ideas.md), [docs/ongoing/](docs/ongoing/INDEX.md) and the latest runs in `outputs/`, and answer with the top 1-3 focused, highest-impact options.
 
 ## Work tracking
 

@@ -13,6 +13,7 @@ from enveda_casmi.data.spectra import (
     GNPS_TIMSTOF,
     POSITIVE_UNCORRECTED,
 )
+from scripts.tools.build_timstof_eval import ADDUCT_TOLERANCE_PPM
 
 LIBRARIES = ("gnps", "enveda-np-examples", "enveda-180")
 MIN_PEAKS = 5
@@ -42,7 +43,7 @@ class BuildCLI(CLISettings):
         "has timsTOF spectra in train (GNPS, enveda-np-examples, Enveda-180), queried by "
         "those timsTOF spectra only; test adducts, at least 5 peaks, at most 16 spectra "
         "a molecule, positive-mode Enveda m/z corrected for the electron mass as the "
-        "hidden test is; molecules.parquet keeps the library and metric key so replays "
+        "hidden test is, precursors within the adduct tolerance of the molecule's mass; molecules.parquet keeps the library and metric key so replays "
         "can exclude each molecule's own structure"
     )
 
@@ -81,6 +82,7 @@ def build(cli: BuildCLI) -> None:
         .collect()
         .join(smiles, on="normalized_smiles")
         .with_columns(
+            molecule_id=pl.format("h_{}", pl.col("structure").rank("dense")),
             ionization_mode=pl.when(positive)
             .then(pl.lit("positive"))
             .otherwise(pl.lit("negative")),
@@ -89,6 +91,18 @@ def build(cli: BuildCLI) -> None:
             ms2_mzs=shift.then(
                 pl.col("ms2_mzs").list.eval(pl.element() - ELECTRON_MASS)
             ).otherwise(pl.col("ms2_mzs")),
+        )
+        .filter(
+            (
+                pl.col("precursor_mz")
+                - pl.col("mass")
+                - pl.col("adduct").replace_strict(
+                    ADDUCT_SHIFTS, return_dtype=pl.Float64
+                )
+            ).abs()
+            / pl.col("precursor_mz")
+            * 1e6
+            <= ADDUCT_TOLERANCE_PPM
         )
         .with_columns(
             draw=pl.int_range(pl.len()).shuffle(SEED).over("structure"),
@@ -101,7 +115,6 @@ def build(cli: BuildCLI) -> None:
         .filter(pl.col("draw") < MAX_SPECTRA)
         .sort("structure", "draw")
         .with_columns(
-            molecule_id=pl.format("h_{}", pl.col("structure").rank("dense")),
             spectrum_id=pl.format("hs_{}", pl.int_range(pl.len())),
         )
     )

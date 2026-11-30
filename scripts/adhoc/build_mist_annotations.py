@@ -62,14 +62,17 @@ class AnnotationCLI(CLISettings):
     fragments: int = Field(
         default=FRAGMENTS, description="Strongest assigned peaks kept a spectrum"
     )
+    fold: int = Field(
+        default=0, ge=0, description="Validation fold held out (0..fold_count-1)"
+    )
 
     def cli_cmd(self) -> None:
         run(self)
 
 
 def training_rows(cli: AnnotationCLI, config) -> tuple[pl.DataFrame, dict]:
-    train, _, _ = role_rows(config)
-    side = multiplex_rows(config, certain_only=True).drop("certain")
+    train, _, _ = role_rows(config, fold=cli.fold)
+    side = multiplex_rows(config, certain_only=True, fold=cli.fold).drop("certain")
     rows = (
         pl.concat([train.select(side.columns), side], how="vertical_relaxed")
         .filter(pl.col("adduct_id").is_in(TEST_ADDUCT_IDS))
@@ -98,12 +101,12 @@ def training_rows(cli: AnnotationCLI, config) -> tuple[pl.DataFrame, dict]:
     return rows, stats
 
 
-def validation_keys(config) -> pl.Series:
-    return role_rows(config)[2]["metric_key"].unique()
+def validation_keys(config, fold: int | None = None) -> pl.Series:
+    return role_rows(config, fold=fold)[2]["metric_key"].unique()
 
 
 def simulated_rows(cli: AnnotationCLI, config) -> tuple:
-    held = validation_keys(config)
+    held = validation_keys(config, fold=cli.fold)
     shards, frames, fingerprints, formulas = [], [], [], []
     offset = 0
     total = 0

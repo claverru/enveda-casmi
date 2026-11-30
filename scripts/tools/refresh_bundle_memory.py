@@ -19,7 +19,7 @@ from enveda_casmi.modeling.memory import (
     without_structures,
 )
 from enveda_casmi.modeling.model import MoleculeModel
-from enveda_casmi.training.lightning import bank_rows, role_rows
+from enveda_casmi.training.splits import bank_rows, role_rows
 
 MODEL = "model.pt"
 CONFIG = "config.yaml"
@@ -67,6 +67,7 @@ class RefreshCLI(CLISettings):
                 f"weights differ: {missing[:5]} {loaded.unexpected_keys[:5]}"
             )
         model.encoder.memory.load_structures(config.structures_dir)
+        model.encoder.memory.reset()
         model.to(torch.device("cuda")).eval()
         held = pl.DataFrame(schema={"structure": pl.Int32})
         if self.evaluation:

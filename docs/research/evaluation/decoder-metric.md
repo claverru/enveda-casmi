@@ -30,7 +30,7 @@ benchmark logs.
 
 ## 1. Recommended protocol
 
-The molecule sets below (fold-0 structures, `fold_rows`) are superseded by [data splits](../../ongoing/data-splits.md).
+The molecule sets below (fold-0 structures, `fold_rows`) are superseded by [data splits](../../data/data-splits.md).
 
 | Item | Decoder pretraining (fingerprint → molecule) | Fine-tuning (spectrum → molecule) |
 |---|---|---|

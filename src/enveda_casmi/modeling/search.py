@@ -29,21 +29,22 @@ def filtered_scores(
     BK: tl.constexpr,
 ):
     query_blocks = tl.cdiv(query_count, BQ)
-    asked = tl.program_id(0) % query_blocks * BQ + tl.arange(0, BQ)
-    rows = tl.program_id(0) // query_blocks * BR + tl.arange(0, BR)
+    asked = (tl.program_id(0) % query_blocks * BQ + tl.arange(0, BQ)).to(tl.int64)
+    rows = (tl.program_id(0) // query_blocks * BR + tl.arange(0, BR)).to(tl.int64)
     depth = tl.arange(0, BK)
     live_queries = asked < query_count
     live_rows = rows < row_count
     total = tl.zeros((BQ, BR), dtype=tl.float32)
     for start in range(0, DEPTH, BK):
+        live_depth = (start + depth) < DEPTH
         left = tl.load(
             queries + asked[:, None] * DEPTH + (start + depth)[None, :],
-            mask=live_queries[:, None],
+            mask=live_queries[:, None] & live_depth[None, :],
             other=0.0,
         )
         right = tl.load(
             bank + rows[None, :] * DEPTH + (start + depth)[:, None],
-            mask=live_rows[None, :],
+            mask=live_rows[None, :] & live_depth[:, None],
             other=0.0,
         )
         total = tl.dot(left, right, total)
@@ -66,6 +67,8 @@ def fused_top_scores(
     queries: torch.Tensor, bank: torch.Tensor, k: int
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     count, depth = queries.shape
+    if len(bank) < SAMPLE_STRIDE * k:
+        return None
     sampled = (queries @ bank[::SAMPLE_STRIDE].T).topk(k, dim=1).values
     thresholds = sampled[:, -1].float() - MARGIN
     kept_scores = queries.new_full((count, CAPACITY), -torch.inf, dtype=torch.float32)
@@ -74,7 +77,7 @@ def fused_top_scores(
     grid = (triton.cdiv(len(bank), BLOCK_ROWS) * triton.cdiv(count, BLOCK_QUERIES),)
     filtered_scores[grid](
         queries.contiguous(),
-        bank,
+        bank.contiguous(),
         thresholds,
         kept_scores,
         kept_rows,

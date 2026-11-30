@@ -1,11 +1,15 @@
 # Attention inside the encoder's bit head (queued 2026-11-15)
 
+**Superseded (2026-11-23):** the detector was removed in the role-table encoder screens (run 1 of the
+[encoder overnight queue](encoder-roles-queue.md): level on isomer RR and retrieval, about a point
+of true mass lost); `bit_candidates`, `detector_layers` and `bit_queries` left `ModelConfig`.
+
 The encoder's fingerprint is a per-peak `nn.Linear(dim, 4096)` pooled over peaks and spectra plus the kNN prior: every
 bit an independent logit. The only bit-bit attention, `BitPredictor`'s 2-layer detector (self-attention among the top
 64 bit tokens, cross-attention to the spectrum tokens), fed a gate on the decoder's bit tokens; the fingerprint that
 the fingerprint loss, the MIST blend, retrieval and the top-64 choice read never saw it. Evidence that bits depend on
-each other: the radius oracle ([modular pipeline (0b)](modular-pipeline.md#0b-radius-split-oracle-on-joint-finetune-2026-11-15-1210-1221-radius-0-1-carries-the-gap))
-and the frozen-input bit refiner v1 ([MIST fine-tune](mist-finetune.md#bit-refiner-self-attention-across-candidate-bits-queued-2026-11-15)),
+each other: the radius oracle ([modular pipeline (0b)](modular-pipeline/overnight-frozen-encoder.md#0b-radius-split-oracle-on-joint-finetune-2026-11-15-1210-1221-radius-0-1-carries-the-gap))
+and the frozen-input bit refiner v1 ([MIST fine-tune](mist-finetune/objectives.md#bit-refiner-self-attention-across-candidate-bits-queued-2026-11-15)),
 which on novel validation molecules lifted radius-2 recall .416 → .454 and radius 0-1 precision .507 → .563 without
 retraining anything else.
 

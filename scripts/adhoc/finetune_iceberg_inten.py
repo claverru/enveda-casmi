@@ -412,14 +412,17 @@ def generate(cli: FinetuneCLI) -> None:
 
 
 class CompactTrees(torch.utils.data.Dataset):
-    def __init__(self, source, path: Path):
+    def __init__(self, source, paths: list[Path], spec_shards: dict[str, int]):
         self.processor = source.tree_processor
-        self.path = path
-        self.database = None
+        self.paths = paths
+        self.databases: dict[int, object] = {}
         names = source.spec_names
         self.names = np.array(names)
         self.specs = np.array(
             [source.name_to_dict[name]["magma_file"][0] for name in names]
+        )
+        self.shards = np.array(
+            [spec_shards[str(spec)] for spec in self.specs], dtype=np.int32
         )
         self.energies = np.array(
             [source.name_to_dict[name]["magma_file"][1] for name in names]
@@ -436,11 +439,12 @@ class CompactTrees(torch.utils.data.Dataset):
     def __getitem__(self, index: int) -> dict:
         from ms_pred import common
 
-        if self.database is None:
-            self.database = common.PredSpecDB(self.path)
-        spec = self.database.read(
-            str(self.specs[index]), str(self.energies[index]), None
-        )
+        shard = int(self.shards[index])
+        database = self.databases.get(shard)
+        if database is None:
+            database = common.PredSpecDB(self.paths[shard])
+            self.databases[shard] = database
+        spec = database.read(str(self.specs[index]), str(self.energies[index]), None)
         found = {
             "name": str(self.names[index]),
             "adduct": int(self.adducts[index]),
@@ -458,14 +462,22 @@ def datasets(cli: FinetuneCLI, hparams: dict):
     labels = pd.read_csv(cli.data / "labels.tsv", sep="\t")
     folds = pd.read_csv(cli.data / "splits" / "split.tsv", sep="\t")
     labels = labels.merge(folds, on="spec")
-    written = set(
-        common.PredSpecDB(cli.output / "dags" / f"{SHARD}.hdf5").get_all_names()
-    )
+    dags_dir = cli.output / "dags"
+    merged = dags_dir / f"{SHARD}.hdf5"
+    paths = [merged] if merged.exists() else sorted(dags_dir.glob(f"{SHARD}_shard*.hdf5"))
+    if not paths:
+        raise FileNotFoundError(f"no {SHARD} hdf5 files under {dags_dir}")
+    spec_shards: dict[str, int] = {}
+    for shard_idx, path in enumerate(paths):
+        db = common.PredSpecDB(path)
+        for name in db.get_all_names():
+            spec_shards[name] = shard_idx
+        db.close()
     energies = pl.read_parquet(cli.data / "rows.parquet", columns=["spec", "ce"])
     keys = {
         f"{name}_collision {energy}": (name, str(energy), None)
         for name, energy in energies.iter_rows()
-        if name in written
+        if name in spec_shards
     }
     processor = dag_data.TreeProcessor(
         pe_embed_k=hparams["pe_embed_k"],
@@ -479,12 +491,13 @@ def datasets(cli: FinetuneCLI, hparams: dict):
         found[fold] = CompactTrees(
             dag_data.IntenDataset(
                 labels[labels["Fold"] == fold].drop(columns="Fold"),
-                magma_h5=cli.output / "dags" / f"{SHARD}.hdf5",
+                magma_h5=paths[0],
                 magma_map=keys,
                 num_workers=cli.workers,
                 tree_processor=processor,
             ),
-            cli.output / "dags" / f"{SHARD}.hdf5",
+            paths,
+            spec_shards,
         )
     return found
 
@@ -503,7 +516,7 @@ def train(cli: FinetuneCLI) -> None:
     torch.multiprocessing.set_sharing_strategy("file_system")
     logging.basicConfig(level=logging.INFO)
     fast_ggnn()
-    L.seed_everything(cli.seed)
+    L.seed_everything(cli.seed, workers=True)
     released = cli.released / "inten_contr" / "best.ckpt"
     model = inten_model.IntenGNN.load_from_checkpoint(
         str(released),

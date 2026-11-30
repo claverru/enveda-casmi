@@ -1,9 +1,13 @@
 # Joint pipeline: what to run next (2026-11-14, 23:20)
 
-Research on the day's joint runs ([modular joint pipeline](../../validation/runs/modular-pipeline.md)); nothing trained
+Research on the day's joint runs ([modular joint pipeline](../../validation/runs/modular-pipeline/INDEX.md)); nothing trained
 here. CPU probes on saved rows and samples, scripts and outputs in
 `outputs/experiments/modular-pipeline/next-probes/` (`novo*.py` samples, `rows.py` evaluation rows, `bits*.py` bit
 tokens, `cls.py` classes, `rr.py` run flips and rerank).
+
+**Predates the 2026-11-24 fixes.** Every joint run here was trained before the
+[teacher-fade and joint-sampler fixes](../../validation/runs/role-table-length-runs.md#cooldown-and-joint-sampler-fixes-2026-11-24)
+(each joint epoch redrew the same weighted sample), so its local reads may be off; board scores are unaffected.
 
 ## Overnight line
 
@@ -141,7 +145,7 @@ molecules), a 400-step profile before each launch, final read on 2,016 molecules
 | 1 | **Frozen encoder** | Finding 3: the encoder only jolts | Encoder in `eval()` under `no_grad`; drop formula NLL, retrieval loss, encoder bit BCE and the encoder's optimizer group | about 35 min (step about 130 ms [est.]) | Found ≥ .285 on 2,016 and formula top-1 ≥ .89 at every epoch → new base. Below → keep training it with the decoder gradient detached from the bit head |
 | 2 | Decoder loss stopped before MIST (on 1) | End to end into MIST adds nothing beyond MIST's own loss; never measured | `detach()` on the mixed MIST probabilities; MIST keeps its fingerprint loss | about 35 min | Within ±.015 → MIST and decoder train apart from here (fixed fingerprints, decoder step about 55 ms). Lower by > .015 → end to end stays |
 | 3 | **Decoder reads MIST's fragment tokens** (on 1) | 27% of novel true bits are in neither top 64; each MIST token is a fragment formula the decoder can place, information the Morgan top 64 drops; the old fine-tune's decoder used peak tokens (`ft-nopeak-h` −.010 bit quality) | MIST's token states before its last layer (truth's annotation in training, top-1 formula at evaluation, up to 4 spectra) → one zero-initialised `Linear` to the token width → concatenated to the 64 bit tokens | about 45 min; profile the longer memory first | Found +.03 on 2,016 or novel +.03 → keep, then 3b: bit tokens from MIST only. Under +.015 → the interface is not the limit; close |
-| 4 | MIST-only fingerprint (on 1) | Finding 1: on novel molecules the encoder's bits add recall .015 and pull to neighbours; de novo is for class 3 | `--mist-weight 1` in training and evaluation; the encoder gives the formula list only, so training needs no encoder forward (candidates are cached) | about 25 min (step about 100 ms [est.]) | Novel ≥ base − .01 and all ≥ base − .02 → the encoder leaves the fingerprint path. Else the mean stays |
+| 4 | MIST-only fingerprint (on 1) | Finding 1: on novel molecules the encoder's bits add recall .015 and pull to neighbours; de novo is for class 3 | `--mist-weight 1` in training and evaluation (cannot be run: the flag was removed on 2026-11-29, the blend is fixed at 0.5/0.5); the encoder gives the formula list only, so training needs no encoder forward (candidates are cached) | about 25 min (step about 100 ms [est.]) | Novel ≥ base − .01 and all ≥ base − .02 → the encoder leaves the fingerprint path. Else the mean stays |
 | 5 | MIST on all spectra (`96-joint-all-spectra.sh`, built; not started at 23:20, GPU idle) | Training sees one spectrum, evaluation the pooled set; pooled MIST is +.04 cosine on novel | `--spectra-per-molecule 4` | about 50 min [est.] | Found +.015 on 2,016 → default. Run it on the frozen-encoder base if 1 passes |
 | 6 | CPU, beside the GPU: version 5 refit with the joint list at 64 samples and `novo_share × in_fingerprint` | Finding 4 | `probe_joint_novo_rerank.py` with the version 5 priors | about 30 min CPU | Board-like ≥ .415 (version 5 is .402) → package for the user's decision |
 

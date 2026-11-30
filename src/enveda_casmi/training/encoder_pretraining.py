@@ -60,7 +60,10 @@ class EncoderPretrainingModule(ClippedModule):
         window = self.config.encoder_pretraining.donor_window
         steps = torch.randint(1, window + 1, (size,), device=device)
         signs = torch.randint(0, 2, (size,), device=device) * 2 - 1
-        return order[(rank + steps * signs) % size]
+        place = rank + steps * signs
+        outside = (place < 0) | (place >= size)
+        place = torch.where(outside, rank - steps * signs, place)
+        return order[place.clamp(0, size - 1)]
 
     def clean_masses(
         self, mzs: torch.Tensor, precursors: torch.Tensor, chosen: torch.Tensor
@@ -83,7 +86,7 @@ class EncoderPretrainingModule(ClippedModule):
         usable = (
             chosen
             & (drawn > 0)
-            & (drawn < precursors[:, None])
+            & (drawn <= precursors[:, None] + self.config.spectra.precursor_margin)
             & ~collide
             & distinct[:, None]
         )

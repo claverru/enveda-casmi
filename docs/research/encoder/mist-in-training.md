@@ -7,8 +7,8 @@ Design research for the queue that follows the formula-only screen
 probabilities); spectra + formula → MIST → fingerprint; formula + fingerprint → our pretrained decoder → structure.
 Nothing was trained here. Project revision `10a24e2` plus working changes; CPU probes only, on the MIST fine-tune's
 `final.ckpt` minutes after it finished. The official fine-tune readout belongs to
-[MIST fine-tune](../../validation/runs/mist-finetune.md); the joint model is in
-[Modular joint pipeline](../../validation/runs/modular-pipeline.md).
+[MIST fine-tune](../../validation/runs/mist-finetune/INDEX.md); the joint model is in
+[Modular joint pipeline](../../validation/runs/modular-pipeline/INDEX.md).
 
 ## Verdict
 
@@ -214,7 +214,7 @@ drop between 129-512 (.900) and 513-2,048 (.778) at a 90 Da difference is what p
 
 ### 4. Joint fine-tune with soft formulas
 
-The build in [Modular joint pipeline](../../validation/runs/modular-pipeline.md). Recommendations for its first run:
+The build in [Modular joint pipeline](../../validation/runs/modular-pipeline/INDEX.md). Recommendations for its first run:
 
 - **No schedule from true to predicted formulas.** The decoder's atoms are the truth's, so a list without the truth
   teaches nothing usable; the build's list (truth plus the encoder's three best others, weights from the encoder

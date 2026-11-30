@@ -10,9 +10,29 @@ from enveda_casmi.modeling.peaks import MZ_FREQUENCIES, LightPeakEncoder, encode
 from enveda_casmi.modeling.tokens import ConditionedTokens, SpectrumTokens
 
 ENERGY_SCALE = 100.0
-SIGNAL_SCALE = 10.0
 MAX_TOKENS = 128
-PRIOR_RANGE = (0.01, 0.99)
+CONTEXT_SCALARS = 2
+LEGACY_CONTEXT_SCALARS = 4
+LEGACY_SIGNAL_LEVEL = -1.0
+LEGACY_SIGNAL_SCALE = 10.0
+
+
+def adapt_pretrained_context(state: dict) -> dict:
+    weight_key = "encoder.context.0.weight"
+    bias_key = "encoder.context.0.bias"
+    weight = state.get(weight_key)
+    expected = 2 * MZ_FREQUENCIES + CONTEXT_SCALARS
+    legacy = 2 * MZ_FREQUENCIES + LEGACY_CONTEXT_SCALARS
+    if weight is None or weight.shape[1] != legacy:
+        return state
+    adapted = dict(state)
+    adapted[weight_key] = weight[:, :expected].contiguous()
+    if bias_key in state:
+        adapted[bias_key] = (
+            state[bias_key]
+            + weight[:, expected] * (LEGACY_SIGNAL_LEVEL / LEGACY_SIGNAL_SCALE)
+        ).contiguous()
+    return adapted
 
 
 class SpectrumBackbone(nn.Module):
@@ -21,7 +41,9 @@ class SpectrumBackbone(nn.Module):
         dim = config.model.dim
         self.peaks = LightPeakEncoder(config)
         self.context = nn.Sequential(
-            nn.Linear(2 * MZ_FREQUENCIES + 4, dim), nn.GELU(), nn.Linear(dim, dim)
+            nn.Linear(2 * MZ_FREQUENCIES + CONTEXT_SCALARS, dim),
+            nn.GELU(),
+            nn.Linear(dim, dim),
         )
         self.adduct = nn.Embedding(OTHER_ADDUCT + 1, dim)
 
@@ -34,8 +56,6 @@ class SpectrumBackbone(nn.Module):
                         [
                             batch["energies"] / ENERGY_SCALE,
                             batch["energy_spans"] / ENERGY_SCALE,
-                            batch["signal_levels"] / SIGNAL_SCALE,
-                            batch["timstof"],
                         ],
                         dim=1,
                     ),
@@ -53,9 +73,10 @@ class SpectrumBackbone(nn.Module):
 
 
 class SpectrumEncoder(SpectrumBackbone):
-    def __init__(self, config: ExperimentConfig):
+    def __init__(self, config: ExperimentConfig, with_memory: bool = True):
         super().__init__(config)
         dim = config.model.dim
+        head = dim // config.model.heads
         self.mixing = nn.TransformerEncoderLayer(
             d_model=dim,
             nhead=config.model.heads,
@@ -65,18 +86,16 @@ class SpectrumEncoder(SpectrumBackbone):
             batch_first=True,
             norm_first=True,
         )
+        self.mixing_query_norm = nn.LayerNorm(head)
+        self.mixing_key_norm = nn.LayerNorm(head)
         self.norm = nn.LayerNorm(dim)
-        self.readout = config.model.bit_readout
         self.predictor = BitPredictor(
             config.fingerprint.bits,
             dim,
             config.model.heads,
-            config.model.bit_candidates,
-            config.model.detector_layers,
-            config.model.bit_queries,
-            config.paths.peak_targets is not None,
+            cross_own=config.model.cross_own,
         )
-        self.memory = EmbeddingMemory(config)
+        self.memory = EmbeddingMemory(config) if with_memory else None
 
     def spectrum_memory(
         self,
@@ -87,24 +106,9 @@ class SpectrumEncoder(SpectrumBackbone):
         molecules: int,
         width: int,
     ) -> SpectrumTokens:
-        spectrum, _ = self.mixed_memory(
-            tokens, padding, strengths, owners, molecules, width
-        )
-        return spectrum
-
-    def mixed_memory(
-        self,
-        tokens: torch.Tensor,
-        padding: torch.Tensor,
-        strengths: torch.Tensor,
-        owners: torch.Tensor,
-        molecules: int,
-        width: int,
-    ) -> tuple[SpectrumTokens, torch.Tensor]:
-        memory, memory_padding, slots = self.assemble(
+        memory, memory_padding, _ = self.assemble(
             tokens, padding, owners, molecules, width
         )
-        unmixed, kept = memory, None
         if width > MAX_TOKENS:
             packed, _, _ = self.assemble(
                 strengths.unsqueeze(-1), padding, owners, molecules, width
@@ -114,20 +118,17 @@ class SpectrumEncoder(SpectrumBackbone):
             kept = kept.unsqueeze(-1).expand(-1, -1, memory.shape[-1])
             memory = memory.gather(1, kept)
             memory_padding = memory_padding.gather(1, kept[..., 0])
-        mixed = encoder_layer(self.mixing, memory, memory_padding)
-        spectrum = SpectrumTokens(self.norm(mixed), memory_padding)
-        if self.readout == "separate":
-            return spectrum, tokens
-        mixed = mixed.to(unmixed.dtype)
-        if kept is not None:
-            mixed = unmixed.scatter(1, kept, mixed)
-        rows = owners.unsqueeze(1).expand_as(slots)
-        readout = mixed[rows, slots.clamp(max=width - 1)]
-        return spectrum, torch.where(padding.unsqueeze(-1), tokens, readout)
+        mixed = encoder_layer(
+            self.mixing,
+            memory,
+            memory_padding,
+            (self.mixing_query_norm, self.mixing_key_norm),
+        )
+        return SpectrumTokens(self.norm(mixed), memory_padding)
 
-    def neighbour_prior(
+    def neighbour_state(
         self, batch: dict, precursor: torch.Tensor
-    ) -> tuple[torch.Tensor, list | None, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list | None, torch.Tensor]:
         owners = batch["spectrum_molecule"]
         structures = batch["spectrum_structures"]
         queries = self.memory.encode(precursor)
@@ -135,35 +136,81 @@ class SpectrumEncoder(SpectrumBackbone):
             queries.detach(), structures
         )
         molecules = batch["molecules"]
-        prior = self.memory.prior(found, scores, owners, molecules)
-        retrieval = self.memory.retrieval_loss(
-            queries, fetched, fetched_owners, structures, batch.get("spectrum_certain")
-        )
+        spectrum_prior, cos_max, empty = self.memory.spectrum_prior(found, scores)
         if self.training:
+            retrieval = self.memory.retrieval_loss(
+                queries,
+                fetched,
+                fetched_owners,
+                structures,
+                batch.get("spectrum_certain"),
+            )
             self.memory.update(batch["spectrum_rows"], queries.detach(), structures)
-            return prior, None, retrieval
+            return spectrum_prior, cos_max, empty, None, retrieval
         votes = self.memory.formula_votes(found, scores, owners, molecules)
-        return prior, votes, retrieval
+        retrieval = (
+            self.memory.retrieval_loss(
+                queries,
+                fetched,
+                fetched_owners,
+                structures,
+                batch.get("spectrum_certain"),
+            )
+            if (structures >= 0).all()
+            else precursor.new_zeros(())
+        )
+        return spectrum_prior, cos_max, empty, votes, retrieval
 
-    def forward(self, batch: dict) -> ConditionedTokens:
+    def encode_molecule(
+        self,
+        batch: dict,
+        prior_only: bool = False,
+    ) -> tuple[
+        SpectrumTokens,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        list | None,
+        torch.Tensor | None,
+    ]:
         tokens, padding, strengths, precursor = self.backbone_tokens(batch)
         owners = batch["spectrum_molecule"]
-        spectrum, readout = self.mixed_memory(
-            tokens, padding, strengths, owners, batch["molecules"], batch["token_width"]
+        molecules = batch["molecules"]
+        spectrum = self.spectrum_memory(
+            tokens, padding, strengths, owners, molecules, batch["token_width"]
         )
-        probabilities, votes, retrieval = self.neighbour_prior(batch, precursor)
-        prior = torch.logit(probabilities.clamp(*PRIOR_RANGE))
-        logits = self.predictor.logits(
-            readout, padding, owners, prior, batch["peak_tokens"], spectrum
+        spectrum_prior, cos_max, empty, votes, retrieval = self.neighbour_state(
+            batch, precursor
         )
+        if prior_only:
+            total = spectrum_prior.new_zeros(
+                molecules, spectrum_prior.shape[-1]
+            ).index_add(0, owners, spectrum_prior)
+            ones = spectrum_prior.new_ones(len(owners))
+            sizes = spectrum_prior.new_zeros(molecules).index_add(0, owners, ones)
+            return spectrum, None, total / sizes.clamp(min=1).unsqueeze(1), votes, retrieval
+        own_logits = self.predictor.own.molecule_logits(
+            tokens, padding, owners, molecules
+        )
+        if self.predictor.cross_own is not None:
+            own_logits = own_logits + self.predictor.cross_own(
+                spectrum.values, spectrum.padding
+            )
+        fused_logits = self.predictor.fusion(
+            own_logits,
+            spectrum_prior,
+            empty,
+            owners,
+            molecules,
+            self.memory.marginal(),
+            cos_max,
+        )
+        return spectrum, own_logits, fused_logits, votes, retrieval
+
+    def forward(self, batch: dict) -> ConditionedTokens:
+        spectrum, own_logits, logits, votes, retrieval = self.encode_molecule(batch)
         bits, bit_padding, detection, chosen = self.predictor.tokens(
             logits, batch, spectrum
         )
-        peak_logits = None
-        if "peak_spectra" in batch:
-            peak_logits = self.predictor.peak_logits(
-                readout, batch["peak_spectra"], batch["peak_positions"]
-            )
         return ConditionedTokens(
             torch.cat([spectrum.values, bits], dim=1),
             torch.cat([spectrum.padding, bit_padding], dim=1),
@@ -173,7 +220,7 @@ class SpectrumEncoder(SpectrumBackbone):
             retrieval,
             detection,
             chosen,
-            peak_logits,
+            own_logits,
         )
 
     @staticmethod

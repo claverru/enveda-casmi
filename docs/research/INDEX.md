@@ -5,7 +5,7 @@ and adopted. Run results themselves are in the [run logs](../validation/runs/IND
 
 | Read when | Document |
 |---|---|
-| Looking into the spectrum encoder, retrieval and candidate ranking: kNN prior and retrieval training, GLACIER and MIST forward and fingerprint models, the candidate scorer, bit heads, found against bit precision, false tokens, rare bits and novel molecules, encoder pretraining objectives | [Encoder](encoder/INDEX.md) |
+| Looking into the spectrum encoder, retrieval and candidate ranking: kNN prior and retrieval training, GLACIER and MIST forward and fingerprint models, the candidate scorer and the one-model ranker design, bit heads, found against bit precision, false tokens, rare bits and novel molecules, encoder pretraining objectives | [Encoder](encoder/INDEX.md) |
 | Looking into how the decoder takes fingerprint bits: token count, strength, binary or sampled sets, simulated-encoder bits in pretraining | [Bit inputs](bit-inputs/INDEX.md) |
 | Looking into the graph decoder: input and loss simplification, ring excess and ring grammar, joint hydrogens, 3D leakage, decoder size for the full cache | [Decoder](decoder/INDEX.md) |
 | Choosing how to judge a decoder, an encoder screen or the generation pipeline: benchmark reliability, truth rate and ELBO, metric transfer across training stages, sampler, solver and ranking audit | [Evaluation](evaluation/INDEX.md) |

@@ -20,7 +20,7 @@ added to `probe-candidate-tables-s3-prerank` from its unified rows (`probe-spect
 ## Evidence
 
 The first submission, `gate-scorer7-full`, scored **.293** on the public leaderboard. Its Kaggle run is sound: its
-visible-test output scores .995, as it does locally ([submissions](timstof-eval-set.md#submissions)).
+visible-test output scores .995, as it does locally ([submissions](timstof-eval-set/kaggle-readiness.md#submissions)).
 
 | Same scorer, `probe-candidate-tables-s3-prerank`, 5-fold by structure | MRR@25 ↑ |
 |---|---|
@@ -127,7 +127,7 @@ metric (30 rows); v4 + joint − v4 .007-.009 on every metric.
   would have to decide. Keeping documented COCONUT truths (137 or 322 rows) loses the no-rerank gap (−.008 to
   −.013 against −.039) and over-rewards the priors.
 - **v1 is not a class-2 question:** no metric gets its board loss (−.006 against no rerank); it came from
-  displacing correct high-cosine leaders, which validation cannot see ([guards](../encoder/forward-models.md#version-2-fine-tuned-glacier-four-adducts)).
+  displacing correct high-cosine leaders, which validation cannot see ([guards](../encoder/forward-models/glacier-rerank.md#version-2-fine-tuned-glacier-four-adducts)).
 - **Bet 4 (same-formula union) gains only on non-COCONUT truths:** +.038 there, +.001 on COCONUT truths, so v4
   is predicted level with v3 on the board. **MIST** is flat in every group.
 - **The priors (v4 → v5)** gain alike on both sides (+.020 COCONUT, +.021 not) and +.019 on 26 class-1 rows; the

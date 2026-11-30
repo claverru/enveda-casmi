@@ -2,7 +2,7 @@
 
 Do the best public notebooks use ICEBERG and GLACIER, with which weights, and how? Read-only survey of the 52
 notebook folders in the three local snapshots plus the weight datasets' Kaggle pages. Nothing was run and no
-embedded blob was decoded. Our use for comparison: [forward models](../encoder/forward-models.md),
+embedded blob was decoded. Our use for comparison: [forward models](../encoder/forward-models/INDEX.md),
 [forward-model bets](../encoder/forward-model-bets.md).
 
 Tags: **[code]** read in a notebook or dataset file; **[reported]** the author's claim; **[inference]** mine.
@@ -29,7 +29,7 @@ Paths: `PN` = `outputs/analysis/public-notebooks`, `PN15` = `…-2026-11-15`, `P
   `1/(3 + r_list) + .5/(3 + r_ICE)`. On its two held-out 400-query sets: released ICEBERG −.018 / −.004, fine-tuned
   +.030 / +.018, both checkpoints +.036 / +.017 MRR@25 [reported, dataset page]. No board figure and none of our
   52 notebooks attach it. This is the same recipe as our
-  [ICEBERG intensity fine-tune](../encoder/forward-models.md#iceberg-intensity-fine-tune-2026-11-19).
+  [ICEBERG intensity fine-tune](../encoder/forward-models/iceberg.md#iceberg-intensity-fine-tune-2026-11-19).
 - **heliosli's "ICE-T fullT"** (.494 notebook) is an own ICEBERG package (`fullT/ckpt/gen.pt`, `inten.pt`,
   `icet_cond.py`) feeding a learned rank-1 judge; probably a timsTOF fine-tune too [inference from the name and
   its natural-product remark]. Its package is not among the notebook's attached datasets and its public copy holds
