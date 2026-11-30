@@ -35,11 +35,8 @@ from enveda_casmi.crossencoder.worlds import (
     own_references,
     query_rows,
 )
-from enveda_casmi.training.lightning import (
-    HOLD_OUT_ROLE,
-    LABELLED_SOURCE,
-    role_table,
-)
+from enveda_casmi.training.lightning import HOLD_OUT_ROLE, LABELLED_SOURCE
+from enveda_casmi.training.splits import fold_role_table
 
 SEED = 0
 MULTIPLEX_SOURCE = "multiplex"
@@ -75,11 +72,18 @@ def fold_counts(molecules: pl.DataFrame, spectra: pl.DataFrame) -> list[dict]:
     )
 
 
-class Holdout(Common):
+class FoldSet(Common):
+    fold: int = Field(
+        default=0, ge=0, description="Hash fold held out (fold_role_table's roles)"
+    )
+
+
+class Holdout(FoldSet):
     model_config = describe(
         "Molecules of the one-model ranker's hold-out set: every (structure, library) "
-        "molecule of the role table's labelled hold-out (hash fold 0, all five inner "
-        "folds) with a test-adduct spectrum within the precursor and mass tolerances, "
+        "molecule of the role table's labelled hold-out (hash fold --fold, all five "
+        "inner folds; build_fold_roles.py's per-fold roles for folds 1-4) with a "
+        "test-adduct spectrum within the precursor and mass tolerances, "
         "all of those spectra as its query (test.parquet, streamed from the raw "
         "spectra) and molecules.parquet with split heldout and the role flags "
         "(inner_fold, read, read_order, nearest training Tanimoto, novel, documented, "
@@ -92,7 +96,7 @@ class Holdout(Common):
     def cli_cmd(self) -> None:
         config = load_config(self.config)
         eligible = eligible_spectra(config)
-        roles = role_table(config).filter(
+        roles = fold_role_table(config, self.fold).filter(
             pl.col("source") == LABELLED_SOURCE, pl.col("role") == HOLD_OUT_ROLE
         )
         roles = roles.select(
@@ -123,7 +127,7 @@ class Holdout(Common):
         print(json.dumps(report, indent=2), flush=True)
 
 
-class Multiplex(Common):
+class Multiplex(FoldSet):
     model_config = describe(
         "Multiplex replay molecules of the ranker's hold-out, the class-2-world truths "
         "of train_crossencoder.py fit --extra-root: the role table's rows of source "
@@ -140,7 +144,7 @@ class Multiplex(Common):
 
     def cli_cmd(self) -> None:
         config = load_config(self.config)
-        roles = role_table(config).filter(
+        roles = fold_role_table(config, self.fold).filter(
             pl.col("source") == MULTIPLEX_SOURCE,
             pl.col("role") == HOLD_OUT_ROLE,
         )

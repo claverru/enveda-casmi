@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import polars as pl
 
@@ -114,6 +116,16 @@ def bank_rows(config: ExperimentConfig, held: pl.DataFrame) -> pl.DataFrame:
 
 def role_table(config: ExperimentConfig) -> pl.DataFrame:
     return pl.read_parquet(config.roles_dir / ROLES)
+
+
+def fold_roles_dir(config: ExperimentConfig, fold: int) -> Path:
+    return config.roles_dir / f"fold-{fold}"
+
+
+def fold_role_table(config: ExperimentConfig, fold: int) -> pl.DataFrame:
+    if fold == 0:
+        return role_table(config)
+    return pl.read_parquet(fold_roles_dir(config, fold) / ROLES)
 
 
 def natural_product_structures(config: ExperimentConfig) -> pl.Series:
