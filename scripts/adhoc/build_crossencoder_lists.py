@@ -114,6 +114,7 @@ class Holdout(FoldSet):
             on=["structure", "ingest_lib"],
         )
         report = {
+            "fold": self.fold,
             "molecules": molecules.height,
             "structures": molecules["structure"].n_unique(),
             "hold_out_structures": roles.height,
@@ -193,6 +194,7 @@ class Multiplex(FoldSet):
             rows=np.zeros(0, np.int64),
         )
         report = {
+            "fold": self.fold,
             "hold_out_rows": roles.height,
             "isomer_free": molecules.height,
             "spectra": spectra.height,

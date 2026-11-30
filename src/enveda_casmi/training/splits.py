@@ -123,9 +123,16 @@ def fold_roles_dir(config: ExperimentConfig, fold: int) -> Path:
 
 
 def fold_role_table(config: ExperimentConfig, fold: int) -> pl.DataFrame:
+    if not 0 <= fold < config.validation.fold_count:
+        raise ValueError(f"fold {fold} outside 0..{config.validation.fold_count - 1}")
     if fold == 0:
         return role_table(config)
-    return pl.read_parquet(fold_roles_dir(config, fold) / ROLES)
+    path = fold_roles_dir(config, fold) / ROLES
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is missing: run scripts.tools.build_fold_roles --folds {fold}"
+        )
+    return pl.read_parquet(path)
 
 
 def natural_product_structures(config: ExperimentConfig) -> pl.Series:
@@ -200,11 +207,7 @@ def fold_roles(config: ExperimentConfig, fold: int | None = None) -> pl.DataFram
     )
     if overlap:
         raise ValueError(f"{overlap} InChIKey first blocks span roles on fold {target}")
-    read = (
-        (pl.col("role") == HOLD_OUT_ROLE)
-        & is_labelled
-        & (pl.col("inner_fold") == 0)
-    )
+    read = (pl.col("role") == HOLD_OUT_ROLE) & is_labelled & (pl.col("inner_fold") == 0)
     ranked = (
         roles.filter(read)
         .with_columns(

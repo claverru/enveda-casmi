@@ -41,6 +41,11 @@ class FoldRolesCLI(CLISettings):
         RDLogger.DisableLog("rdApp.*")
         e180_replay.WORKERS = WORKERS
         config = load_config(self.config)
+        wrong = [fold for fold in self.folds if fold >= config.validation.fold_count]
+        if wrong:
+            raise ValueError(
+                f"folds {wrong} outside 1..{config.validation.fold_count - 1}"
+            )
         fingerprints = multiplex_fingerprints(config)
         for fold in tqdm(self.folds, desc="folds"):
             roles = fold_table(config, fold, fingerprints, torch.device(self.device))
@@ -61,15 +66,25 @@ class FoldRolesCLI(CLISettings):
                 output,
                 "fold-roles",
                 {"roles": config.roles_dir.name, "fold": fold, "counts": counts},
+                inputs=[str(config.roles_dir / ROLES)],
                 rule_version=RULE_VERSIONS["roles"],
             )
 
 
 def multiplex_fingerprints(config) -> pl.DataFrame:
     smiles = role_table(config).filter(pl.col("source") == "multiplex")["smiles"]
-    return structure_table(smiles, config.fingerprint).select(
+    fingerprints = structure_table(smiles, config.fingerprint).select(
         "metric_key", "fingerprint"
     )
+    if (
+        fingerprints.height != smiles.len()
+        or fingerprints["metric_key"].n_unique() != smiles.len()
+    ):
+        raise ValueError(
+            f"{smiles.len()} Multiplex SMILES gave {fingerprints.height} fingerprints "
+            f"({fingerprints['metric_key'].n_unique()} distinct keys)"
+        )
+    return fingerprints
 
 
 def fold_inputs(config, fold: int, fingerprints: pl.DataFrame) -> pl.DataFrame:
