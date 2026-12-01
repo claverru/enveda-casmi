@@ -161,6 +161,27 @@ class RankerModule(ClippedModule):
         self.cache = cache
         self.rows = [[] for _ in WORLDS]
         self.world_hits = [[] for _ in WORLDS]
+        self.tables = []
+        self.current_table = None
+
+    def use_table(self, table: int | None) -> None:
+        if table is None or table == self.current_table:
+            return
+        if not self.tables:
+            raise ValueError(
+                "batch carries a bit table but options have no table_packs"
+            )
+        device = self.model.bit_table.device
+        if self.tables[0][0].device != device:
+            self.tables = [
+                tuple(part.to(device) for part in item) for item in self.tables
+            ]
+        weight, strength_weight, strength_bias = self.tables[table]
+        with torch.no_grad():
+            self.model.bit_table.copy_(weight)
+            self.model.strength_weight.copy_(strength_weight)
+            self.model.strength_bias.copy_(strength_bias)
+        self.current_table = table
 
     def setup(self, stage: str) -> None:
         if self.cache is None:
@@ -179,11 +200,27 @@ class RankerModule(ClippedModule):
                 self.options.get("analogue_match", False),
                 self.options.get("derivatives", False),
             )
-        if stage == "fit" or not bool(self.model.bit_table.any()):
+        if (
+            stage == "fit"
+            or self.options.get("table_packs")
+            or not bool(self.model.bit_table.any())
+        ):
             attach_inputs(self.model, self.cache)
+            self.current_table = None
+        if stage == "fit" and self.options.get("table_packs"):
+            self.tables = []
+            for pack in self.options["table_packs"]:
+                with np.load(Path(pack) / BIT_EMBEDDING) as saved:
+                    self.tables.append(
+                        tuple(
+                            torch.from_numpy(saved[name])
+                            for name in ("weight", "strength_weight", "strength_bias")
+                        )
+                    )
         self.loss = step_loss(self.options["compile"])
 
     def training_step(self, batch: dict, _: int) -> torch.Tensor:
+        self.use_table(batch.pop("table", None))
         if self.options["bit_noise"] > 0:
             batch = self.model.with_noise(batch, self.options["bit_noise"])
         loss = self.loss(
@@ -205,6 +242,7 @@ class RankerModule(ClippedModule):
         return loss
 
     def validation_step(self, batch: dict, _: int, dataloader_idx: int = 0) -> None:
+        self.use_table(batch.pop("table", None))
         truth = batch["truth"]
         scores, reader, world = self.model.world_parts(batch)
         if world is not None:
@@ -393,9 +431,10 @@ def training_set(
     e180_weight: float = 1.0,
     np_weight: float = 1.0,
     excluded_keys: set[str] | None = None,
-    added: Cache | None = None,
+    added: tuple[Cache, ...] = (),
     drop_seen_w0: bool = False,
-    added_masked: np.ndarray | None = None,
+    added_masked: tuple[np.ndarray | None, ...] = (),
+    tables: bool = False,
 ) -> tuple[Dataset, np.ndarray]:
     if drop_seen_w0 and extra is not None:
         raise ValueError("drop_seen_w0 does not cover --extra-root")
@@ -403,10 +442,10 @@ def training_set(
         raise ValueError("masked does not cover --extra-root")
     if extra is not None and forward_drop > 0:
         raise ValueError("forward_drop does not cover --extra-root")
-    if added is not None:
+    if added:
+        caches = [cache, *added]
         chosen, worlds, order, shares = combined_plan(
-            cache,
-            added,
+            caches,
             tokens,
             epochs,
             seed,
@@ -419,35 +458,26 @@ def training_set(
             excluded_keys,
             drop_seen_w0,
         )
-        main_ds = ListBatches(
-            cache,
-            chosen[0],
-            worlds[0],
-            seed,
-            True,
-            False,
-            hard,
-            FAMILY_DROP,
-            prior_drop,
-            MATCHED_SHARE,
-            masked=masked,
-            forward_drop=forward_drop,
-        )
-        added_ds = ListBatches(
-            added,
-            chosen[1],
-            worlds[1],
-            seed + 1,
-            True,
-            False,
-            hard,
-            FAMILY_DROP,
-            prior_drop,
-            MATCHED_SHARE,
-            masked=added_masked,
-            forward_drop=forward_drop,
-        )
-        return Mixed([main_ds, added_ds], order), shares
+        masks = [masked, *(added_masked or (None,) * len(added))]
+        parts = [
+            ListBatches(
+                cached,
+                chosen[part],
+                worlds[part],
+                seed + part,
+                True,
+                False,
+                hard,
+                FAMILY_DROP,
+                prior_drop,
+                MATCHED_SHARE,
+                masked=masks[part],
+                forward_drop=forward_drop,
+                table=part,
+            )
+            for part, cached in enumerate(caches)
+        ]
+        return Mixed(parts, order), shares
     if extra is None:
         molecules, worlds, shares = training_plan(
             cache,
@@ -477,6 +507,7 @@ def training_set(
                 MATCHED_SHARE,
                 masked=masked,
                 forward_drop=forward_drop,
+                table=0 if tables else None,
             ),
             shares,
         )
@@ -525,9 +556,9 @@ def training_set(
 
 
 def evaluation_sets(
-    cache: Cache, tokens: int, seed: int, read_fold: int
+    cache: Cache, tokens: int, seed: int, read_fold: int, table: int | None = None
 ) -> list[ListBatches]:
-    held = cache.fold(read_fold)
+    held = cache.fold(read_fold) if read_fold >= 0 else np.arange(cache.size)
     sets = []
     for world in range(len(WORLDS)):
         molecules, worlds = evaluation_plan(
@@ -535,7 +566,17 @@ def evaluation_sets(
         )
         sets.append(
             ListBatches(
-                cache, molecules, worlds, seed, False, world == 1, False, 0.0, 0.0, 0.0
+                cache,
+                molecules,
+                worlds,
+                seed,
+                False,
+                world == 1,
+                False,
+                0.0,
+                0.0,
+                0.0,
+                table=table,
             )
         )
     return sets

@@ -135,7 +135,7 @@ package. That package reproduces `casmi-bank-extra-roles` bit for bit on v1, whe
 
 **Ranker.** `runs/track-a-roles-oof64k-e4`:
 - s53's options with `--read-fold -1` (all inner folds), `--prior-width 16` coupled, cosine over 4 epochs;
-- `--exclude-keys bench-ood-keys`, `--add-root external/e180-replay-roles`;
+- `--exclude-keys bench-ood-keys`, `--add-roots external/e180-replay-roles` (then `--add-root`);
 - 1,286 steps an epoch (s53: 1,029), 18 min.
 
 **OOD read** (`score_ood_benchmarks.py`, peaks from `predicted-roles`, `last.ckpt`):

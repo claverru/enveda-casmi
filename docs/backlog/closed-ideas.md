@@ -167,8 +167,8 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
 - **Larger fine-tune validation:** built as the 2,008-molecule × 32-sample re-validation
   (`scripts/adhoc/validate_checkpoint.py`; [metric transfer](../research/evaluation/metric-transfer.md#6-when-the-503-molecule-read-is-enough)).
 - **Diagnostic submissions:** spectral list only .156 (class 1 is about .17-.18 of the test), COCONUT first .306
-  ([gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)). The no-de-novo read is
-  still open in the backlog.
+  ([gap to the top](../research/review/2026-11-12-gap-to-top.md#diagnostic-submissions)). No de novo (sub 83, sub 69 with
+  `--samples 0`) .438 against .455: de novo adds .017 on the board, closest to the bench-multims2 read (-.021).
 - **Class 1 proxy** (hold out spectra of structures kept in training through another library): superseded by the
   [timsTOF evaluation set](../research/evaluation/timstof-eval-set/INDEX.md), whose cross-instrument spike-ins are class 1
   at test conditions.

@@ -41,7 +41,7 @@ KEY_BLOCK = 14
 SEED = 20261116
 LEARNING_RATE = 3e-4
 PRIOR_DROP = 0.3
-PATIENCE = 4
+PATIENCE = 2
 BOARD = "board_like_mrr25"
 
 
@@ -410,13 +410,17 @@ class Fit(BaseModel):
         default=Path("configs/baseline.yaml"),
         description="Experiment YAML file (role table for --exclude-keys)",
     )
-    add_root: Path | None = Field(
-        default=None,
-        description="Additional full-citizen OOF set directory joined with priors on across all trainable worlds",
+    add_roots: list[Path] = Field(
+        default=[],
+        description="Additional full-citizen OOF set directories (pack --pack) joined "
+        "with priors on across all trainable worlds, each batch read with its own "
+        "set's bit embedding",
     )
-    add_pack: str | None = Field(
+    val_root: Path | None = Field(
         default=None,
-        description="Pack name of --add-root (default: --pack)",
+        description="OOF set directory (pack --pack) whose molecules are the whole "
+        "validation set, read with its own bit embedding; every training set then "
+        "trains on all its molecules and --read-fold is not used",
     )
     skip_val: bool = Field(
         default=False,
@@ -461,7 +465,6 @@ class Fit(BaseModel):
             )
         if self.derivatives and "derivatives" in self.exclude:
             raise ValueError("--derivatives cannot combine with --exclude derivatives")
-        self.output.mkdir(parents=True, exist_ok=False)
         pack = pack_directory(self.root, self.pack)
         exclude = tuple(self.exclude)
         cache = Cache(
@@ -502,13 +505,17 @@ class Fit(BaseModel):
                 raise ValueError(
                     f"extra prior_width {extra.prior_width} differs from main prior_width {cache.prior_width}"
                 )
-        added = None
-        if self.add_root is not None:
-            if self.extra_root is not None:
-                raise ValueError("--add-root cannot combine with --extra-root")
-            added = Cache(
-                self.add_root,
-                pack_directory(self.add_root, self.add_pack or self.pack),
+        if (
+            self.add_roots or self.val_root is not None
+        ) and self.extra_root is not None:
+            raise ValueError(
+                "--add-roots and --val-root cannot combine with --extra-root"
+            )
+
+        def oof_cache(root: Path) -> Cache:
+            found = Cache(
+                root,
+                pack_directory(root, self.pack),
                 self.depth,
                 exclude,
                 self.analogues,
@@ -521,7 +528,30 @@ class Fit(BaseModel):
                 analogue_match=self.analogue_match,
                 derivatives=self.derivatives,
             )
-            validate_prior_width(added.prior_width, prior_width, str(self.add_root))
+            validate_prior_width(found.prior_width, prior_width, str(root))
+            return found
+
+        added = tuple(oof_cache(root) for root in self.add_roots)
+        validation = None if self.val_root is None else oof_cache(self.val_root)
+        read_fold = -1 if validation is not None else self.read_fold
+        sets = [(self.root, cache), *zip(self.add_roots, added, strict=True)]
+        if validation is not None:
+            sets.append((self.val_root, validation))
+        if len(sets) > 1:
+            keys = [
+                set(cached.molecules["metric_key"].str.slice(0, 14).to_list())
+                for _, cached in sets
+            ]
+            for first in range(len(sets)):
+                for second in range(first + 1, len(sets)):
+                    shared = keys[first] & keys[second]
+                    if shared:
+                        raise ValueError(
+                            f"{len(shared)} structures are in both {sets[first][0]} "
+                            f"and {sets[second][0]}"
+                        )
+        tables = validation is not None or bool(added)
+        self.output.mkdir(parents=True, exist_ok=False)
         excluded_keys = None
         if self.exclude_keys is not None:
             listed = pl.read_parquet(self.exclude_keys, columns=["ik14"])["ik14"]
@@ -550,12 +580,18 @@ class Fit(BaseModel):
             if self.mask_seen_share < 1.0:
                 draw = np.random.default_rng(self.seed).random(len(masked))
                 masked = masked & (draw < self.mask_seen_share)
-        added_masked = None
-        if masked is not None and added is not None:
-            added_masked = added.molecules["massspecgym_train"].to_numpy()
-            if self.mask_seen_share < 1.0:
-                draw = np.random.default_rng(self.seed + 1).random(len(added_masked))
-                added_masked = added_masked & (draw < self.mask_seen_share)
+        added_masked = ()
+        if masked is not None:
+            added_masked = tuple(
+                cached.molecules["massspecgym_train"].to_numpy()
+                & (
+                    np.random.default_rng(self.seed + part).random(cached.size)
+                    < self.mask_seen_share
+                    if self.mask_seen_share < 1.0
+                    else True
+                )
+                for part, cached in enumerate(added, 1)
+            )
         train, shares = training_set(
             cache,
             self.tokens,
@@ -563,7 +599,7 @@ class Fit(BaseModel):
             self.seed,
             self.prior_drop,
             not self.whole_lists,
-            self.read_fold,
+            read_fold,
             tuple(self.dropped_libraries),
             extra,
             self.extra_share,
@@ -577,11 +613,19 @@ class Fit(BaseModel):
             added,
             self.drop_seen_w0,
             added_masked,
+            tables,
         )
         masked_share = None
         if masked is not None:
-            main = getattr(train, "parts", [train])[0]
-            masked_share = float(masked[np.concatenate(main.molecules)].mean())
+            masks = [masked, *added_masked]
+            masked_share = float(
+                np.concatenate(
+                    [
+                        masks[part][np.concatenate(listed.molecules)]
+                        for part, listed in enumerate(getattr(train, "parts", [train]))
+                    ]
+                ).mean()
+            )
             print(f"masked training lists: {masked_share:.3f}", flush=True)
         steps = len(train)
         per_epoch = steps // self.epochs
@@ -615,7 +659,7 @@ class Fit(BaseModel):
                     self.seed,
                     self.prior_drop,
                     not self.whole_lists,
-                    self.read_fold,
+                    read_fold,
                     tuple(self.dropped_libraries),
                     extra,
                     self.extra_share,
@@ -629,6 +673,7 @@ class Fit(BaseModel):
                     added,
                     self.drop_seen_w0,
                     added_masked,
+                    tables,
                 )
                 if len(train) <= previous:
                     raise ValueError(
@@ -641,7 +686,7 @@ class Fit(BaseModel):
             "root": str(self.root),
             "pack": str(pack),
             "depth": self.depth,
-            "read_fold": self.read_fold,
+            "read_fold": read_fold,
             "steps": steps,
             "steps_per_epoch": per_epoch,
             "cooldown_from": None if cooldown is None else str(self.cooldown_from),
@@ -680,8 +725,12 @@ class Fit(BaseModel):
             "extra_pack": None if extra is None else str(extra.pack),
             "extra_share": None if extra is None else self.extra_share,
             "extra_novo_blind": self.extra_novo_blind,
-            "add_root": None if added is None else str(self.add_root),
-            "add_pack": None if added is None else str(added.pack),
+            "add_roots": [str(root) for root in self.add_roots],
+            "val_root": None if validation is None else str(self.val_root),
+            "table_packs": [str(cached.pack) for cached in (cache, *added)]
+            + ([] if validation is None else [str(validation.pack)])
+            if tables
+            else [],
             "exclude_keys": None
             if self.exclude_keys is None
             else str(self.exclude_keys),
@@ -710,7 +759,7 @@ class Fit(BaseModel):
             save_top_k=0,
             save_last=True,
         )
-        no_val = self.skip_val or self.read_fold < 0
+        no_val = self.skip_val or (validation is None and read_fold < 0)
         (self.output / "checkpoints").mkdir(exist_ok=True)
         callbacks = [checkpoints, LearningRateMonitor("step")]
         if not cooldown:
@@ -742,7 +791,7 @@ class Fit(BaseModel):
             enable_model_summary=False,
             num_sanity_val_steps=0,
         )
-        module = RankerModule(options, cache)
+        module = RankerModule(options, cache if validation is None else validation)
         if start:
             module.load_state_dict(saved["state_dict"])
         val_loaders = (
@@ -750,8 +799,14 @@ class Fit(BaseModel):
             if no_val
             else [
                 loader(item, max(self.workers // 2, 1))
-                for item in evaluation_sets(
-                    cache, self.tokens, self.seed, self.read_fold
+                for item in (
+                    evaluation_sets(
+                        cache, self.tokens, self.seed, read_fold, 0 if tables else None
+                    )
+                    if validation is None
+                    else evaluation_sets(
+                        validation, self.tokens, self.seed, -1, len(added) + 1
+                    )
                 )
             ]
         )

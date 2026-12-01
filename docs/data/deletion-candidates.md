@@ -2,6 +2,91 @@
 
 Latest audit first. The 2026-11-29 deletion (about 13:00, all SAFE rows, 155 GiB freed) is recorded in [deletion-audit-2026-11-29.md](deletion-audit-2026-11-29.md); the rows it removed are gone from the tables below. Nothing here is deleted without the user's go-ahead, per item.
 
+## Audit 2026-12-01
+
+This audit was read-only and deleted nothing. It ran at 16:13 CET, while fold 4's `store4` and `references4` were still running. At the time, `/` had 728G used and 229G free, `outputs/` held 482G and `data/` held 141G.
+
+**Method:**
+- GiB is what a deletion frees, from `find -printf '%i %n %b'`. A hard-linked file counts only when every one of its links is inside the row.
+- Inbound symlinks were scanned everywhere except fold 4. From outside a candidate, they point only into `fold0-definitive` (one link, noted in its row) and into `fold0` (three `external/*/pool_masses.npy` links, noted in its row).
+- Fold 4 paths were not walked and are left out of every total.
+- The [retention rule](../validation/run-artifacts.md#retention-rule) holds: checkpoint rows cover `*.ckpt` only, and configs, metrics, picks and reads stay.
+
+**Keep set:**
+- The live 5-fold pipeline: picked encoder cooldowns, MIST cooldown finals and annotations, joint cooldown finals and exports, the GLACIER `pick.txt` checkpoints, `fold{1..3}-definitive`, `fold0-definitive-v2`, the `*-fixed` stores, `priors-v4*`, role tables and `bank-extra-definitive-fold*`.
+- Everything that subs 69, 81, 82, 84 and 85 and the fast base mount.
+- `data/raw` and the current `data/prepared` inputs.
+- `outputs/training/logs`.
+
+| Class | GiB freed |
+|---|---:|
+| [Safe](#safe-2026-12-01-about-187-gib) | 186.6 |
+| [Needs a decision](#needs-a-decision-2026-12-01-about-125-gib) | 124.6 |
+| [Kaggle, proposed](#kaggle-2026-12-01) | 15.5 GB in tiers 1–3 |
+
+### Safe, 2026-12-01 (about 187 GiB)
+
+| Path | GiB | Why |
+|---|---:|---|
+| `outputs/training/clean-encoder-fold{1,2,3}`: `checkpoints/epoch-epoch={0..4}.ckpt` and `cooldown/epoch-epoch=5/metrics/checkpoints/*.ckpt` | 53.4 | Non-picked epochs and the Lightning copy of each picked `cooldown/epoch-epoch=5/final.ckpt`. The picked final is kept; it is the encoder the fold joints read. Epoch 5 is in the decision class |
+| `outputs/training/clean-encoder-fold0-v2`: `checkpoints/epoch-epoch={0..4,6,7}.ckpt`, `cooldown/epoch-epoch=4/` (`*.ckpt`), `cooldown/epoch-epoch=5/metrics/checkpoints/*.ckpt` | 29.6 | Same pattern on fold 0. `pick.json` chose epoch 5, and `cooldown/epoch-epoch=5/final.ckpt` stays (joint-definitive-fold0's encoder) |
+| Clean-line caches: `outputs/experiments/modular-pipeline/joint-annotations-64-clean-fold0` (4.4) and `data/prepared/bench-*/packs/clean-*` (1.0) | 5.4 | Annotations of the deleted e2e clean joint and the Stage A blend packs. The definitive joint reads neither (`joint-definitive-fold0/data.json`). Deleting the bench packs needs a registry edit. The clean-line weights are in the decision class |
+| `outputs/experiments/mist/finetune-merged-64-roles-v2{,-fold1,-fold2,-fold3}`: `checkpoints/*.ckpt` except the last step, and `cooldown/checkpoints/last.ckpt` | 19.6 | Intermediate passes, the pre-cooldown `final.ckpt` and the cooldown's full training state. `cooldown/checkpoints/final.ckpt` (each fold joint's `fingerprint`) stays |
+| `outputs/experiments/mist/finetune-merged-64-roles-v2-fold{1,2,3}-vast-diverged` (`*.ckpt`) | 18.5 | Vast 4090 MIST runs that collapsed under whole-model compile ([diagnosis](../engineering/mist-compile-vast-4090.md)) and were retrained. Nothing references them |
+| `outputs/experiments/one-model-ranker/fold0-definitive` | 18.4 | Old fold-0 pack (v1), superseded by `fold0-definitive-v2`, which has real copies plus the fixed GLACIER peaks. It is the training set of `runs/definitive-s53-recipe`, the ranker of subs 81, 84 and 85; that ranker ships from `casmi-ranker-definitive`, and its `last.ckpt` stays locally. After deletion, v2's unused `predicted-glacier-fold0-all` symlink dangles |
+| `outputs/experiments/modular-pipeline/joint-definitive-fold{0..3}`: `checkpoints/*.ckpt` except the last epoch, and `cooldown-epoch/*/checkpoints/step-*.ckpt` | 16.3 | Earlier epochs, the pre-cooldown `final.ckpt` and the cooldown's full training state. `cooldown-epoch/*/checkpoints/final.ckpt` and `export/` stay |
+| `data/external/magma-labels-download/labels` | 10.5 | Extracted again on 2026-11-29 to build `forward-models/magma-cache-all`, which now exists. GLACIER folds 0–4 are trained. Re-extracting from the kept `zip/` takes minutes |
+| `outputs/experiments/modular-pipeline/joint-definitive-fold{1,3}-bad-mist` (`*.ckpt`) | 10.2 | Joints trained on the collapsed Vast MIST, replaced by `joint-definitive-fold{1,3}`. Nothing references them |
+| GLACIER non-picks, `outputs/experiments/forward-models/`: the `glacier-fold{0..3}-fixed` checkpoints other than `pick.txt`'s; `glacier-fold0-all-frag1e-4` except `cooldown/step-84560-0.5` (the `casmi-glacier-fold0-all` source); and `glacier-fold0-all-frag3e-4`, `glacier-clean` (flat MAGMa cache superseded by `magma-cache-all`) and `glacier-np-fold0` | 3.3 | Arms and passes that were not picked |
+| `outputs/experiments/one-model-ranker/runs/*/checkpoints/epoch-*.ckpt` (16 files in `definitive-s53-recipe`, `s53-recipe-glacier-fold0-{all,all-maskseen,fixed}`) | 1.3 | Intermediate ranker epochs. Every shipped ranker is a `last.ckpt`, and those stay |
+
+### Needs a decision, 2026-12-01 (about 125 GiB)
+
+| Path | GiB | Why it might still matter |
+|---|---:|---|
+| `data/external/gems` | 22.8 | Only the source of `data/prepared/gems-a`. The user kept it on 2026-11-14. GeMS pretraining is finished |
+| `outputs/experiments/one-model-ranker/fold0` (with `holdout-glacier-fold0-{all,fixed}` mirrors) | 22.1 | The training set of the rankers of sub 69 (board best), 79, 80 and 82. It is needed only to retrain or replay them. Three `external/*/pool_masses.npy` links point into it |
+| `outputs/experiments/modular-pipeline/joint-annotations-64-v2{,-fold1,-fold2,-fold3}` | 18.2 | Training inputs of the definitive joints. All four joints are done, and no new joints are planned. Rebuilding one takes `build_joint_annotations.py --fragments 64 --candidates 4` on GPU, from the fold's encoder cooldown and `mist/annotations-64-roles-v2[-foldk]`. There is no registry row |
+| Cooldown starts: `clean-encoder-fold{0-v2,1,2,3}/checkpoints/epoch-epoch=5.ckpt` (11.9), `joint-definitive-fold{0,2}/checkpoints/step-78{12,08}.ckpt` (3.1), `mist/finetune-merged-64-roles-v2*/checkpoints/step-161xx.ckpt` (3.2) | 18.1 | Full training states that each cooldown started from. They are needed only to rerun a cooldown or try another one. Folds 1 and 3 have no joint epoch checkpoints locally |
+| `data/prepared/gems-a-mist-labels` | 16.5 | Registry status is current, but nothing in the fold pipeline reads it. It is the input of MIST-distillation pretraining. A rebuild takes 1.95 h of GPU |
+| `outputs/experiments/one-model-ranker/stores/glacier-roles` (3.3), `stores/glacier-fold0-all` (2.4) | 5.7 | Peak stores behind sub 69's `fold0` set and the benches' `predicted-roles`, and behind `fold0-definitive` v1 and `bench-definitive` (the GLACIER of subs 81, 84 and 85). They are needed only to extend those sets |
+| `data/external/magma-labels-download/zip` | 3.0 | Keep at least one copy, either this zip or Kaggle's `casmi-magma-labels`, which is proposed below |
+| Clean-line weights: `outputs/experiments/joint-clean-fold0` with `outputs/kaggle/{joint-clean-fold0,bank-extra-v2-clean}` (5.7), `training/decoder-clean-fold0` `*.ckpt`/`*.pt` (4.6), `training/clean-encoder-fold0-base` `*.ckpt` (5.9) | 16.2 | Superseded by the definitive joint in the plan, but not on the board: the clean-joint subs 73 (.447) and 70 (.443) beat every definitive sub (.393–.412). The encoder's cooldown final was KEEP on 2026-11-29. No Kaggle copy holds `decoder-clean-fold0`. If the local joint and `casmi-joint-clean-fold0` (tier 4 below) both go, that joint is gone entirely |
+| `outputs/training/pretrain-5m-t{256,512}` | 1.4 | 5M-sample decoder probes, superseded by `pretrain-full-t512*` |
+| `outputs/experiments/one-model-ranker/runs/*/checkpoints/last.ckpt` except `fold0-priors-e4`, `definitive-s53-recipe` and `s53-recipe-glacier-fold0-fixed` | 0.6 | Shipped or tried rankers. Once their `casmi-ranker-*` datasets are deleted on Kaggle (below), these are the only copies |
+
+**Fold 4 was not walked.** The same pattern applies there: encoder epochs 0–4 plus the Lightning copy (about 18 GiB), joint and MIST non-finals, and `mist/finetune-merged-64-roles-v2-fold4-vast-diverged` (6.2 GiB, measured alone). Measure them after `references4` finishes.
+
+**Outside `outputs/` and `data/`:** `~/.cache` holds `torchinductor` (4.0G), `torch` (2.4G) and `huggingface` (0.5G). These are not counted above; clear them only between jobs.
+
+### Kaggle, 2026-12-01
+
+`kaggle datasets list --mine` lists 76 datasets totalling 81.3 GB (latest-version sizes), not the 120 datasets and 108 GB reported at the quota block. 53 registry rows are marked "deleted 2026-12-01". Check the quota page before approving more: it may already have room. Older versions may also count toward the quota, and the CLI does not list them.
+
+**Used (21 datasets, 27.9 GB, never candidates):**
+- Mounted by the kept kernels (`ranker-roles/notebook-{s65-v2-net,definitive,s69-glacier-fixed,definitive5,definitive5m}`, `submission-base-fast/notebook`): `casmi-gate-512-gated`, `-structure-pool`, `-retrieval`, `-glacier-v14`, `-glacier-fold0-all`, `-glacier-fold0-fixed`, `-joint-novo-roles`, `-joint-novo-v4`, `-joint-definitive-fold{0..4}`, `-bank-extra-v2-roles`, `-bank-extra-v2-definitive`, `-ranker-priors-v2`, `-ranker-s65-v2-net`, `-ranker-s69-glacier-fixed`, `-ranker-definitive`, `-ranker-definitive5`, `-ranker-definitive5m-code`.
+- Also mounted: the `casmi-member-names` kernel output.
+
+The proposed order runs oldest and superseded first. Tiers 1–3 free 15.5 GB. No kept kernel mounts any of them; this was checked against each kernel's local `kernel-metadata.json`. "Last copy" means nothing local holds the dataset's content.
+
+| Tier | Datasets | GB | Why |
+|---|---|---:|---|
+| 1 | `casmi-gate-scorer7` (1.01), `casmi-train-spectra` (0.84) | 1.85 | Registry status superseded (sub 1 bundle, the removed analogue search). Last copies: the bundle and `spectra-v2` were deleted locally on 2026-11-20 |
+| 1 | `casmi-ranker-priors` (0.84) | 0.84 | Priors v1, replaced by `casmi-ranker-priors-v2`. Local copy: `one-model-ranker/priors` |
+| 1 | `casmi-ranker-{all-peak-matches,fold0-full-e4,fold0-multiplex-e4,fold0-full-e4-depth,fold0-full-e4-glacier-live}` (0.16 each), `casmi-ranker-{fold0-full-e4-bank-extra,fold0-priors-e4-bank-extra,priors-masked-e4-extra,v14-priors-notimstof-e4,fold0-priors-e4-testnet,fold0-priors-e4-zderiv,s69-glacier-all,s69-glacier-all-maskseen}` (0.09 each), `casmi-bank-extra-roles` (0.15), `casmi-iceberg-finetuned` (0.03) | 1.70 | Rankers and inputs of arms and lost submissions from 2026-11-19 to 30.<br>Local copies: `fold0-priors-e4-bank-extra` (staging), `s69-glacier-all` and `-maskseen` (runs and staging), and `iceberg-finetuned` (`iceberg-gen/inten/export`).<br>Last copies: the other ten rankers and `bank-extra-roles` |
+| 2 | `casmi-magma-labels` | 3.27 | Only if the local `magma-labels-download/zip` stays. GLACIER folds are trained, and the ICEBERG retrain is not planned |
+| 3 | `cassava-leaf-desease` (4.24), `pawpularity` (1.61), `ranzcr` (0.76), `bristol` (0.65), `commonlitdata` (0.41), `riid-utilities` (0.21), `jane-street-models`, `species-utilities`, `predscassava` (about 0) | 7.89 | Not CASMI: private datasets of 2020–21 competitions. The user decides; this audit does not see their other uses |
+| 4 | `casmi-joint-clean-fold0` (2.56), `casmi-bank-extra-v2-clean` (0.16), `casmi-ranker-{clean-ret-s53,clean-ret-maskseen-e3,r1-on-s68,s65-anaboost}` (0.09 each), `casmi-glacier-roles` (0.06) | 3.14 | Mounted by near-best unkept subs: 73 (.447), 78 (.444), 70 (.443) and 71 (.440). The four rankers have local stagings in `ranker-roles/dataset-*`. Deleting `casmi-joint-clean-fold0` together with the local clean line removes that joint entirely |
+| 4 | `casmi-bank-peaks-v3` (0.36), `casmi-ranker-s69-shield85` (0.09) | 0.45 | Mounted by sub 74 (.455), which ties sub 69 on the board. Keep unless sub 74 is dropped |
+| 5 | Thirteen `knee-*` datasets, mostly `knee-v2v3-*` (6.26–7.20 each) | 32.9 | Not CASMI: an October 2026 project, private. These are the largest lever; the user decides |
+
+Left alone: `casmi-pseudo-hidden{,-400,-rerank}` (about 0 GB, the check kernels' inputs) and `lumbar-spine-dataset` and `rsna-lumbar-libraries` (1.40, 2024, not CASMI).
+
+**Registry gaps found (not edited):**
+- There is no registry row for `one-model-ranker/fold{0..3}-definitive*`, `stores/glacier-fold{1..3}-fixed` (fold 0 has one), `stores/glacier-fold0-all`, `priors-v4*`, `external/e180-replay-definitive`, `modular-pipeline/joint-annotations-64-v2*`, `mist/annotations-64-roles-v2*`, `training/clean-encoder-fold{1,2,3}`, the `*-vast-diverged` MIST runs or the `*-bad-mist` joints.
+- There is no `claverru/casmi-glacier-roles` dataset row; only the local `outputs/kaggle/glacier-roles/dataset` has one.
+
+
 ## Audit 2026-11-25
 
 **Done 2026-11-25 (user: "Delete safe class"):** deleted every [Safe](#safe-2026-11-25-about-340-gib) row (117 files and the

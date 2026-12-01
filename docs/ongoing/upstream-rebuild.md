@@ -19,6 +19,16 @@ Crashes are fixed and resumed; loss bursts are diagnosed, fixed and continued.
 
 ## Current state
 
+**2026-12-01: all five fold packs are done** (`one-model-ranker/fold{1..4}-definitive`, `fold0-definitive-v2`, pack
+`definitive`, each with its fold's joint, GLACIER store and references; unified queue `logs/queue_folds.py` over the 3090
+and three Vast 4090s, finished 17:14; Vast machines destroyed). Next: the five fold rankers, trained locally by the user.
+`train_crossencoder.py fit` now takes `--add-roots` (more training packs) and `--val-root` (a whole pack as the
+validation read); every batch uses its own pack's `bit-embedding.npz`, and a multi-pack checkpoint loads the scored pack's
+table at scoring time, so any kernel running a fold ranker must ship this `training.py`. Profile (R_0, sub 53's recipe,
+4 training packs): data-bound on disk reads (about 72 GB of hot arrays against about 19 GB of page cache); `--workers 16`
+gives about 4.4 steps/s (75–96% GPU), so 20,681 steps take about 78 min per ranker plus four whole-pack validation reads
+(not timed).
+
 Updated 2026-11-30. Fold-0 steps 1–8 are done, exports included ([step reads](../validation/runs/upstream-rebuild-reads.md#step-reads)).
 Sub 69 (.455) is still the best submission; subs 79 / 80 / 81 scored .425 / .409 / .412
 ([board results](../validation/runs/upstream-rebuild-reads.md#glacier-in-69-and-the-definitive-kernel-2026-11-30)).
@@ -88,3 +98,6 @@ On folds 1–4 the bench OOD sets collapse to 227–244 molecules with no refram
   - decoder pretraining on a shuffled PubChem pool (audit 2 #8);
   - the ELECTRA pretraining shortcut (#13);
   - MIST on dimer adducts (267,130 rows, 2,501 new structures; it needs a dimer annotation rule).
+
+- **Sub 82 (fixed GLACIER, 2026-11-30) public .417:** −.008 against sub 79 (.425, unfixed `glacier-fold0-all`) and −.038 against sub 69 (.455). Inside the ±.010–.020 ranker-retrain band: the bug-fix GLACIER neither recovers v14 nor clearly hurts. Every ranker retrained since sub 69 (79, 80, 81, 82) lands at .409–.425 whatever the GLACIER or joint.
+- **GLACIER for folds 1–4 (user, 2026-11-30): the fixed recipe** — the bug-fixed code, fragment LR 1e-4, MAGMa cache, 1.0 pass + 0.5-pass cooldown (the fold-0 pick), queued with its stores in `logs/queue_folds.py` via `logs/queue-commands.json`.

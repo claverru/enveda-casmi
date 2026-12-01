@@ -16,7 +16,8 @@ Renting, stopping and destroying instances are the user's call.
   banner; filter it with `grep -v -i "welcome\|have fun"`.
 - **Copy:** `scp -P PORT` / `rsync -e "ssh -i ~/.ssh/<vast-key> -p PORT"`.
 - **Offers:** `~/.local/bin/vastai search offers 'gpu_ram>=24 num_gpus=1 reliability>0.99
-  datacenter=True rentable=True' -o dph_total`.
+  datacenter=True rentable=True' -o dph_total`. `gpu_max_power` is the host's current power limit:
+  ask for the card's stock limit (`gpu_max_power>=450` for an RTX 4090) to skip power-capped hosts.
 
 ## Work there
 

@@ -1,3 +1,39 @@
+- number: 85
+  submitted: 2026-12-01 13:22:50
+  run_minutes: 25
+  score_minutes: 55
+  kind: main
+  parent: 81
+  title: "Sub 81 with five-joint-averaged retrieval membership, fold-0 features"
+  adds: "Sub 84 corrected (Main's spec, user-approved 2026-12-01): the five definitive joints' average decides only which ids enter the retrieval lists, and every number the ranker reads stays fold 0 as in 81. Spectral lists: top 25 by per-structure score averaged over the folds (each fold on its own bank and bank-extra embeddings), each id carrying 81's Encode score or, for new ids, its fold-0 best match, ordered by fold-0 score. Fingerprint lists: PoolIndex fetches 150 under the averaged probabilities (probabilities-averaged.npy); Candidates cuts 100 distinct structures in averaged order, then gives places and ids in fold-0 preranker order (fingerprint_fold0_ids, the averaged members plus 81's own fetched ids). probabilities.npy, top formulas, derivatives, de novo (fold-0 joint), GLACIER glacier-fold0-all, priors-v2 and ranker definitive-s53-recipe (sha a8abea35...) are unchanged from 81. reviewed twice: the first review found new fingerprint ids would almost never pass the 100 cut when reordered by fold-0 score before it. Code-only dataset claverru/casmi-ranker-definitive5m-code over casmi-ranker-definitive5 mounts; kernel claverru/casmi-inference-ranker-definitive5m v1"
+  detail: "Commit run: joint 474 s, predict_ranker 990 s (folds 194 s, extra membership Pool pass 93 s), RAM peak 17.29 GiB, 400 valid rows. Visible lists against 81: spectral 336 of 400 queries changed (mean 4.3 of 25 ids swapped, max 13), fingerprint top 100 changed on 399 (mean 7.5 ids swapped, max 30); rank 1 changed on 0 of 400 against 81, 29 against 84, 85 against 69; full top 25 identical to 81 on 202. Public .409: -.003 against 81 (.412), +.016 against 84 (.393), -.008 against 82 (.417), -.046 against 69 (.455). Averaged membership with fold-0 features is neutral to slightly negative; most of S84's -.019 came from feeding the ranker averaged probabilities and scores. Scoring 55 min."
+- number: 84
+  submitted: 2026-12-01 10:54:04
+  run_minutes: 24
+  score_minutes: 73
+  kind: main
+  parent: 81
+  title: "Sub 81 with retrieval averaged over the five definitive fold joints"
+  adds: "Sub 81's kernel, code snapshot, ranker (definitive-s53-recipe last.ckpt, sha a8abea35...), GLACIER glacier-fold0-all, priors-v2 and fold-0 joint for de novo, with one change: after Encode, the new fold-averaging stage (crossencoder/ensemble.py, predict_ranker --fold-joints/--fold-extra-embeddings) loads the five definitive joints one at a time (fold 0 c36889fa..., fold 1 72a8cb2d..., fold 2 05b15963..., fold 3 f6d82858..., fold 4 01dceb4e...), averages their blended bit probabilities (encoder + MIST, both worlds) and their per-structure spectral scores over the bank and each fold's own bank-extra embeddings, and rewrites probabilities.npy and both spectral lists (top 25 by mean score over the folds that list a structure) before Pool, derivatives, candidates and the ranker; the ranker was trained on fold-0-only inputs; user-approved 2026-12-01 via Main; datasets claverru/casmi-ranker-definitive5 and claverru/casmi-joint-definitive-fold1..4, kernel claverru/casmi-inference-ranker-definitive5 v1"
+  detail: "Commit run: joint 507 s, predict_ranker 958 s (81: 702 s) of which fold averaging 248 s (fold 0 9 s load + 25 s, folds 1-4 about 27 s load + 26 s each), RAM peak 17.32 GiB, 400 valid rows; visible .878 (81: .874). Fold-0 replay against Encode: probability gap .000244 (float16), list mismatches 20 of 400 (tie order and the original's truncated extra merge); averaged lists: 5.0 folds per listed structure, overlap with fold 0 19.1 of 25, rank-1 spectral hit unchanged on 399 of 400. Rank 1 changed on 29 of 400 against 81, 84 against 82, 83 against 69. Public .393: -.019 against 81 (.412), -.024 against 82 (.417), -.062 against 69 (.455). Averaging the five joints' retrieval inputs loses on the board; the ranker, trained on fold-0-only probabilities and lists, sees inputs shifted from its training distribution. Scoring 73 min (81: 57 min), well within 9 h."
+- number: 83
+  submitted: 2026-11-30 23:17:24
+  run_minutes: 14
+  score_minutes: 24
+  kind: diagnostic
+  parent: 69
+  title: "No-de-novo diagnostic: sub 69 with --samples 0"
+  adds: "Sub 69's kernel (notebook-s65-v2-net, all mounts and code unchanged) with one token changed: joint_novo --samples 64 -> 0, so the joint writes empty de novo lists and class-3 candidates come only from retrieval, derivatives and the network; the open no-de-novo read of closed-ideas.md; local OOD read of dropping novo-only candidates on s65-zderiv under CLASS_PRIOR 22/32.5/45.5: bench-ext -.098, bench-multims2 -.021, bench-ead +.003; user-approved 2026-11-30; kernel claverru/casmi-inference-ranker-s69-nonovo v1"
+  detail: "Commit run: joint 146 s (69: 450 s), predict_ranker 600 s, RAM peak 17.39 GiB, 400 valid rows; visible .922 (69: .825). Rank 1 changed on 86 of 400 against 69. Public .438: -.017 against 69 (.455). De novo adds .017 on the hidden board, closest to the bench-multims2 read (-.021): de novo helps moderately, and its net gain is what is left after the class-1/2 errors novo-only candidates cause. Scoring 24 min."
+- number: 82
+  submitted: 2026-11-30 20:26:05
+  run_minutes: 20
+  score_minutes: 44
+  kind: main
+  parent: 79
+  title: "GLACIER-in-69 with the bug-fixed fold-0 GLACIER and its matched ranker"
+  adds: "Sub 69's kernel and code snapshot (casmi-ranker-s65-v2-net, unchanged) with one swap, as in 79: GLACIER claverru/casmi-glacier-fold0-fixed (fold-0 GLACIER retrained on the 2026-11-30 bug-fix batch: null-energy fragment loss, electron-mass targets, Multiplex as Orbitrap; glacier-fold0-all's recipe, pick 1.0 pass + 0.5-pass cooldown on the strict score; sha 64c8413b..., batch 128) and the ranker retrained on its store with sub 53's recipe, s53-recipe-glacier-fold0-fixed last.ckpt (sha ca61fa9f..., unmasked, pack roles on sub 69's hold-out lists; local board-like MRR@25 .603 vs 79's .606); joint-novo-roles, bank-extra-v2-roles, priors-v2, derivatives and --network as in 69; first submission with the SXX message prefix; user-approved 2026-11-30 via Main; dataset claverru/casmi-ranker-s69-glacier-fixed, kernel claverru/casmi-inference-ranker-s69-glacier-fixed v1, staged and pushed by Main"
+  detail: "Commit run: joint 471 s, predict_ranker 656 s, RAM peak 17.54 GiB, 400 valid rows; visible .850 (79: .847, 69: .825). Rank 1 changed on 73 of 400 against 69, 68 against 79. Public .417: -.008 against 79 (.425), -.038 against 69 (.455). The bug-fix batch does not recover GLACIER v14's board score; the gap to 79 sits inside the ranker-retrain band of about .010-.020, so the fixes are neither shown to help nor to hurt. Scoring 44 min."
 - number: 81
   submitted: 2026-11-30 12:43:48
   run_minutes: 20

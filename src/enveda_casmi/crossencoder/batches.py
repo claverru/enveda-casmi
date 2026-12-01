@@ -132,8 +132,10 @@ class ListBatches(Dataset):
         novo_blind: bool = False,
         masked: np.ndarray | None = None,
         forward_drop: float = 0.0,
+        table: int | None = None,
     ):
         self.cache = cache
+        self.table = table
         self.masked = masked
         self.forward_drop = forward_drop
         self.molecules = molecules
@@ -468,6 +470,8 @@ class ListBatches(Dataset):
             batch["novo"] = torch.from_numpy(novo)
             formulas = np.where(listed, cache.formulas[sids.clip(0)], 0)
             batch["formulas"] = torch.from_numpy(formulas.astype(np.int64))
+        if self.table is not None:
+            batch["table"] = self.table
         return batch
 
 
@@ -660,8 +664,7 @@ def training_plan(
 
 
 def combined_plan(
-    cache: Cache,
-    added: Cache,
+    caches: list[Cache],
     budget: int,
     epochs: int,
     seed: int,
@@ -674,51 +677,63 @@ def combined_plan(
     excluded_keys: set[str] | None = None,
     drop_seen_w0: bool = False,
 ) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]], np.ndarray, np.ndarray]:
-    pools_a = class_pools(
-        cache, read_fold, dropped_libraries, excluded_keys, drop_seen_w0
+    pools = [
+        class_pools(
+            cached,
+            read_fold if part == 0 else -1,
+            dropped_libraries,
+            excluded_keys,
+            drop_seen_w0,
+        )
+        for part, cached in enumerate(caches)
+    ]
+    total = sum(
+        len(np.unique(np.concatenate([np.zeros(0, np.int64), *part_pools])))
+        for part_pools in pools
     )
-    pools_b = class_pools(added, -1, dropped_libraries, excluded_keys, drop_seen_w0)
-    total = len(np.unique(np.concatenate(pools_a))) + len(
-        np.unique(np.concatenate([np.zeros(0, np.int64), *pools_b]))
-    )
-    offset = cache.size
+    offsets = np.cumsum([0] + [cached.size for cached in caches])
     merged_pools = [
-        np.concatenate([pa, pb + offset])
-        for pa, pb in zip(pools_a, pools_b, strict=True)
+        np.concatenate(
+            [part_pools[world] + offsets[part] for part, part_pools in enumerate(pools)]
+        )
+        for world in range(len(pools[0]))
     ]
     probs: list[np.ndarray | None] | None = None
     if e180_weight != 1.0 or np_weight != 1.0:
-        is_e180_a = (cache.molecules["library"] == "enveda-180").to_numpy()
-        is_np_a = cache.molecules["coconut"].to_numpy()
-        is_e180_b = (added.molecules["library"] == "enveda-180").to_numpy()
-        is_np_b = added.molecules["coconut"].to_numpy()
+        flags = [
+            (
+                (cached.molecules["library"] == "enveda-180").to_numpy(),
+                cached.molecules["coconut"].to_numpy(),
+            )
+            for cached in caches
+        ]
         probs = [None]
-        for pa, pb in zip(pools_a[1:], pools_b[1:], strict=True):
-            wa = np.where(
-                is_np_a[pa], np_weight, np.where(is_e180_a[pa], e180_weight, 1.0)
-            )
-            wb = np.where(
-                is_np_b[pb], np_weight, np.where(is_e180_b[pb], e180_weight, 1.0)
-            )
-            w = np.concatenate([wa, wb]).astype(np.float64)
+        for world in range(1, len(merged_pools)):
+            w = np.concatenate(
+                [
+                    np.where(
+                        is_np[part_pools[world]],
+                        np_weight,
+                        np.where(is_e180[part_pools[world]], e180_weight, 1.0),
+                    )
+                    for (is_e180, is_np), part_pools in zip(flags, pools, strict=True)
+                ]
+            ).astype(np.float64)
             probs.append(w / w.sum() if len(w) else None)
     generator = np.random.default_rng(seed)
-    chosen = [[], []]
-    worlds = [[], []]
+    chosen = [[] for _ in caches]
+    worlds = [[] for _ in caches]
     steps, shares = [], []
     for _ in range(epochs):
         draws = generator.choice(len(merged_pools), size=total, p=weights)
         counts = np.bincount(draws, minlength=len(merged_pools))
         order, kinds = epoch_draw(generator, merged_pools, counts, probs)
         shares.append(np.bincount(kinds, minlength=len(merged_pools)) / len(kinds))
-        is_b = order >= offset
+        owner = np.searchsorted(offsets, order, side="right") - 1
         epoch = []
-        for part, (cached, members, labels) in enumerate(
-            [
-                (cache, order[~is_b], kinds[~is_b]),
-                (added, order[is_b] - offset, kinds[is_b]),
-            ]
-        ):
+        for part, cached in enumerate(caches):
+            inside = owner == part
+            members, labels = order[inside] - offsets[part], kinds[inside]
             if not len(members):
                 continue
             for batch in token_batches(

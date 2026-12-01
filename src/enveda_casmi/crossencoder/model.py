@@ -159,7 +159,6 @@ class Attention(nn.Module):
             keys,
             values,
             attn_mask=mask,
-            dropout_p=DROPOUT if self.training else 0.0,
         )
         return self.out(out.transpose(1, 2).reshape(size, length, WIDTH))
 
