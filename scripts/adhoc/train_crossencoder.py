@@ -430,6 +430,10 @@ class Fit(BaseModel):
     def cli_cmd(self) -> None:
         L.seed_everything(self.seed, workers=True)
         torch.set_float32_matmul_precision("high")
+        if torch.cuda.is_available():
+            torch._C._accelerator_setAllocatorSettings(
+                "expandable_segments:True,garbage_collection_threshold:0.6"
+            )
         if self.analogues and self.extra_root is not None:
             raise ValueError("--analogues cannot combine with --extra-root")
         if self.own_reference and self.analogues:

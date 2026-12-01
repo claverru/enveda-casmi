@@ -216,7 +216,10 @@ The 2026-11-22 store comparisons each timed their own batch-128 baseline of the 
 |---|---|---|---|
 | Whole loss compiled (`dynamic=True`, `configure_compiler`), bit noise eager; last block on the readout token only; float64-range-reduced Fourier features | synthetic batch 226 → 197 ms a step, 9.2 → 8.2 GB | num. (7e-7) | `crossencoder/training.py` `step_loss`, `crossencoder/model.py` |
 | Batches cut by a padded-token budget (32 whole-list molecules did not fit 24 GB); flat atom rows scattered on the GPU; prefetch 2 | real cache 1.95 steps/s, 17.1 GB at 200k tokens, 99.6% busy, wait .04% (trains at 220k) | beh. (batching) | `crossencoder/batches.py` `TOKEN_BUDGET` |
-| *Not applied:* packed varlen attention on the stream | varlen runs without dropout; padding share unmeasured | beh. | |
+| Hot arrays (peak tokens, probabilities, fingerprints, predicted peaks) read row by row with `os.preadv` under `POSIX_FADV_RANDOM` instead of memory maps, whose readahead pulled about 35× the needed bytes (2026-12-01, 4-pack fold ranker) | 16-worker loader from a cold cache 5.0 → 14.7 batches/s, 975 → 28 MB read a batch; real run 4.65 → 5.74 steps/s, GPU 99%, disk 7.7 GB/s → 37 MB/s | exact (byte-identical rows) | `crossencoder/store.py` `RowFile` |
+| `listwise_loss` without the `valid.any()` branch and boolean indexing (the loss tail had hit the recompile limit and ran eager) | no recompile fallback | exact (values and gradients) | `crossencoder/metrics.py` |
+| Attention dropout removed (it forced the memory-efficient kernel's slow dropout backward, 29% of GPU time); allocator `expandable_segments` + `garbage_collection_threshold:0.6` in `fit` (the cache had grown past 24 GB and spilled to shared memory on WSL) | step 198 → 168 ms; VRAM 24 → 10 GB, power 210 → 340 W | beh. (dropout); exact (allocator) | `crossencoder/model.py`, `train_crossencoder.py` |
+| *Not applied:* packed varlen attention on the stream | the cross-attention needs per-candidate masks; padding share unmeasured | beh. | |
 
 ### De novo sampling and prediction — [optimisation pass](training-speed.md#optimisation-pass-2026-11-10), [T4 profile](../research/review/2026-11-10-optimisation/kaggle-t4-profile.md)
 

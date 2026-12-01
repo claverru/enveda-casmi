@@ -4,6 +4,11 @@ Latest audit first. The 2026-11-29 deletion (about 13:00, all SAFE rows, 155 GiB
 
 ## Audit 2026-12-01
 
+**Done 2026-12-01 ~23:20 (user: delete everything not usable for a new training):** deleted 166 files, 196 GiB; `/` went from 734G to 540G used (416G free).
+- Deleted: the Safe rows below, with fold 4's equivalents (encoder epochs 0–4 and the Lightning copy, MIST fold-4 Vast-diverged run, joint and GLACIER non-picks), plus `pretrain-5m-t{256,512}` checkpoints.
+- Kept from the Safe rows: `one-model-ranker/fold0-definitive` (a ranker training set), `joint-annotations-64-clean-fold0` and the clean bench packs (training inputs), every `last.ckpt` link, and fold 0's dangling encoder `last.ckpt` link.
+- Kept from the decision class: everything; by the user's rule, it is all usable for a new training.
+
 This audit was read-only and deleted nothing. It ran at 16:13 CET, while fold 4's `store4` and `references4` were still running. At the time, `/` had 728G used and 229G free, `outputs/` held 482G and `data/` held 141G.
 
 **Method:**

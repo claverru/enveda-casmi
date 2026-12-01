@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -386,6 +387,58 @@ class Lists:
         return np.diff(self.starts)
 
 
+class RowFile:
+    def __init__(self, path: Path):
+        self.descriptor = -1
+        with open(path, "rb") as handle:
+            version = np.lib.format.read_magic(handle)
+            reader = (
+                np.lib.format.read_array_header_1_0
+                if version == (1, 0)
+                else np.lib.format.read_array_header_2_0
+            )
+            self.shape, fortran, self.dtype = reader(handle)
+            self.offset = handle.tell()
+        if fortran:
+            raise ValueError(f"{path} is Fortran-ordered")
+        self.width = int(np.prod(self.shape[1:], dtype=np.int64)) * self.dtype.itemsize
+        self.descriptor = os.open(path, os.O_RDONLY)
+        os.posix_fadvise(self.descriptor, 0, 0, os.POSIX_FADV_RANDOM)
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, index):
+        if isinstance(index, tuple):
+            first = self[index[0]]
+            return first[(slice(None),) * np.ndim(index[0]) + index[1:]]
+        index = np.asarray(index, dtype=np.int64)
+        index = np.where(index < 0, index + self.shape[0], index)
+        if index.size and (index.min() < 0 or index.max() >= self.shape[0]):
+            raise IndexError(f"row out of range for {self.shape[0]} rows")
+        unique, inverse = np.unique(index.ravel(), return_inverse=True)
+        rows = np.empty((len(unique), *self.shape[1:]), self.dtype)
+        if self.width:
+            flat = rows.reshape(len(unique), self.width // self.dtype.itemsize)
+            for place, row in enumerate(unique):
+                got = os.preadv(
+                    self.descriptor,
+                    [flat[place].view(np.uint8)],
+                    self.offset + int(row) * self.width,
+                )
+                if got != self.width:
+                    raise OSError(f"short read: {got} of {self.width} bytes")
+        return rows[inverse].reshape(*index.shape, *self.shape[1:])
+
+    def close(self) -> None:
+        if self.descriptor >= 0:
+            os.close(self.descriptor)
+            self.descriptor = -1
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class Cache:
     def __init__(
         self,
@@ -503,9 +556,9 @@ class Cache:
         if not self.opened:
             root, pack = self.root, self.pack
             if "encoder" not in self.exclude:
-                self.peaks = np.load(pack / PEAK_TOKENS, mmap_mode="r")
-            self.probabilities = np.load(pack / PROBABILITIES, mmap_mode="r")
-            self.fingerprints = np.load(root / FINGERPRINTS, mmap_mode="r")
+                self.peaks = RowFile(pack / PEAK_TOKENS)
+            self.probabilities = RowFile(pack / PROBABILITIES)
+            self.fingerprints = RowFile(root / FINGERPRINTS)
             self.raw_mz = np.load(root / RAW_MZ, mmap_mode="r")
             self.raw_height = np.load(root / RAW_HEIGHT, mmap_mode="r")
             self.raw_rank = np.load(root / RAW_RANK, mmap_mode="r")
@@ -523,7 +576,7 @@ class Cache:
             if self.forward_models:
                 self.forward = [
                     tuple(
-                        np.load(root / FORWARD_DIRS[name] / part, mmap_mode="r")
+                        RowFile(root / FORWARD_DIRS[name] / part)
                         for part in (PAIR_ROWS, PREDICTED_MZ, PREDICTED_HEIGHT)
                     )
                     for name in self.forward_models
