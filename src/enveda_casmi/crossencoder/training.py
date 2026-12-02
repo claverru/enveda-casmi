@@ -167,6 +167,8 @@ class RankerModule(ClippedModule):
             options.get("second_residual", False),
             options.get("residual_detach", False),
             tuple(options.get("train_tops", ())),
+            options.get("wide_match", False),
+            options.get("blind_instrument", False),
         )
         self.loss = training_loss
         self.cache = cache
@@ -211,6 +213,7 @@ class RankerModule(ClippedModule):
                 self.options.get("library_match", False),
                 self.options.get("analogue_match", False),
                 self.options.get("derivatives", False),
+                self.options.get("wide_match", False),
             )
         if (
             stage == "fit"
@@ -458,7 +461,10 @@ def training_set(
     added_masked: tuple[np.ndarray | None, ...] = (),
     tables: bool = False,
     structure_balance: bool = False,
+    drop_class1_libraries: bool = False,
 ) -> tuple[Dataset, np.ndarray]:
+    if drop_class1_libraries and extra is not None:
+        raise ValueError("drop_class1_libraries does not cover --extra-root")
     if extra is not None and structure_balance:
         raise ValueError("structure_balance does not cover --extra-root")
     if drop_seen_w0 and extra is not None:
@@ -483,6 +489,7 @@ def training_set(
             excluded_keys,
             drop_seen_w0,
             structure_balance,
+            drop_class1_libraries=drop_class1_libraries,
         )
         masks = [masked, *(added_masked or (None,) * len(added))]
         parts = [
@@ -519,6 +526,7 @@ def training_set(
             excluded_keys,
             drop_seen_w0,
             structure_balance,
+            drop_class1_libraries=drop_class1_libraries,
         )
         return (
             ListBatches(

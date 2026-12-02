@@ -7,6 +7,7 @@ from pydantic_settings import CliApp
 
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import load_config
+from enveda_casmi.crossencoder.store import ENERGIES, PREDICTED_EACH
 from enveda_casmi.evaluation.glacier_ood import (
     E180,
     E180_MOLECULES,
@@ -28,7 +29,8 @@ class ReadCLI(CLISettings):
         "among the truth plus its top 24 same-formula class-2 candidates by bernoulli "
         "(--pack; molecules without one are left out, <suite>_list is the mean list "
         "size), by entropy similarity summed over its measured conditions of the store "
-        "representation (16 strongest peaks at 20 and 40 eV), and the truth's share of "
+        "representation (by default the 16 strongest peaks at 20 and 40 eV; --peaks, "
+        "--energies and --power change it), and the truth's share of "
         "query intensity explained within .01 Da. Suites: reframe_timstof (bench-ext), "
         "ext_np (bench-multims2, massbank-2026-np, casmi2022), e180_timstof (a seeded "
         "[M+H]+ / [M-H]- stratified sample of e180-replay); ood/glacier_score = .45, "
@@ -68,6 +70,17 @@ class ReadCLI(CLISettings):
     ead: bool = Field(default=False, description="Also read bench-ead")
     batch: int = Field(default=256, description="Prediction batch")
     workers: int = Field(default=8, description="Featurisation workers")
+    peaks: int = Field(
+        default=PREDICTED_EACH, description="Strongest predicted peaks kept per energy"
+    )
+    energies: list[float] = Field(
+        default=list(ENERGIES), description="Collision energies predicted per pair"
+    )
+    power: float = Field(
+        default=1.0,
+        description="Exponent applied to the kept predicted heights (0.5 reads a "
+        "linear-trained model in square-root space)",
+    )
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda")
@@ -84,6 +97,9 @@ class ReadCLI(CLISettings):
             seed=self.seed,
             batch=self.batch,
             workers=self.workers,
+            peaks=self.peaks,
+            energies=tuple(self.energies),
+            power=self.power,
         )
         found = {"checkpoint": str(self.checkpoint)} | evaluator.evaluate(model, device)
         if self.ead:

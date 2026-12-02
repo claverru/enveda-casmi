@@ -1,3 +1,30 @@
+- number: 91
+  submitted: 2026-12-02 12:42:02
+  run_minutes: 39
+  score_minutes: 179
+  kind: main
+  parent: 90
+  title: "Clean two-stage ranker (K 40) in sub 90's five-unit rank fusion setup"
+  adds: "Sub 90's kernel, units, mounts and rank fusion merge with the clean ranker swapped for its two-stage variant (two_stage 40: pass 1 without GLACIER over all candidates, pass 2 with GLACIER on the pass-1 top 40, lifted above the rest), re-saved per unit with unit k's bit table (shas 5f44162b..., b70a4e60..., 82db40a9..., 1181aa8d..., 61e0f0f1..., checked in the notebook); code is sub 81's snapshot with the live crossencoder/model.py (adds only the two-stage code) and RankerModule passing the two-stage options. reviewed. User-approved 2026-12-02 via Main; dataset claverru/casmi-ranker-clean-ts v1, kernel claverru/casmi-inference-ranker-clean-ts-five-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 285/199/202/181/177 s and predict_ranker 238/280/186/324/178 s (score stage 1.1-2.4 s against 0.8-1.8 s for sub 90), RAM peaks 16.84/17.49/17.12/17.10/16.77 GiB, merge 12 s at 2.38 GiB. On the slice, rank 1 changed on 0 of 20 against 90 and 2 against 88; mean top-25 overlap with 90 16.25. Public .373: -.044 against 90 (.417), -.048 against 89 (.421), -.038 against 88 (.411), -.039 against 81 (.412), -.082 against 69 (.455). The two-stage ranker loses heavily on the board although rank 1 held on the visible slice; the loss sits in the reordered tail or in hidden-set rank 1. Scoring 179.3 min (submitted 11:42:02 UTC, complete by 14:41:17 UTC, 30 s polling)."
+- number: 90
+  submitted: 2026-12-02 11:36:31
+  run_minutes: 37
+  score_minutes: 186
+  kind: main
+  parent: 88
+  title: "Clean ranker (no encoder tokens, all five packs) in sub 88's five-unit rank fusion setup"
+  adds: "Sub 88's kernel, code snapshot, units, mounts and rank fusion merge with R_0 swapped for the clean ranker: exclude encoder, trained on all five fold packs with inner fold 0 held out, re-saved per unit with unit k's bit table (units/unit{0..4}.ckpt, shas 952ffc67..., 8305e7d7..., 10d3ed4a..., 24dfe87f..., 40dae1fd..., checked in the notebook with options.unit == k). User-approved 2026-12-02 via Main; dataset claverru/casmi-ranker-clean v1 (units only), kernel claverru/casmi-inference-ranker-clean-five-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 288/195/197/191/183 s and predict_ranker 256/204/224/188/206 s, RAM peaks 16.90/16.76/17.44/17.13/16.97 GiB, merge 12 s at 2.38 GiB. On the slice, rank 1 changed on 2 of 20 against 88 and 2 against 89; mean top-25 overlap with 88 19.25. Public .417: +.006 against 88 (.411), -.004 against 89 (.421), +.005 against 81 (.412), -.038 against 69 (.455). Dropping encoder tokens and training on all five packs beats R_0 in the same setup but falls short of the four-fold-ranker average. Scoring 186.2 min (submitted 10:36:31 UTC, complete by 13:42:40 UTC, 30 s polling)."
+- number: 89
+  submitted: 2026-12-02 10:35:38
+  run_minutes: 40
+  score_minutes: 198
+  kind: main
+  parent: 88
+  title: "Fold rankers per unit: five units, each scored by the four fold rankers trained on its joint, rank fusion merge"
+  adds: "Sub 88's kernel, units, mounts and rank fusion merge with the ranker changed: unit k is scored by the four fold rankers R_j (j != k, each trained on the four OOF fold packs other than j) re-saved with unit k's bit table, averaging their logits per candidate (predict_ranker --checkpoints, models share options, cache and bit table, checked in the notebook); R_0 is not used. User-approved 2026-12-02 via Main; dataset claverru/casmi-ranker-rfolds v1 (16 unit checkpoints plus sub 81's code with the multi-checkpoint predict_ranker), kernel claverru/casmi-inference-ranker-rfolds-five-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 303/206/203/201/201 s and predict_ranker 268/228/278/194/226 s (score stage 3.5-5.3 s against 0.9-1.5 s for one model), RAM peaks 17.13/16.79/17.10/17.13/17.08 GiB, merge 14 s at 2.41 GiB. On the slice, rank 1 changed on 0 of 20 against 88 and 1 against 87; mean top-25 overlap with 88 22.95. Public .421: +.010 against 88 (.411), +.009 against 81 (.412), +.012 against 85 (.409), -.034 against 69 (.455). Four-ranker averaging per unit is the first R-fold setup to pass 81, still well below 69. Scoring 197.6 min (submitted 09:35:38 UTC, complete by 12:53:12 UTC, 30 s polling)."
 - number: 88
   submitted: 2026-12-01 23:12:04
   run_minutes: 38

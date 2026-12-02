@@ -33,6 +33,7 @@ from enveda_casmi.crossencoder.store import (
     ANALOGUES,
     ANALOGUES_FAMILY,
     BITS,
+    BLINDED_FEATURES,
     CONDITION_FEATURES,
     DEFAULT_PRIOR_WIDTH,
     ENCODER_FAMILY,
@@ -51,6 +52,7 @@ from enveda_casmi.crossencoder.store import (
     RAW_SPECTRA,
     SCALARS,
     TOP_BITS,
+    WIDE_MATCH_WIDTH,
     channel_enabled,
     condition_class,
     validate_exclude,
@@ -262,6 +264,7 @@ CANDIDATE_KEYS = (
     "library_match",
     "analogue_match",
     "derivatives",
+    "wide_match",
     "measured",
     "measured_instrument",
 )
@@ -315,8 +318,13 @@ class Ranker(nn.Module):
         second_residual: bool = False,
         residual_detach: bool = False,
         train_tops: tuple[int, ...] = (),
+        wide_match: bool = False,
+        blind_instrument: bool = False,
     ):
         super().__init__()
+        if blind_instrument and reference_peaks:
+            raise ValueError("blind_instrument cannot combine with reference_peaks")
+        self.blind_instrument = blind_instrument
         self.two_stage = two_stage
         self.second_weight = second_weight
         self.second_residual = second_residual
@@ -333,6 +341,9 @@ class Ranker(nn.Module):
         self.energy_bands = energy_bands
         if statistics and "predicted" in exclude:
             raise ValueError("statistics needs predicted peaks")
+        if wide_match and "predicted" in exclude:
+            raise ValueError("wide_match needs predicted peaks")
+        self.wide_match = wide_match
         self.statistics = statistics
         if reference_match and not reference_peaks:
             raise ValueError("reference_match needs reference_peaks")
@@ -385,7 +396,9 @@ class Ranker(nn.Module):
         self.rank_embedding = nn.Embedding(RAW_PEAKS_EACH, WIDTH)
         self.slot_embedding = nn.Embedding(RAW_SPECTRA, WIDTH)
         self.adduct_embedding = nn.Embedding(len(GLACIER_ADDUCTS) + 1, WIDTH)
-        self.instrument_embedding = nn.Embedding(len(INSTRUMENTS) + 1, WIDTH)
+        self.instrument_embedding = (
+            None if blind_instrument else nn.Embedding(len(INSTRUMENTS) + 1, WIDTH)
+        )
         self.energy_embedding = nn.Embedding(len(ENERGIES) + reference_peaks, WIDTH)
         self.condition_in = small_mlp(CONDITION_FEATURES)
         self.memory_norm = nn.LayerNorm(WIDTH)
@@ -432,6 +445,8 @@ class Ranker(nn.Module):
             self.reference_match_in = small_mlp(2)
         if statistics:
             self.statistics_in = small_mlp(6)
+        if wide_match:
+            self.wide_match_in = small_mlp(WIDE_MATCH_WIDTH)
         if self.library_match:
             self.library_match_in = small_mlp(LIBRARY_MATCH_WIDTH)
         if self.analogue_match:
@@ -469,7 +484,11 @@ class Ranker(nn.Module):
     def query_memory(self, batch: dict, prefix: str, peak_drop: float, raw_share=None):
         size = batch["listed"].shape[0]
         raw = self.raw_tokens(batch, prefix, raw_share)
-        condition = self.condition_in(batch[prefix + "condition"]).unsqueeze(1)
+        vector = batch[prefix + "condition"]
+        if self.blind_instrument:
+            vector = vector.clone()
+            vector[:, BLINDED_FEATURES] = 0.0
+        condition = self.condition_in(vector).unsqueeze(1)
         condition = condition + self.kinds.weight[KIND_CONDITION]
         parts, allowed = [raw], [batch[prefix + "raw_slot"] >= 0]
         if "encoder" not in self.exclude:
@@ -519,8 +538,12 @@ class Ranker(nn.Module):
         adduct = self.adduct_embedding(
             torch.where(slots[..., 0] >= 0, slots[..., 0], len(GLACIER_ADDUCTS))
         )
-        instrument = self.instrument_embedding(
-            torch.where(slots[..., 1] >= 0, slots[..., 1], len(INSTRUMENTS))
+        instrument = (
+            torch.zeros_like(adduct)
+            if self.blind_instrument
+            else self.instrument_embedding(
+                torch.where(slots[..., 1] >= 0, slots[..., 1], len(INSTRUMENTS))
+            )
         )
         energy = self.energy_embedding(within // PREDICTED_EACH)
         rank = self.rank_embedding(within % PREDICTED_EACH)
@@ -597,6 +620,10 @@ class Ranker(nn.Module):
             scalar = scalar + self.reference_match_in(similarity)
         if summary is not None:
             scalar = scalar + self.statistics_in(summary)
+        if self.wide_match:
+            wide = _optional_batch(batch, "wide_match", zeroed).float()
+            wide = wide * ~batch["drops"][:, PREDICTED_FAMILY].view(-1, 1, 1)
+            scalar = scalar + self.wide_match_in(wide)
         if self.library_match:
             scalar = scalar + self.library_match_in(
                 _optional_batch(batch, "library_match", zeroed)

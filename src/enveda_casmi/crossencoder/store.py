@@ -25,6 +25,7 @@ from enveda_casmi.crossencoder.priors import (
     has_v3_priors,
 )
 from enveda_casmi.glacier.training import ADDUCT_POSITIONS, INSTRUMENT_IDS
+from enveda_casmi.inference.forward_rerank import STATISTICS
 
 BITS = 4096
 PACKED = BITS // 8
@@ -44,6 +45,10 @@ GLACIER_ADDUCTS = tuple(ADDUCT_POSITIONS)
 INSTRUMENTS = tuple(INSTRUMENT_IDS)
 CONDITION_CLASSES = len(GLACIER_ADDUCTS) * len(INSTRUMENTS)
 CONDITION_FEATURES = len(GLACIER_ADDUCTS) + 1 + len(INSTRUMENTS) + 6
+BLINDED_FEATURES = [
+    *range(len(GLACIER_ADDUCTS) + 1, len(GLACIER_ADDUCTS) + 1 + len(INSTRUMENTS) + 4),
+    CONDITION_FEATURES - 1,
+]
 MATCH_TOLERANCE = 0.01
 MATCH_PEAKS = 256
 PRIORS = (
@@ -132,6 +137,13 @@ PAIR_ROWS = "pair_rows.npy"
 PREDICTED_MZ = "predicted_mz.npy"
 PREDICTED_HEIGHT = "predicted_height.npy"
 PREDICTED_DIR = "predicted"
+WIDE_DIR = "predicted-wide"
+WIDE_ENERGIES = (20.0, 40.0, 60.0)
+WIDE_EACH = 100
+WIDE_PEAKS = WIDE_EACH * len(WIDE_ENERGIES)
+WIDE_MATCH_FILE = "wide-match.parquet"
+WIDE_MATCH_WIDTH = 2 * (len(STATISTICS) + len(WIDE_ENERGIES))
+WIDE_MATCH_COLUMNS = tuple(f"wide_{index}" for index in range(WIDE_MATCH_WIDTH))
 GLACIER = "glacier"
 FORWARD_DIRS = {GLACIER: PREDICTED_DIR, "iceberg": "predicted-iceberg"}
 FORWARD_SOURCES = tuple(FORWARD_DIRS)
@@ -209,6 +221,16 @@ def require_parquet(path: Path, stage: str) -> pl.DataFrame:
     return pl.read_parquet(path)
 
 
+def wide_match_features(frame: pl.DataFrame, table: pl.DataFrame) -> np.ndarray:
+    joined = frame.select(
+        pl.col("molecule").cast(pl.Int64), pl.col("sid").cast(pl.Int64)
+    ).join(table, on=["molecule", "sid"], how="left", maintain_order="left")
+    missing = joined[WIDE_MATCH_COLUMNS[0]].null_count()
+    if missing:
+        raise ValueError(f"{missing} candidates missing from {WIDE_MATCH_FILE}")
+    return joined.select(WIDE_MATCH_COLUMNS).to_numpy().astype(np.float16)
+
+
 def check_analogues(pack: Path, molecules: int) -> None:
     progress = pack / ANALOGUE_PROGRESS
     done = int(np.load(progress)) if progress.exists() else 0
@@ -271,6 +293,7 @@ class Lists:
         analogue_table: pl.DataFrame | None = None,
         derivatives: bool = False,
         library_table: pl.DataFrame | None = None,
+        wide_table: pl.DataFrame | None = None,
     ):
         frame = pl.read_parquet(pack / candidate_file(world))
         if unreferenced is not None:
@@ -374,6 +397,8 @@ class Lists:
                     f"{pack / candidate_file(world)} missing deriv_rank: rebuild candidates after derivatives"
                 )
             self.derivatives = derivative_features(frame)
+        if wide_table is not None:
+            self.wide_match = wide_match_features(frame, wide_table)
         self.masked = frame["prior_masked"].to_numpy()
         self.special = special
         self.special_counts = np.bincount(
@@ -455,8 +480,11 @@ class Cache:
         library_match: bool = False,
         analogue_match: bool = False,
         derivatives: bool = False,
+        wide_match: bool = False,
     ):
         exclude = validate_exclude(exclude)
+        if wide_match and "predicted" in exclude:
+            raise ValueError("wide_match needs predicted peaks")
         if (
             reference_peaks
             and "predicted" not in exclude
@@ -481,6 +509,7 @@ class Cache:
         self.analogue_match_width = ANALOGUE_MATCH_WIDTH
         self.derivatives = channel_enabled(derivatives, "derivatives", exclude)
         self.derivatives_width = DERIV_WIDTH
+        self.wide_match = wide_match
         self.pack = pack
         self.depth = depth
         self.exclude = exclude
@@ -533,6 +562,11 @@ class Cache:
             if self.analogue_match
             else None
         )
+        wide_table = (
+            require_parquet(pack / WIDE_MATCH_FILE, "wide-match")
+            if wide_match
+            else None
+        )
         self.lists = [
             Lists(
                 pack,
@@ -547,6 +581,7 @@ class Cache:
                 analogue_table,
                 self.derivatives,
                 library_table,
+                wide_table,
             )
             for world in range(len(WORLDS))
         ]

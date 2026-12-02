@@ -253,8 +253,10 @@ def wanted_pairs(candidates: list[pl.DataFrame], slots: np.ndarray) -> np.ndarra
     return np.unique(np.concatenate(found))
 
 
-def strongest(mzs: np.ndarray, heights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    order = np.argsort(-heights, axis=1)[:, :PREDICTED_EACH]
+def strongest(
+    mzs: np.ndarray, heights: np.ndarray, count: int = PREDICTED_EACH
+) -> tuple[np.ndarray, np.ndarray]:
+    order = np.argsort(-heights, axis=1)[:, :count]
     top = np.take_along_axis(heights, order, axis=1)
     peaks = np.take_along_axis(mzs, order, axis=1)
     peaks = np.where(top > 0, peaks, 0.0)
@@ -344,6 +346,8 @@ def predict_missing(
     label: str,
     shard: int = 0,
     shards: int = 1,
+    energies: tuple[float, ...] = ENERGIES,
+    each: int = PREDICTED_EACH,
 ) -> int:
     store.mkdir(parents=True, exist_ok=True)
     stored, _ = stored_index(store)
@@ -363,16 +367,16 @@ def predict_missing(
         gc.freeze()
         try:
             mzs, heights = predict(
-                [text for text in smiles.gather(part["sid"]) for _ in ENERGIES],
-                [energy for _ in classes for energy in ENERGIES],
-                [name for name in adducts for _ in ENERGIES],
-                [name for name in instruments for _ in ENERGIES],
+                [text for text in smiles.gather(part["sid"]) for _ in energies],
+                [energy for _ in classes for energy in energies],
+                [name for name in adducts for _ in energies],
+                [name for name in instruments for _ in energies],
             )
         finally:
             gc.unfreeze()
-        peaks, tops = strongest(mzs, heights)
-        peaks = peaks.reshape(part.height, PREDICTED_PEAKS)
-        tops = tops.reshape(part.height, PREDICTED_PEAKS)
+        peaks, tops = strongest(mzs, heights, each)
+        peaks = peaks.reshape(part.height, each * len(energies))
+        tops = tops.reshape(part.height, each * len(energies))
         staging = store / CHUNKS / f"chunk-{uuid.uuid4().hex}.partial"
         staging.mkdir(parents=True, exist_ok=True)
         part.select("key", "class").write_parquet(staging / PAIRS)
@@ -382,7 +386,9 @@ def predict_missing(
     return missing.height
 
 
-def assemble(store: Path, folder: Path, keys: pl.Series) -> int:
+def assemble(
+    store: Path, folder: Path, keys: pl.Series, width: int = PREDICTED_PEAKS
+) -> int:
     stored, chunks = stored_index(store)
     found = (
         pl.DataFrame({"key": keys, "sid": np.arange(len(keys), dtype=np.int64)})
@@ -401,7 +407,7 @@ def assemble(store: Path, folder: Path, keys: pl.Series) -> int:
             folder / target,
             mode="w+",
             dtype=dtype,
-            shape=(found.height, PREDICTED_PEAKS),
+            shape=(found.height, width),
         )
         start = 0
         for (chunk,), part in found.group_by("chunk", maintain_order=True):

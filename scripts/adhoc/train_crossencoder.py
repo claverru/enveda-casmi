@@ -305,6 +305,11 @@ class Fit(BaseModel):
         "so class-1 lists keep their real forward-model peaks; the class weights still "
         "give class 1 its share, drawn from the remaining molecules",
     )
+    drop_class1_libraries: bool = Field(
+        default=False,
+        description="--dropped-libraries also leave the class-1 training pool, so "
+        "their molecules train in no class",
+    )
     mask_seen_share: float = Field(
         default=1.0,
         gt=0.0,
@@ -328,6 +333,22 @@ class Fit(BaseModel):
         "the mean and the maximum over conditions, into the scalar token) and per "
         "predicted peak (continuous m/z error to the nearest query peak, signed height "
         "difference when matched, into the match features)",
+    )
+    wide_match: bool = Field(
+        default=False,
+        description="Wide GLACIER match statistics per candidate into the scalar token, "
+        "in both two-stage passes: build_crossencoder_caches.py wide-match's table "
+        "(the glacier_ood gate's entropy, cosine, matched share, explained share and "
+        "strong-absent share on the merged sqrt 100-peak 20/40/60 eV spectrum, plus "
+        "each energy's entropy, as the mean and the maximum over conditions)",
+    )
+    blind_instrument: bool = Field(
+        default=False,
+        description="Hide the instrument and its proxies from the ranker: zero the "
+        "instrument shares, the energy mean, minimum and maximum, the spectrum count and "
+        "the timsTOF share in the condition vector (adducts and precursor m/z stay), and "
+        "drop the instrument embedding from the predicted peak tokens (GLACIER rows are "
+        "still looked up by the real instrument)",
     )
     energy_bands: bool = Field(
         default=False,
@@ -487,6 +508,8 @@ class Fit(BaseModel):
             raise ValueError("--mask-seen-forward needs predicted peaks")
         if self.mask_seen_forward and self.extra_root is not None:
             raise ValueError("--mask-seen-forward cannot combine with --extra-root")
+        if self.drop_class1_libraries and not self.dropped_libraries:
+            raise ValueError("--drop-class1-libraries needs --dropped-libraries")
         if self.drop_seen_w0 and self.extra_root is not None:
             raise ValueError("--drop-seen-w0 cannot combine with --extra-root")
         if self.energy_bands and self.extra_root is not None:
@@ -502,6 +525,8 @@ class Fit(BaseModel):
             raise ValueError(
                 "--library-match cannot combine with --exclude library_match"
             )
+        if self.blind_instrument and self.reference_peaks:
+            raise ValueError("--blind-instrument cannot combine with --reference-peaks")
         if self.analogue_match and "analogue_match" in self.exclude:
             raise ValueError(
                 "--analogue-match cannot combine with --exclude analogue_match"
@@ -524,6 +549,7 @@ class Fit(BaseModel):
             self.library_match,
             self.analogue_match,
             self.derivatives,
+            self.wide_match,
         )
         prior_width = (
             cache.prior_width if self.prior_width is None else self.prior_width
@@ -543,6 +569,7 @@ class Fit(BaseModel):
                 library_match=self.library_match,
                 analogue_match=self.analogue_match,
                 derivatives=self.derivatives,
+                wide_match=self.wide_match,
             )
             if extra.prior_width != cache.prior_width:
                 raise ValueError(
@@ -570,6 +597,7 @@ class Fit(BaseModel):
                 library_match=self.library_match,
                 analogue_match=self.analogue_match,
                 derivatives=self.derivatives,
+                wide_match=self.wide_match,
             )
             validate_prior_width(found.prior_width, prior_width, str(root))
             return found
@@ -664,6 +692,7 @@ class Fit(BaseModel):
             added_masked,
             tables,
             self.structure_balance,
+            drop_class1_libraries=self.drop_class1_libraries,
         )
         masked_share = None
         if masked is not None:
@@ -725,6 +754,7 @@ class Fit(BaseModel):
                     added_masked,
                     tables,
                     self.structure_balance,
+                    drop_class1_libraries=self.drop_class1_libraries,
                 )
                 if len(train) <= previous:
                     raise ValueError(
@@ -793,6 +823,7 @@ class Fit(BaseModel):
             else str(self.exclude_keys),
             "mask_seen_forward": self.mask_seen_forward,
             "drop_seen_w0": self.drop_seen_w0,
+            "drop_class1_libraries": self.drop_class1_libraries,
             "mask_seen_share": self.mask_seen_share,
             "forward_drop": self.forward_drop,
             "match_statistics": self.match_statistics,
@@ -800,6 +831,8 @@ class Fit(BaseModel):
             "library_match": self.library_match,
             "analogue_match": self.analogue_match,
             "derivatives": self.derivatives,
+            "wide_match": self.wide_match,
+            "blind_instrument": self.blind_instrument,
             "e180_weight": self.e180_weight,
             "np_weight": self.np_weight,
             "decoupled_priors": self.decoupled_priors,

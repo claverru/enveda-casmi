@@ -29,6 +29,7 @@ from enveda_casmi.crossencoder.store import (
     REFERENCE_SPECTRA,
     SCALARS,
     TOP_BITS,
+    WIDE_MATCH_WIDTH,
     Cache,
     channel_enabled,
     condition_class,
@@ -376,6 +377,11 @@ class ListBatches(Dataset):
             if use_derivatives
             else None
         )
+        wide_match = (
+            np.zeros((size, count, WIDE_MATCH_WIDTH), np.float16)
+            if cache.wide_match
+            else None
+        )
         keep_priors = "priors" not in cache.exclude
         for row, (item, world, rows) in enumerate(
             zip(molecules, worlds, chosen, strict=True)
@@ -393,6 +399,8 @@ class ListBatches(Dataset):
                 analogue_match[row, :length] = lists.analogue_match[places]
             if derivatives is not None:
                 derivatives[row, :length] = lists.derivatives[places]
+            if wide_match is not None:
+                wide_match[row, :length] = lists.wide_match[places]
             if keep_priors:
                 block = np.concatenate(
                     [cache.priors[lists.sids[places]], lists.bank[places, None]],
@@ -451,17 +459,27 @@ class ListBatches(Dataset):
             batch["derivatives"] = torch.from_numpy(derivatives)
         if self.extra:
             batch["drops"][:, PRIORS_FAMILY] = True
+        hidden = None
+        if (
+            self.training
+            and cache.predicted_family
+            and (self.masked is not None or self.forward_drop > 0)
+        ):
+            hidden = (
+                np.zeros(len(molecules), bool)
+                if self.masked is None
+                else self.masked[molecules].copy()
+            )
+            if self.forward_drop > 0:
+                hidden |= generator.random(len(molecules)) < self.forward_drop
+        if wide_match is not None:
+            if hidden is not None:
+                wide_match[hidden] = 0.0
+            batch["wide_match"] = torch.from_numpy(wide_match)
         if cache.predicted_family:
             found = self.predicted(molecules, sids, listed, bank, truth, worlds)
-            if self.training and (self.masked is not None or self.forward_drop > 0):
-                rows = (
-                    np.zeros(len(molecules), bool)
-                    if self.masked is None
-                    else self.masked[molecules].copy()
-                )
-                if self.forward_drop > 0:
-                    rows |= generator.random(len(molecules)) < self.forward_drop
-                hide_forward(found, rows, cache)
+            if hidden is not None:
+                hide_forward(found, hidden, cache)
             batch |= {name: torch.from_numpy(value) for name, value in found.items()}
         batch |= self.query(molecules, worlds, "")
         if not self.training:
@@ -566,6 +584,7 @@ def class_pools(
     dropped_libraries: tuple[str, ...],
     excluded_keys: set[str] | None = None,
     drop_seen_w0: bool = False,
+    drop_class1_libraries: bool = False,
 ) -> list[np.ndarray]:
     molecules = cache.outside(read_fold)
     if excluded_keys:
@@ -579,7 +598,8 @@ def class_pools(
     if dropped_libraries:
         kept = ~cache.molecules["library"].is_in(list(dropped_libraries)).to_numpy()
         pools = [
-            pool if world == 0 else pool[kept[pool]] for world, pool in enumerate(pools)
+            pool if world == 0 and not drop_class1_libraries else pool[kept[pool]]
+            for world, pool in enumerate(pools)
         ]
     return pools
 
@@ -664,6 +684,7 @@ def training_plan(
     excluded_keys: set[str] | None = None,
     drop_seen_w0: bool = False,
     structure_balance: bool = False,
+    drop_class1_libraries: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray]:
     pools = class_pools(
         cache,
@@ -671,6 +692,7 @@ def training_plan(
         dropped_libraries,
         excluded_keys,
         drop_seen_w0,
+        drop_class1_libraries,
     )
     probs = pool_probs(cache, pools, e180_weight, np_weight, structure_balance)
     total = len(np.unique(np.concatenate(pools)))
@@ -702,6 +724,7 @@ def combined_plan(
     excluded_keys: set[str] | None = None,
     drop_seen_w0: bool = False,
     structure_balance: bool = False,
+    drop_class1_libraries: bool = False,
 ) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]], np.ndarray, np.ndarray]:
     pools = [
         class_pools(
@@ -710,6 +733,7 @@ def combined_plan(
             dropped_libraries,
             excluded_keys,
             drop_seen_w0,
+            drop_class1_libraries,
         )
         for cached in caches
     ]

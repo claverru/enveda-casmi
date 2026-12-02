@@ -56,3 +56,28 @@ so its local numbers may be inflated; board scores are unaffected.
     | Class 3 | .418 / .337 | .398 / .312 |
     | Class 3, COCONUT | .118 / .108 | .122 / .117 |
     | Class 3, enveda-180 | .458 / .362 | .426 / .320 |
+  - **Clean blind-instrument (`runs/clean-blind`, `clean-blind.sh`, 2026-12-02, running on a rented Vast 4090):** the clean ranker's recipe plus `--blind-instrument`, which zeroes the instrument shares, the energy mean/minimum/maximum, the spectrum count and the timsTOF share in the condition vector (adducts and precursor m/z stay) and drops the instrument embedding from the GLACIER peak tokens; GLACIER rows are still looked up by the real instrument. The energy and count columns were added after a review showed they alone still predict class 1 at .67 on 80% of test molecules under the clean sampler; the spectrum count still leaks a little through the number of raw spectrum slots. It is a single-change board test of the timsTOF→class-1 shortcut ([backlog item 4](../backlog/untried-ideas.md#top-priority-glacier-and-ranker-training-fixes-2026-12-02)). It replaces S92 (S90 with the instrument flipped at inference, held). Sent straight to the board without local reads (user); the host is destroyed once the checkpoint is copied back.
+  - **Wide match arms (`runs/clean-blind-wide`, `runs/clean-wide`, queue `outputs/training/logs/wide-ranker-queue.sh`, local 3090, 2026-12-02):** the clean recipe plus `--wide-match`, with and without `--blind-instrument`. They train back to back while S92 scores; S92 picks which base goes on. The queue pulls the fold 2 and 4 tables from the Vast hosts first.
+    - Inner-fold-0 reads of all five packs (novel, not MassSpecGym-train; each fold's GLACIER held its fold's structures out), MRR@25 ↑ (`clean_read.py`, `wide_shortcut.py`):
+
+      | Slice | S90 clean ranker (board .417) | clean-blind (S92) | clean-wide | clean-blind-wide |
+      |---|---|---|---|---|
+      | Class 1 | .854 | .831 | .878 | .810 |
+      | Class 1, no exact copy | .831 | .801 | .860 | .776 |
+      | Class 2 undocumented | .715 | .744 | .733 | .740 |
+      | Class 2 undocumented, COCONUT | .612 | .605 | .598 | .584 |
+      | Class 2 undocumented, enveda-180 | .714 | .753 | .736 | .748 |
+      | Class 3 | .418 | .429 | .422 | .432 |
+      | Class 3, COCONUT | .118 | .117 | .119 | .117 |
+      | Class 1, timsTOF | .849 | .817 | .882 | .791 |
+      | Classes 2-3, timsTOF | .583 | .608 | .595 | .608 |
+      | Classes 2-3 timsTOF: rank 1 is a bank structure ↓ | .144 | .104 | .141 | .098 |
+      | Classes 2-3 not timsTOF: rank 1 is a bank structure ↓ | .051 | .055 | .050 | .052 |
+    - Blinding works as intended but only partly: on timsTOF classes 2-3 the wrong bank pick at rank 1 falls .144 to .104 (non-timsTOF .051) and MRR rises .583 to .608; timsTOF class 1 pays (.849 to .817).
+    - Wide match helps the instrument-aware ranker on class 1 (+.024) and enveda-180 class 2 (+.022) but not COCONUT (.612 to .598), the slice it was meant for; on the blind ranker it adds nothing (class 2 undocumented .744 to .740, class 1 .831 to .810).
+    - Table check: ranking full class-2/3 lists by `wide_0` alone (mean merged entropy) gives MRR .545-.570 on folds 0, 1 and 3, against about .041 at random. This only shows the build works: the lists include MassSpecGym-train truths the released GLACIER saw.
+  - **Clean blind, no enveda-180 (`runs/clean-blind-no-e180`, `clean-blind-no-e180.sh`, local 3090, 2026-12-02):** clean-blind plus `--drop-class1-libraries`, which takes enveda-180 out of class 1 as well, so it trains in no class.
+    - On fold 0's sampler, a timsTOF query's chance of being a class-1 draw falls from .543 to .120 (R_0-R_4: .053).
+    - The class-1 pool loses 2,648 molecules, and timsTOF spectra drop from 11.1% to 5.8% of draws.
+    - Reads follow the training.
+  - **Clean two-stage, mixed K (`runs/clean-ts-kmix`, `clean-ts-kmix.sh`):** `--two-stage 64 --train-tops '[25,40,64]'` (K drawn per training step, 64 at inference), board-like .607, .622, .629 by epoch, 41 min. Against K 40, MRR@25 / top-1 ↑: class 1 .885 / .814 (.887 / .816), class 2 undocumented .753 / .625 (.775 / .662), COCONUT .592 / .480 (.593 / .497), enveda-180 .764 / .636 (.788 / .676), class 3 .413 / .329 (.398 / .312), COCONUT .120 / .111 (.122 / .117), enveda-180 .447 / .346 (.426 / .320). Not submitted.

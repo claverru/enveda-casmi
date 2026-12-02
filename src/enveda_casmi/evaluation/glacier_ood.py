@@ -15,8 +15,9 @@ from enveda_casmi.crossencoder.store import (
     INSTRUMENTS,
     MATCH_HEIGHT,
     MATCH_MZ,
-    PREDICTED_PEAKS,
+    PREDICTED_EACH,
 )
+from enveda_casmi.glacier.model import MAX_PEAKS
 from enveda_casmi.glacier.training import predict_conditioned
 from enveda_casmi.inference.forward_rerank import match_statistics, merged
 from enveda_casmi.training.splits import LABELLED_SOURCE, TRAINING_ROLE
@@ -202,7 +203,15 @@ class GlacierOODEvaluator:
         seed: int = SEED,
         batch: int = 256,
         workers: int = 8,
+        peaks: int = PREDICTED_EACH,
+        energies: tuple[float, ...] = ENERGIES,
+        power: float = 1.0,
     ):
+        if not 1 <= peaks <= MAX_PEAKS or not energies or power <= 0:
+            raise ValueError(f"bad read budget {peaks}, {energies}, {power}")
+        self.peaks = peaks
+        self.energies = energies
+        self.power = power
         self.pack = pack
         self.prepared_root = prepared_root
         self.batch = batch
@@ -248,10 +257,10 @@ class GlacierOODEvaluator:
             with torch.no_grad():
                 mzs, heights = predict_conditioned(
                     model,
-                    [text for text, _, _ in pairs for _ in ENERGIES],
-                    [energy for _ in pairs for energy in ENERGIES],
-                    [adduct for _, adduct, _ in pairs for _ in ENERGIES],
-                    [instrument for _, _, instrument in pairs for _ in ENERGIES],
+                    [text for text, _, _ in pairs for _ in self.energies],
+                    [energy for _ in pairs for energy in self.energies],
+                    [adduct for _, adduct, _ in pairs for _ in self.energies],
+                    [instrument for _, _, instrument in pairs for _ in self.energies],
                     self.batch,
                     device,
                     progress=lambda loader: tqdm(
@@ -265,9 +274,10 @@ class GlacierOODEvaluator:
             torch.set_rng_state(state)
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        peaks, tops = strongest(mzs, heights)
-        peaks = peaks.reshape(len(pairs), PREDICTED_PEAKS).astype(np.float32)
-        tops = tops.reshape(len(pairs), PREDICTED_PEAKS).astype(np.float16)
+        peaks, tops = strongest(mzs, heights, self.peaks)
+        width = len(self.energies) * self.peaks
+        peaks = peaks.reshape(len(pairs), width).astype(np.float32)
+        tops = (tops**self.power).reshape(len(pairs), width).astype(np.float16)
         return {pair: (peaks[index], tops[index]) for index, pair in enumerate(pairs)}
 
     def molecule_read(self, entry: Entry, spectra: dict) -> list[tuple]:

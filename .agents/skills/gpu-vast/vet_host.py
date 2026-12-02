@@ -54,7 +54,7 @@ def gpu() -> None:
     query = "power.draw,power.limit,clocks.sm,temperature.gpu,clocks_event_reasons.sw_power_cap"
     start = time.perf_counter()
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-        while time.perf_counter() - start < 60:
+        while time.perf_counter() - start < 15:
             tick = time.perf_counter()
             for _ in range(20):
                 model(batch)
@@ -75,7 +75,7 @@ def gpu() -> None:
 def cpu() -> None:
     for processes in (1, 4, 8, 16, 28):
         with multiprocessing.Pool(processes) as pool:
-            total = sum(pool.map(copy_rate, [4.0] * processes))
+            total = sum(pool.map(copy_rate, [1.0] * processes))
         print(f"memory copy, {processes:2d} processes: {total:5.1f} GB/s", flush=True)
 
 

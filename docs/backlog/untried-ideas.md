@@ -4,6 +4,99 @@ Ideas not yet run, with the evidence behind each. Built, measured or dropped ide
 [Closed ideas](closed-ideas.md); active work is in [Ongoing work](../ongoing/INDEX.md). Board values are public
 leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../research/evaluation/board-like-metric.md).
 
+## Top priority: GLACIER and ranker training fixes (2026-12-02)
+
+Both come from agent reads checked against the code; the measurements are local, none has reached the board. Both can
+run locally the same day: the ranker change needs no rebuild (about 40 min training plus 15 min scoring on the 3090),
+GLACIER fold 0 about 3 h (1.4 h training, store about 1.5-2 h), folds 1-4 about 12 h more.
+
+1. **GLACIER: sqrt targets, a separate enveda-180 instrument token, a bigger peak budget with 60 eV**
+   ([diagnosis](../research/encoder/forward-models/assessment.md#natural-product-bottleneck-and-what-could-fix-it-2026-12-02)).
+   - Evidence: GLACIER trains on linear max-normalized intensities with plain cosine (`glacier/training.py`
+     `cosine_loss`), while the released ms-pred GLACIER uses sqrt intensities (`ms_pred/common/misc_utils.py:2210`).
+     The base peak dominates, and the minor fragments that separate isomers barely count. On ranker-wrong fold-0
+     COCONUT, taking sqrt of 100 predicted peaks raised GLACIER's truth-over-best-rival preference from 61.5% to
+     73.1% (n=52), but only 47.2% to 48.3% at 16 peaks (n=176, another subset). It cost enveda-180 57.7% to 53.8%.
+   - The store keeps 16 peaks at 20 and 40 eV only (`crossencoder/store.py:38`, 32 per pair on disk). Peaks 17-100
+     carry 32-41% of the matched intensity on glycosides and molecules of 600 Da or more. 30-39% of test and bench
+     spectra are at 60 eV; on bench-multims2 60 eV spectra, scoring at the spectrum's own energy lifts entropy
+     similarity .327 to .447.
+   - 85% of the QTOF training rows are enveda-180 (`glacier-fold0-fixed/data.json`). Scoring real timsTOF
+     natural products (reframe-timstof, n=89) as Orbitrap raised entropy .507 to .548.
+   - Every earlier GLACIER fine-tune kept linear cosine, hard bins and the shared QTOF token.
+   - Cost: five fold trainings plus five store rebuilds, then a ranker retrain. The wider store widens the ranker's
+     input, so extra peaks could go to pass 2 (top 40) only.
+   - First check: fold 0 on GLACIER's own reads (OOD strict, reframe timsTOF, inner-fold-0 COCONUT preference) before
+     folds 1-4.
+   - Built 2026-12-02 and reverted after the no-go (never committed): sqrt targets in `cosine_loss`, and a
+     training-only enveda-180 token (5th one-hot column started as QTOF's; step-0 parity with the released model exact). `read_glacier_ood` takes `--peaks`, `--energies` and
+     `--power`. Launch script `outputs/training/logs/glacier-fold0-sqrt.sh`.
+   - Baseline reads of `glacier-fold0-fixed` (`forward-models/reads-sqrt-gate`), glacier score / strict / reframe
+     timsTOF / ext NP / e180 timsTOF ↑: 16 peaks at 20, 40 eV .586 / .566 / .577 / .592 / .596; 100 peaks at 20, 40,
+     60 eV .599 / .580 / .589 / .606 / .609; the same with post-hoc sqrt .604 / .588 / .599 / .615 / .593; released
+     GLACIER at 100 peaks .539 / .530 / .574 / .546 / .448. The retrain has to beat the post-hoc sqrt row (strict
+     .588) at 100 peaks without losing e180; otherwise only the wider stores are worth building.
+   - Fold 0 retrained 2026-12-02: strict .588 (a tie), e180 .617, ext NP .589 against .615; own diagnostic
+     shows no gain over the old model read in sqrt space and no QTOF fix ([result](../ongoing/glacier-sqrt.md#fold-0-result)).
+     No-go for the retrain; the wider store on the current fold GLACIERs remains.
+   - Store scale: the ranker takes the square root of stored predicted heights (`crossencoder/model.py`, as for raw
+     query heights), so a sqrt-trained GLACIER's raw outputs would reach it as intensity^0.25. Square them back
+     before storing unless a read says otherwise; the launch script also reads the new model squared (`--power 2`).
+   - The in-training reads (`finetune_glacier.py` `Reads`) still score 16 peaks at 20 and 40 eV; harmless for the
+     fixed 1-pass fold-0 run, but a cooldown pick or early stop would use that budget. A soft-bin or entropy loss and a hard-isomer contrastive stage come after, if this clears.
+2. **Ranker: the full list in pass 1, the live top 40 in pass 2, and a clean class-1 pool**
+   ([training-process read](../research/encoder/one-model-ranker-design.md#training-process-refinements-2026-12-02)).
+   - Evidence: training lists are hard lists (`crossencoder/batches.py` `hard_rows`): the truth, spectral and de novo
+     candidates, the bit-match top 31, then a random fill to 64. About 70% of class-2 lists get no fill, so the ~65
+     tail candidates appear about 3.3% of the time while a tail truth always does. That makes a tail candidate about
+     13× likelier to be the truth than in the full list, and it hides 93% of tail decoys ranked high by
+     fingerprint and 47% of same-formula COCONUT isomers. At inference the full list (median ~145) goes through: 38%
+     of pass 2's top 40 on COCONUT come from that tail, and 14-18% of wrong COCONUT picks too.
+   - Matched draws (`MATCHED_SHARE` 0.3) shrink COCONUT lists to a median of 10-14.
+   - Class 1: the unconditional same-adduct filter (`store.py` `trainable`) drops 46% of non-copy class-1 lists;
+     with structure balance, exact copies make up 50% of class-1 draws. Keeping enveda-180 only in class 1 (the clean
+     setup) makes a timsTOF query read as class 1 (52% vs 13%).
+   - Change: drop `hard_rows` and matched draws for two-stage training; pass 1 (no GLACIER, 2 tokens a candidate)
+     ranks the full list, pass 2 takes its live top 40. In class 1, gate same-adduct, drop exact copies and
+     enveda-180. Measured as 4-8% more tokens per batch; no cache rebuild.
+   - Differs from `whole-lists-e4` (.430 local, never submitted), which ran one pass with GLACIER on every
+     candidate.
+   - Mixed K (`--train-tops`) did not lift COCONUT (`clean-ts-kmix`, [ranker queue](../ongoing/ranker-queue.md)),
+     consistent with the hard lists being the cause rather than K.
+   - Next after it: put the MassSpecGym-train natural products back into classes 2 and 3 with pass 1's loss only
+     (about 10.7k more COCONUT structures; fold-0 candidate rebuild about 1.8 h).
+   - **Settle after items 3-5:** this item's class-1 pool changes overlap item 4's instrument fix, and it was written
+     for two-stage training, which item 6 parks.
+3. **Board test: S90 with the ranker's instrument flipped QTOF→Orbitrap at inference** (sent to the Submission
+   session 2026-12-02, user-approved).
+   - Evidence (S86-S91 forensic read): `--dropped-libraries enveda-180` drops enveda-180 from classes 2 and 3 only
+     (`train_crossencoder.py`), so with structure balance a timsTOF query reads as class 1. On timsTOF the sampled
+     class-1/2/3 shares are .524/.325/.152 against R_0-R_4's .053/.481/.466.
+   - The test is all timsTOF, encoded as QTOF.
+   - Flipping only the ranker's instrument token in S90's checkpoint lifts local reads: reframe-timstof undocumented
+     .662 to .711, reframe-timstof all .861 to .889, e180-replay class 2 .185 to .196 (bank share at rank 1 15.5% to
+     12.4%).
+   - GLACIER keeps the real instrument. No training needed.
+4. **Ranker without an instrument input, plus `--wide-match`, one pass** (clean recipe otherwise).
+   - Remove the instrument from the ranker's condition vector and from the peak tokens' instrument embedding, with its
+     proxies (energy summary, spectrum count, timsTOF share): `--blind-instrument`, first run `clean-blind` without
+     wide-match ([ranker queue](../ongoing/ranker-queue.md)). GLACIER stays instrument-conditioned. This changes what the model sees rather than filtering data; dropping enveda-180
+     from class 1 too would remove the only timsTOF class-1 data, and data filters have lost on the board.
+   - Add the wide match statistics ([wide store and statistics](../ongoing/glacier-sqrt.md#wide-match-statistics-2026-12-02-written-tables-building)).
+   - Gate before submitting, from the forensic read: reframe-timstof undocumented above .711, multims2-unseen above
+     .136, e180-replay class-2 bank share at rank 1 below 8%, and a QTOF→Orbitrap flip delta near zero.
+   - About 40 min a run, no cache rebuild beyond the wide-match tables.
+5. **Average the planned fold rankers per unit before the five-unit RRF** (S89's lift: .411 to .421 over S88), on
+   item 4's recipe.
+6. **Two-stage stays parked:** S91 (`clean-ts-k40`) lost .044 against S90 (.373 vs .417).
+   - Pass 1 has no GLACIER and cuts to 40 from a median of ~145 candidates while training saw hard lists of about 64.
+     On e180-replay class 2 the truth's top-40 coverage fell 92.4% to 88.9%, and bank decoys in the top 40 rose
+     12.5% to 26.9%.
+   - Revisit only after items 3-4, with whole lists in pass 1 (item 2); `--wide-match` gives pass 1 a GLACIER
+     signal.
+   - The read that a one-pass run of the two-stage checkpoint is also bad does not prove shared-weight poisoning:
+     that mode was never trained.
+
 ## High priority: fundamental changes from the public notebooks (2026-12-02)
 
 From the [fundamental-ideas read](../research/public-notebooks.md#fundamental-ideas-for-our-setup-2026-12-02) (agent,
@@ -45,7 +138,7 @@ rank 1 alone scored .464, ranks 1-2 .500, all 25 .509), so one molecule moves it
    .30 against .29; where the ranker is right, 59% (n = 179, .44 against .35). On enveda-180 the fits are about .62
    and GLACIER prefers the truth in 57-64%. So for natural-product isomers the forward model, not the ranker, is the
    bottleneck: a better natural-product forward model is the lever (the ICEBERG-distilled GLACIER idea under
-   Representation; the public `exp355` ICEBERG + GLACIER isomer step gave +.003).
+   [Retrieval](#retrieval); the public `exp355` ICEBERG + GLACIER isomer step gave +.003).
 2. **A full-pool derivative and analogue channel with parent-spectrum evidence, replacing `derivatives.py`.** Public
    gains: the virtual natural-product pool +.004 to +.008 (`ishankarnick` .509), parent spectra +.001 to +.002, the
    analogue channel +.005 (`josepedrosolano/casmi26-v66ag`, .517). Ours searches 40 fingerprint-cosine parents with no

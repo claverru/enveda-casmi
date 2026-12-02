@@ -85,6 +85,10 @@ from enveda_casmi.crossencoder.store import (
     REFERENCE_SPECTRA,
     STRUCTURES,
     TOP_FORMULAS,
+    WIDE_DIR,
+    WIDE_EACH,
+    WIDE_ENERGIES,
+    WIDE_PEAKS,
     WORLDS,
     Cache,
     candidate_file,
@@ -94,6 +98,7 @@ from enveda_casmi.crossencoder.store import (
     referenced,
     spectral_file,
 )
+from enveda_casmi.crossencoder.wide_match import write_wide_match
 from enveda_casmi.crossencoder.worlds import (
     BANNED,
     banked_spectra,
@@ -461,6 +466,67 @@ class Predicted(Common):
         )
 
 
+class WidePredicted(Common):
+    model_config = describe(
+        "Wide GLACIER predicted peaks for the set's registry (GPU): the predicted "
+        "stage's pairs and weights, but the 100 strongest peaks at each of 20, 40 and "
+        "60 eV (300 a pair, each energy's heights relative to its own maximum), for "
+        "match statistics beside the 32 peak tokens. Shared --store keyed by structure "
+        "key x condition class (chunks of 100,000 pairs, restartable, shardable, "
+        "model.json checked), then copied into the set's predicted-wide/"
+    )
+
+    packs: tuple[str, ...] = Field(description="Pack names whose candidates are read")
+    released: Path = Field(description="Released GLACIER best.ckpt")
+    checkpoint: Path = Field(description="Fine-tuned GLACIER checkpoint")
+    store: Path = Field(description="Shared wide GLACIER predicted-peak store")
+    batch: int = Field(default=128, description="GLACIER batch")
+    workers: int = Field(default=8, description="Featurization processes")
+    device: str = Field(default="cuda", description="Torch device")
+    shard: int = Field(default=0, ge=0, description="This process's share of pairs")
+    shards: int = Field(
+        default=1,
+        gt=0,
+        description="Processes splitting the pairs by structure key; with more than "
+        "one, run once more with --shards 1 to assemble",
+    )
+
+    def cli_cmd(self) -> None:
+        configure_process(self.threads)
+        device = torch.device(self.device)
+        check_store(
+            self.store,
+            {
+                "model": "glacier",
+                "released": str(self.released.resolve()),
+                "checkpoint": str(self.checkpoint.resolve()),
+                "energies": list(WIDE_ENERGIES),
+                "peaks": WIDE_EACH,
+            },
+        )
+        table, pairs = store_keys(self.output, self.packs)
+        model = load_finetuned(self.checkpoint, self.released, device)
+        added = predict_missing(
+            self.store,
+            table,
+            pairs,
+            glacier_predictor(model, self.batch, self.workers, device),
+            "glacier-wide",
+            self.shard,
+            self.shards,
+            WIDE_ENERGIES,
+            WIDE_EACH,
+        )
+        if self.shards > 1:
+            print(f"shard {self.shard}: {added} predicted", flush=True)
+            return
+        kept = assemble(self.store, self.output / WIDE_DIR, table["key"], WIDE_PEAKS)
+        print(
+            f"{len(pairs)} pairs wanted, {added} predicted, {kept} in the set",
+            flush=True,
+        )
+
+
 class IcebergPredicted(Common):
     model_config = describe(
         "ICEBERG predicted peaks for the set's registry (GPU), in the GLACIER store's "
@@ -810,6 +876,22 @@ class LibraryMatch(Packed):
         )
 
 
+class WideMatch(Packed):
+    model_config = describe(
+        "Wide GLACIER match statistics of every candidate of a pack's three candidate "
+        "files (CPU) from the set's predicted-wide/ store: the glacier_ood gate's "
+        "statistics on the merged sqrt spectrum and each energy's entropy per "
+        "condition, as the mean and the maximum over the molecule's conditions; writes "
+        "<pack>/wide-match.parquet (molecule, sid, wide_0..wide_15)"
+    )
+
+    workers: int = Field(default=16, description="Processes")
+
+    def cli_cmd(self) -> None:
+        configure_process(self.threads)
+        print(write_wide_match(self.output, self.folder(), self.workers))
+
+
 class AnalogueMatch(Packed):
     model_config = describe(
         "Strictly cross-mass (0.05..200 Da) raw peak-to-peak spectral entropy analogue "
@@ -886,7 +968,7 @@ class CachesCLI(CLISettings):
         "`predicted` are keyed by molecule and structure and survive a joint swap; "
         "`encode`, `pool`, `analogues`, `derivatives`, `candidates`, `library-match` and `analogue-match` build a joint pack (run sample_crossencoder_novo.py "
         "for its de novo draws between `encode` and `candidates`). Run order after "
-        "build_crossencoder_lists.py: set, encode, pool, analogues (arm D), novo draws, derivatives, candidates, library-match, analogue-match, priors, predicted, iceberg-predicted, references"
+        "build_crossencoder_lists.py: set, encode, pool, analogues (arm D), novo draws, derivatives, candidates, library-match, analogue-match, priors, predicted, iceberg-predicted, references; wide-match after wide-predicted"
     )
 
     set: CliSubCommand[SetCaches] = command(SetCaches)
@@ -898,8 +980,10 @@ class CachesCLI(CLISettings):
     candidates: CliSubCommand[Candidates] = command(Candidates)
     library_match: CliSubCommand[LibraryMatch] = command(LibraryMatch)
     analogue_match: CliSubCommand[AnalogueMatch] = command(AnalogueMatch)
+    wide_match: CliSubCommand[WideMatch] = command(WideMatch)
     bank_peaks: CliSubCommand[BankPeaksBuild] = command(BankPeaksBuild)
     predicted: CliSubCommand[Predicted] = command(Predicted)
+    wide_predicted: CliSubCommand[WidePredicted] = command(WidePredicted)
     iceberg_predicted: CliSubCommand[IcebergPredicted] = command(IcebergPredicted)
     references: CliSubCommand[References] = command(References)
     bank_references: CliSubCommand[BankReferences] = command(BankReferences)
@@ -930,6 +1014,7 @@ __all__ = [
     "Priors",
     "References",
     "SetCaches",
+    "WideMatch",
     "drawn",
     "store_keys",
 ]

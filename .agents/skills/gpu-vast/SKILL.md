@@ -45,10 +45,12 @@ which includes the disk. Storage bills while an instance is stopped; only destro
 
 ## Vetting a new host
 
-Before keeping a newly rented machine, copy `vet_host.py` from this folder and run it there in a
-venv with `torch` and `timm` (about two minutes). It prints bf16 matmul, device and host-to-device
-bandwidth, small-kernel launch time, a 60-second sustained ConvNeXt-Tiny load with power, clock and
-"SW Power Cap" per sample, and CPU memory-copy scaling.
+Filter offers on `gpu_max_power` first, and rent with the PyTorch (Vast) template
+(`--template_hash cd01fef018f5123708641836aaedffc7`) so torch is already there: installing torch
+took about 4 of the 10 minutes on 2026-12-02. Then copy `vet_host.py` from this folder, run
+`pip install -q timm && python vet_host.py` (under a minute) and read it as soon as it ends. It
+prints bf16 matmul, device and host-to-device bandwidth, small-kernel launch time, a 15-second
+ConvNeXt-Tiny load with power, clock and "SW Power Cap" per sample, and CPU memory-copy scaling.
 
 References from 2026-10-14: a healthy RTX PRO 6000 held about 7,700 img/s at 540 W, a healthy
 RTX 5090 about 5,000 img/s at 420 W; a power-capped 5090 fell to 2,500 to 3,200 img/s at about
