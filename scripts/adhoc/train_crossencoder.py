@@ -367,6 +367,11 @@ class Fit(BaseModel):
         description="Libraries whose molecules leave the class-2 and class-3 training "
         "worlds (class 1 keeps them), as a JSON list",
     )
+    structure_balance: bool = Field(
+        default=False,
+        description="Sample training lists with weight 1/(lists of the same 14-character "
+        "InChIKey in the world pools), so each structure counts once",
+    )
     e180_weight: float = Field(
         default=1.0,
         gt=0.0,
@@ -589,6 +594,12 @@ class Fit(BaseModel):
                             f"and {sets[second][0]}"
                         )
         tables = validation is not None or bool(added)
+        libraries = set().union(
+            *(cached.molecules["library"].unique().to_list() for _, cached in sets)
+        )
+        unknown = set(self.dropped_libraries) - libraries
+        if unknown:
+            raise ValueError(f"unknown --dropped-libraries: {sorted(unknown)}")
         self.output.mkdir(parents=True, exist_ok=False)
         excluded_keys = None
         if self.exclude_keys is not None:
@@ -652,6 +663,7 @@ class Fit(BaseModel):
             self.drop_seen_w0,
             added_masked,
             tables,
+            self.structure_balance,
         )
         masked_share = None
         if masked is not None:
@@ -712,6 +724,7 @@ class Fit(BaseModel):
                     self.drop_seen_w0,
                     added_masked,
                     tables,
+                    self.structure_balance,
                 )
                 if len(train) <= previous:
                     raise ValueError(
@@ -743,6 +756,7 @@ class Fit(BaseModel):
             "shares": shares.tolist(),
             "seed": self.seed,
             "dropped_libraries": list(self.dropped_libraries),
+            "structure_balance": self.structure_balance,
             "reader_loss": self.reader_loss,
             "peak_frequency": self.peak_frequency,
             "spectral_margin": self.spectral_margin,
@@ -835,6 +849,16 @@ class Fit(BaseModel):
             num_sanity_val_steps=0,
         )
         module = RankerModule(options, cache if validation is None else validation)
+        if validation is not None:
+            read_packs = {len(added) + 1: validation}
+        elif tables:
+            read_packs = dict(enumerate((cache, *added)))
+        else:
+            read_packs = {None: cache}
+        module.read_packs = {
+            0 if table is None else table: cached
+            for table, cached in read_packs.items()
+        }
         if start:
             module.load_state_dict(saved["state_dict"])
         val_loaders = (
@@ -842,14 +866,11 @@ class Fit(BaseModel):
             if no_val
             else [
                 loader(item, max(self.workers // 2, 1))
-                for item in (
-                    evaluation_sets(
-                        cache, self.tokens, self.seed, read_fold, 0 if tables else None
-                    )
-                    if validation is None
-                    else evaluation_sets(
-                        validation, self.tokens, self.seed, -1, len(added) + 1
-                    )
+                for item in evaluation_sets(
+                    read_packs,
+                    self.tokens,
+                    self.seed,
+                    -1 if validation is not None else read_fold,
                 )
             ]
         )

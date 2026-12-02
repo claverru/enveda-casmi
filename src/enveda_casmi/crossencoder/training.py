@@ -76,9 +76,10 @@ def training_loss(
     world_weight: float = 0.0,
     world_pos_weight: float = 1.0,
     world_target: str = "world",
+    top: int = 0,
 ) -> torch.Tensor:
     if model.two_stage:
-        first, second, subset, _ = model.stages(batch, peak_drop)
+        first, second, subset, _ = model.stages(batch, peak_drop, top=top)
         return listwise_loss(
             first, batch["truth"]
         ) + model.second_weight * listwise_loss(second, subset["truth"])
@@ -173,6 +174,7 @@ class RankerModule(ClippedModule):
         self.world_hits = [[] for _ in WORLDS]
         self.tables = []
         self.current_table = None
+        self.read_packs: dict[int, Cache] | None = None
 
     def use_table(self, table: int | None) -> None:
         if table is None or table == self.current_table:
@@ -233,6 +235,9 @@ class RankerModule(ClippedModule):
         self.use_table(batch.pop("table", None))
         if self.options["bit_noise"] > 0:
             batch = self.model.with_noise(batch, self.options["bit_noise"])
+        top = self.model.two_stage
+        if self.model.train_tops:
+            top = int(np.random.choice(self.model.train_tops))
         loss = self.loss(
             self.model,
             batch,
@@ -247,12 +252,15 @@ class RankerModule(ClippedModule):
                 if self.model.world_head
                 else ()
             ),
+            top=top,
         )
         self.log("train/loss", loss, batch_size=len(batch["truth"]))
         return loss
 
     def validation_step(self, batch: dict, _: int, dataloader_idx: int = 0) -> None:
-        self.use_table(batch.pop("table", None))
+        table = batch.pop("table", None)
+        self.use_table(table)
+        pack = 0 if table is None else int(table)
         truth = batch["truth"]
         scores, reader, world = self.model.world_parts(batch)
         if world is not None:
@@ -260,9 +268,9 @@ class RankerModule(ClippedModule):
                 ((world > 0) == (dataloader_idx == 0)).float().cpu()
             )
         rolled = self.model(batch, rolled=True) if dataloader_idx == 1 else None
-        self.record(dataloader_idx, batch, scores, truth, rolled, reader)
+        self.record(dataloader_idx, batch, scores, truth, rolled, reader, pack)
 
-    def record(self, world, batch, scores, truth, rolled, reader) -> None:
+    def record(self, world, batch, scores, truth, rolled, reader, pack) -> None:
         slot = truth.clamp(min=0).unsqueeze(1)
         same = batch["formulas"] == batch["formulas"].gather(1, slot)
         valid = (truth >= 0).cpu().numpy()
@@ -272,6 +280,7 @@ class RankerModule(ClippedModule):
             .numpy()
         )
         frame = {
+            "pack": np.full(len(truth), pack, np.int64),
             "molecule": batch["molecules"].cpu().numpy(),
             "rank": truth_ranks(scores, truth).cpu().numpy(),
             "reader": truth_ranks(reader, truth).cpu().numpy(),
@@ -291,15 +300,18 @@ class RankerModule(ClippedModule):
         )
 
     def on_validation_epoch_end(self) -> None:
-        molecules = self.cache.molecules.with_row_index("molecule").with_columns(
-            pl.col("molecule").cast(pl.Int64)
+        molecules = pl.concat(
+            cached.molecules.with_row_index("molecule").with_columns(
+                pl.col("molecule").cast(pl.Int64), pack=pl.lit(pack, pl.Int64)
+            )
+            for pack, cached in (self.read_packs or {0: self.cache}).items()
         )
         logged = {}
         board = {}
         for world, parts in enumerate(self.rows):
             if not parts:
                 continue
-            frame = pl.concat(parts).join(molecules, on="molecule")
+            frame = pl.concat(parts).join(molecules, on=["pack", "molecule"])
             frame = frame.with_columns(
                 mrr=pl.Series(reciprocal(frame["rank"].to_numpy())),
                 first=(pl.col("rank") == 1).cast(pl.Float64),
@@ -445,7 +457,10 @@ def training_set(
     drop_seen_w0: bool = False,
     added_masked: tuple[np.ndarray | None, ...] = (),
     tables: bool = False,
+    structure_balance: bool = False,
 ) -> tuple[Dataset, np.ndarray]:
+    if extra is not None and structure_balance:
+        raise ValueError("structure_balance does not cover --extra-root")
     if drop_seen_w0 and extra is not None:
         raise ValueError("drop_seen_w0 does not cover --extra-root")
     if extra is not None and masked is not None:
@@ -467,6 +482,7 @@ def training_set(
             np_weight,
             excluded_keys,
             drop_seen_w0,
+            structure_balance,
         )
         masks = [masked, *(added_masked or (None,) * len(added))]
         parts = [
@@ -502,6 +518,7 @@ def training_set(
             np_weight,
             excluded_keys,
             drop_seen_w0,
+            structure_balance,
         )
         return (
             ListBatches(
@@ -566,29 +583,40 @@ def training_set(
 
 
 def evaluation_sets(
-    cache: Cache, tokens: int, seed: int, read_fold: int, table: int | None = None
-) -> list[ListBatches]:
-    held = cache.fold(read_fold) if read_fold >= 0 else np.arange(cache.size)
+    packs: dict[int | None, Cache], tokens: int, seed: int, read_fold: int
+) -> list[Dataset]:
     sets = []
     for world in range(len(WORLDS)):
-        molecules, worlds = evaluation_plan(
-            cache, cache.eligible(world, held), world, tokens
-        )
-        sets.append(
-            ListBatches(
-                cache,
-                molecules,
-                worlds,
-                seed,
-                False,
-                world == 1,
-                False,
-                0.0,
-                0.0,
-                0.0,
-                table=table,
+        parts = []
+        for table, cache in packs.items():
+            held = cache.fold(read_fold) if read_fold >= 0 else np.arange(cache.size)
+            molecules, worlds = evaluation_plan(
+                cache, cache.eligible(world, held), world, tokens
             )
+            parts.append(
+                ListBatches(
+                    cache,
+                    molecules,
+                    worlds,
+                    seed,
+                    False,
+                    world == 1,
+                    False,
+                    0.0,
+                    0.0,
+                    0.0,
+                    table=table,
+                )
+            )
+        order = np.array(
+            [
+                (part, item)
+                for part, listed in enumerate(parts)
+                for item in range(len(listed))
+            ],
+            np.int64,
         )
+        sets.append(parts[0] if len(parts) == 1 else Mixed(parts, order))
     return sets
 
 

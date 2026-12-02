@@ -142,9 +142,7 @@ def log_likelihoods(
     return np.stack([present, absent], axis=-1).astype(np.float32)
 
 
-def npx_v2_scores(
-    keys: pl.DataFrame, packed: np.ndarray, npx_dir: Path
-) -> np.ndarray:
+def npx_v2_scores(keys: pl.DataFrame, packed: np.ndarray, npx_dir: Path) -> np.ndarray:
     import lightgbm as lgb
 
     meta = json.loads((npx_dir / NPX_META).read_text())

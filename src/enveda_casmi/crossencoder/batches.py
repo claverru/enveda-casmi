@@ -606,28 +606,48 @@ def epoch_draw(
     return order[shuffle], kinds[shuffle]
 
 
+def pool_weights(
+    cache: Cache,
+    pools: list[np.ndarray],
+    e180_weight: float = 1.0,
+    np_weight: float = 1.0,
+    structure_balance: bool = False,
+) -> list[np.ndarray] | None:
+    if e180_weight == 1.0 and np_weight == 1.0 and not structure_balance:
+        return None
+    is_e180 = (cache.molecules["library"] == "enveda-180").to_numpy()
+    is_np = cache.molecules["coconut"].to_numpy()
+    keys = cache.molecules["metric_key"].str.slice(0, 14).to_numpy()
+    result = []
+    for world, pool in enumerate(pools):
+        if world == 0 and not structure_balance:
+            result.append(None)
+            continue
+        w = np.ones(len(pool))
+        if structure_balance and len(pool):
+            _, inverse, counts = np.unique(
+                keys[pool], return_inverse=True, return_counts=True
+            )
+            w = 1.0 / counts[inverse]
+        if world > 0:
+            w = w * np.where(
+                is_np[pool], np_weight, np.where(is_e180[pool], e180_weight, 1.0)
+            )
+        result.append(w)
+    return result
+
+
 def pool_probs(
     cache: Cache,
     pools: list[np.ndarray],
     e180_weight: float,
     np_weight: float = 1.0,
+    structure_balance: bool = False,
 ) -> list[np.ndarray | None] | None:
-    if e180_weight == 1.0 and np_weight == 1.0:
+    weights = pool_weights(cache, pools, e180_weight, np_weight, structure_balance)
+    if weights is None:
         return None
-    is_e180 = (cache.molecules["library"] == "enveda-180").to_numpy()
-    is_np = cache.molecules["coconut"].to_numpy()
-    result: list[np.ndarray | None] = [None]
-    for pool in pools[1:]:
-        if not len(pool):
-            result.append(None)
-            continue
-        w = np.where(
-            is_np[pool],
-            np_weight,
-            np.where(is_e180[pool], e180_weight, 1.0),
-        ).astype(np.float64)
-        result.append(w / w.sum())
-    return result
+    return [None if w is None or not len(w) else w / w.sum() for w in weights]
 
 
 def training_plan(
@@ -643,11 +663,16 @@ def training_plan(
     np_weight: float = 1.0,
     excluded_keys: set[str] | None = None,
     drop_seen_w0: bool = False,
+    structure_balance: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray]:
     pools = class_pools(
-        cache, read_fold, dropped_libraries, excluded_keys, drop_seen_w0
+        cache,
+        read_fold,
+        dropped_libraries,
+        excluded_keys,
+        drop_seen_w0,
     )
-    probs = pool_probs(cache, pools, e180_weight, np_weight)
+    probs = pool_probs(cache, pools, e180_weight, np_weight, structure_balance)
     total = len(np.unique(np.concatenate(pools)))
     generator = np.random.default_rng(seed)
     chosen, worlds, shares = [], [], []
@@ -676,16 +701,17 @@ def combined_plan(
     np_weight: float = 1.0,
     excluded_keys: set[str] | None = None,
     drop_seen_w0: bool = False,
+    structure_balance: bool = False,
 ) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]], np.ndarray, np.ndarray]:
     pools = [
         class_pools(
             cached,
-            read_fold if part == 0 else -1,
+            read_fold,
             dropped_libraries,
             excluded_keys,
             drop_seen_w0,
         )
-        for part, cached in enumerate(caches)
+        for cached in caches
     ]
     total = sum(
         len(np.unique(np.concatenate([np.zeros(0, np.int64), *part_pools])))
@@ -698,27 +724,18 @@ def combined_plan(
         )
         for world in range(len(pools[0]))
     ]
+    parts = [
+        pool_weights(cached, part_pools, e180_weight, np_weight, structure_balance)
+        for cached, part_pools in zip(caches, pools, strict=True)
+    ]
     probs: list[np.ndarray | None] | None = None
-    if e180_weight != 1.0 or np_weight != 1.0:
-        flags = [
-            (
-                (cached.molecules["library"] == "enveda-180").to_numpy(),
-                cached.molecules["coconut"].to_numpy(),
-            )
-            for cached in caches
-        ]
-        probs = [None]
-        for world in range(1, len(merged_pools)):
-            w = np.concatenate(
-                [
-                    np.where(
-                        is_np[part_pools[world]],
-                        np_weight,
-                        np.where(is_e180[part_pools[world]], e180_weight, 1.0),
-                    )
-                    for (is_e180, is_np), part_pools in zip(flags, pools, strict=True)
-                ]
-            ).astype(np.float64)
+    if parts[0] is not None:
+        probs = []
+        for world in range(len(merged_pools)):
+            if parts[0][world] is None:
+                probs.append(None)
+                continue
+            w = np.concatenate([part[world] for part in parts])
             probs.append(w / w.sum() if len(w) else None)
     generator = np.random.default_rng(seed)
     chosen = [[] for _ in caches]

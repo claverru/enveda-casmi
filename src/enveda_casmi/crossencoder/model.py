@@ -159,6 +159,7 @@ class Attention(nn.Module):
             keys,
             values,
             attn_mask=mask,
+            dropout_p=DROPOUT if self.training else 0.0,
         )
         return self.out(out.transpose(1, 2).reshape(size, length, WIDTH))
 
@@ -733,14 +734,15 @@ class Ranker(nn.Module):
         )
 
     def stages(
-        self, batch: dict, peak_drop: float = 0.0, rolled: bool = False
+        self,
+        batch: dict,
+        peak_drop: float = 0.0,
+        rolled: bool = False,
+        top: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, dict, torch.Tensor]:
         first = self.scored(batch, peak_drop, rolled, False)[0]
         count = first.shape[1]
-        wanted = self.two_stage
-        if self.training and self.train_tops:
-            wanted = self.train_tops[int(torch.randint(len(self.train_tops), ()))]
-        top = first.detach().topk(min(wanted, count), dim=1).indices
+        top = first.detach().topk(min(top or self.two_stage, count), dim=1).indices
         subset = candidate_subset(batch, top)
         second = self.scored(subset, peak_drop, rolled, True)[0]
         if self.second_residual:

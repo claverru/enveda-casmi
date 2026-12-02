@@ -4,6 +4,60 @@ Ideas not yet run, with the evidence behind each. Built, measured or dropped ide
 [Closed ideas](closed-ideas.md); active work is in [Ongoing work](../ongoing/INDEX.md). Board values are public
 leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../research/evaluation/board-like-metric.md).
 
+## High priority: fundamental changes from the public notebooks (2026-12-02)
+
+From the [fundamental-ideas read](../research/public-notebooks.md#fundamental-ideas-for-our-setup-2026-12-02) (agent,
+numbers spot-checked against the notebooks). The public board has about 130 molecules (`ishankarnick` .512 notebook:
+rank 1 alone scored .464, ranks 1-2 .500, all 25 .509), so one molecule moves it by roughly .004-.008.
+
+1. **Train the ranker on cross-instrument natural-product matches.** `yuna5577`'s leak-free benchmark: timsTOF
+   natural products matched against libraries from other instruments get the answer first 86.8% of the time (97.3% on
+   enveda-180 queries), and with the answer removed from the library the match rule still promotes a wrong structure
+   for 32% (4% on enveda-180). In our five fold packs (320,796 lists) the board's case, a timsTOF natural-product query
+   against references from other instruments, is rare: enveda-180 lists are all timsTOF, but only 4.6% of the other
+   141,103 have mostly timsTOF spectra; 7.8% of lists are exact copies. So the ranker learns how much to trust a match
+   mostly from enveda-180, where a strong match nearly always means the truth. Change: weight or build class-1 training
+   lists towards timsTOF natural-product queries with only other-instrument references (hide the truth's
+   same-instrument references), and average library similarity over all query
+   spectra (zero for unmatched ones) instead of the best. Keep enveda-180 out of classes 2 and 3 (the
+   [clean ranker](../ongoing/ranker-queue.md)). First check: a cross-instrument class-1 read slice on inner fold 0,
+   then one retrain on the five packs.
+   **Reference check (2026-12-02, CPU).** Of the 166,326 class-1 lists in the five packs, 53% are enveda-180 and 97%
+   of those have no reference outside enveda-180 (truth match median .54). COCONUT lists (47,791) almost never have a
+   timsTOF query (1.2%); 83% see only other-instrument references, with the truth matching at median .96. The
+   board's case, a timsTOF query with only other-instrument references, is 2,948 lists (1.8%), and only 716 of them
+   are natural products (`gnps` 540, `enveda-np-examples` 176). References here are spectra of the same structure in
+   other libraries, which approximates what each fold's bank holds. So reweighting alone cannot teach the board's
+   case; it needs more timsTOF natural-product queries (script
+   `outputs/training/logs/class1_reference_check.py`).
+   **Class-2 natural-product breakdown (2026-12-02, clean ranker, inner fold 0 of the five packs,
+   `outputs/training/logs/class2_np_breakdown.py`).** Undocumented novel COCONUT class-2 lists (n = 343, so about
+   ±.03): truth at rank 1 in 52%, ranks 2-5 in 19%, ranks 6-25 in 12.5%, below 25 in 5%, not listed in 11%. The
+   loss is mostly ranking. When the truth is not first, the winner has the truth's formula in 90% of lists but is
+   structurally far from it (Tanimoto median .30, only 6% at .7 or more); 31% of winners come from the library
+   spectral list and 24% from de novo. On enveda-180 the winners are close isomers (Tanimoto .62, same formula 99.7%,
+   84% from de novo). So on natural products the ranker cannot tell distant same-formula isomers apart, and library
+   matches sometimes push a wrong isomer to the top.
+   **GLACIER on those isomers (2026-12-02, `outputs/training/logs/class2_glacier_check.py`).** Matched-peak cosine
+   (0.01 Da) between the query and GLACIER's predicted spectrum, averaged over the query's conditions, truth against
+   the rival (the winner when the ranker is wrong, rank 2 when it is right). On natural products GLACIER fits poorly
+   and cannot separate them: where the ranker is wrong it prefers the truth in 48% of lists (n = 126), with fits of
+   .30 against .29; where the ranker is right, 59% (n = 179, .44 against .35). On enveda-180 the fits are about .62
+   and GLACIER prefers the truth in 57-64%. So for natural-product isomers the forward model, not the ranker, is the
+   bottleneck: a better natural-product forward model is the lever (the ICEBERG-distilled GLACIER idea under
+   Representation; the public `exp355` ICEBERG + GLACIER isomer step gave +.003).
+2. **A full-pool derivative and analogue channel with parent-spectrum evidence, replacing `derivatives.py`.** Public
+   gains: the virtual natural-product pool +.004 to +.008 (`ishankarnick` .509), parent spectra +.001 to +.002, the
+   analogue channel +.005 (`josepedrosolano/casmi26-v66ag`, .517). Ours searches 40 fingerprint-cosine parents with no
+   plausibility prior. Extends lever 3 below (1-step derivatives, recall gate passed) with a learned plausibility prior
+   and parent-spectrum similarity as ranker inputs, not overrides. First check: recall@25/@50 on the 329 missing
+   fold-0 class-3 COCONUT truths, current against full-pool.
+3. **Natural-product recall before the ranker.** `preranker.json` cuts 85.8M PubChem and COCONUT structures to 100
+   with a linear formula using unsigned ppm error and no natural-product priors, blind to timsTOF's about −1.5 ppm
+   shift. Change: a pre-ranker with signed ppm error and COCONUT, LOTUS and NPAtlas membership (overlaps lever 4 below,
+   which targets the ranker's priors rather than recall). First check: truth recall in the top 100 on masked class-2
+   `enveda-np-examples`, current against the new pre-ranker.
+
 ## High priority: one-model ranker gap-closing queue (2026-11-25)
 
 Ordered levers adapted from the top public notebooks (real board ceiling .509 vs our best ranker submission 53 at .449; [public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)) to our one-model deep ranker. None requires retraining the joint model, encoder, decoder, MIST, or GLACIER; all sit downstream of the joint pack and retrain only the ranker (~25 min).
