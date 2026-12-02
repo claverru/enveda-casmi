@@ -249,6 +249,36 @@ class Reader(nn.Module):
         return logits, world
 
 
+CANDIDATE_KEYS = (
+    "fingerprints",
+    "listed",
+    "scalars",
+    "priors",
+    "predicted_mz",
+    "predicted_height",
+    "formulas",
+    "novo",
+    "library_match",
+    "analogue_match",
+    "derivatives",
+    "measured",
+    "measured_instrument",
+)
+
+
+def candidate_subset(batch: dict, top: torch.Tensor) -> dict:
+    subset = dict(batch)
+    for key in CANDIDATE_KEYS:
+        if key in batch:
+            value = batch[key]
+            index = top.view(*top.shape, *([1] * (value.dim() - 2)))
+            subset[key] = value.gather(1, index.expand(*top.shape, *value.shape[2:]))
+    truth = batch["truth"]
+    found = (top == truth.unsqueeze(1)) & (truth >= 0).unsqueeze(1)
+    subset["truth"] = torch.where(found.any(dim=1), found.int().argmax(dim=1), -1)
+    return subset
+
+
 def small_mlp(width: int) -> nn.Sequential:
     return nn.Sequential(nn.Linear(width, WIDTH), nn.GELU(), nn.Linear(WIDTH, WIDTH))
 
@@ -279,8 +309,20 @@ class Ranker(nn.Module):
         derivatives: bool = False,
         decoupled_priors: bool = False,
         prior_width: int = DEFAULT_PRIOR_WIDTH,
+        two_stage: int = 0,
+        second_weight: float = 1.0,
+        second_residual: bool = False,
+        residual_detach: bool = False,
+        train_tops: tuple[int, ...] = (),
     ):
         super().__init__()
+        self.two_stage = two_stage
+        self.second_weight = second_weight
+        self.second_residual = second_residual
+        self.residual_detach = residual_detach
+        self.train_tops = tuple(train_tops)
+        if two_stage:
+            self.register_buffer("two_stage_top", torch.tensor(two_stage))
         exclude = validate_exclude(exclude)
         self.library_match = channel_enabled(library_match, "library_match", exclude)
         self.analogue_match = channel_enabled(analogue_match, "analogue_match", exclude)
@@ -580,8 +622,15 @@ class Ranker(nn.Module):
         found = noised(batch["probabilities"].float(), chosen, bit_noise)
         return batch | {"probabilities": found}
 
-    def readouts(self, batch: dict, peak_drop: float = 0.0, rolled: bool = False):
+    def readouts(
+        self,
+        batch: dict,
+        peak_drop: float = 0.0,
+        rolled: bool = False,
+        glacier: bool = True,
+    ):
         prefix = "rolled_" if rolled else ""
+        use_predicted = self.predicted_family and glacier
         packed, listed = batch["fingerprints"], batch["listed"]
         size, count = listed.shape
         device = listed.device
@@ -605,7 +654,7 @@ class Ranker(nn.Module):
         )
         bit_base = self.bit_norm(self.bit_in(tokens))
         raw_share = similarity = summary = None
-        if self.predicted_family:
+        if use_predicted:
             predicted, predicted_allowed, raw_share, similarity, summary = (
                 self.predicted_tokens(batch, prefix)
             )
@@ -625,7 +674,7 @@ class Ranker(nn.Module):
             singles,
             torch.ones(size, count, 2, dtype=torch.bool, device=device),
         )
-        if self.predicted_family:
+        if use_predicted:
             stream = torch.cat([singles, predicted], dim=2)
             allowed = torch.cat([allowed, predicted_allowed], dim=2)
         length = stream.shape[2]
@@ -683,10 +732,45 @@ class Ranker(nn.Module):
             world,
         )
 
+    def stages(
+        self, batch: dict, peak_drop: float = 0.0, rolled: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, dict, torch.Tensor]:
+        first = self.scored(batch, peak_drop, rolled, False)[0]
+        count = first.shape[1]
+        wanted = self.two_stage
+        if self.training and self.train_tops:
+            wanted = self.train_tops[int(torch.randint(len(self.train_tops), ()))]
+        top = first.detach().topk(min(wanted, count), dim=1).indices
+        subset = candidate_subset(batch, top)
+        second = self.scored(subset, peak_drop, rolled, True)[0]
+        if self.second_residual:
+            base = first.gather(1, top)
+            second = second + (base.detach() if self.residual_detach else base)
+        return first, second, subset, top
+
     def world_parts(
         self, batch: dict, peak_drop: float = 0.0, rolled: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        readout, centred, margin_term, leader = self.readouts(batch, peak_drop, rolled)
+        if not self.two_stage:
+            return self.scored(batch, peak_drop, rolled, True)
+        first, second, _, top = self.stages(batch, peak_drop, rolled)
+        rest = first.scatter(1, top, -torch.inf).amax(dim=1, keepdim=True)
+        floor = second.masked_fill(~torch.isfinite(second), torch.inf)
+        floor = floor.amin(dim=1, keepdim=True)
+        lift = torch.nan_to_num(rest - floor + 1.0, nan=0.0, posinf=0.0, neginf=0.0)
+        combined = first.scatter(1, top, second + lift.clamp(min=0.0))
+        return combined, combined, None
+
+    def scored(
+        self,
+        batch: dict,
+        peak_drop: float = 0.0,
+        rolled: bool = False,
+        glacier: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        readout, centred, margin_term, leader = self.readouts(
+            batch, peak_drop, rolled, glacier
+        )
         prior_term = None
         if self.decoupled_priors and "priors" not in self.exclude:
             with torch.autocast(readout.device.type, enabled=False):

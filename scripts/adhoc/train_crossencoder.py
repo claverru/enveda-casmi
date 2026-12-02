@@ -416,6 +416,32 @@ class Fit(BaseModel):
         "with priors on across all trainable worlds, each batch read with its own "
         "set's bit embedding",
     )
+    two_stage: int = Field(
+        default=0,
+        description="Two-stage ranking in one model: the first pass ranks every "
+        "candidate without GLACIER tokens, the second reranks the first pass's top "
+        "this many with them (0: one pass with GLACIER)",
+    )
+    second_weight: float = Field(
+        default=1.0,
+        description="Weight of the second pass's listwise loss (over its top "
+        "candidates, when the truth is among them)",
+    )
+    second_residual: bool = Field(
+        default=False,
+        description="The second pass adds a GLACIER correction to the first pass's "
+        "scores of its top candidates instead of scoring them afresh",
+    )
+    residual_detach: bool = Field(
+        default=False,
+        description="With --second-residual, the second pass's loss does not move "
+        "the first pass's scores it adds to",
+    )
+    train_tops: list[int] = Field(
+        default=[],
+        description="With --two-stage, each training batch's second pass reranks the "
+        "first pass's top k for a k drawn from this list (inference uses --two-stage)",
+    )
     val_root: Path | None = Field(
         default=None,
         description="OOF set directory (pack --pack) whose molecules are the whole "
@@ -440,6 +466,14 @@ class Fit(BaseModel):
             raise ValueError("--own-reference cannot combine with --analogues")
         if self.own_reference and self.extra_root is not None:
             raise ValueError("--own-reference cannot combine with --extra-root")
+        if self.two_stage and (self.reader_loss or self.world_head):
+            raise ValueError(
+                "--two-stage cannot combine with --reader-loss or --world-head"
+            )
+        if 0 < self.two_stage < GUESSES:
+            raise ValueError(f"--two-stage must cover the {GUESSES} scored places")
+        if self.two_stage and "predicted" in self.exclude:
+            raise ValueError("--two-stage needs predicted peaks")
         if self.reference_match and not self.reference_peaks:
             raise ValueError("--reference-match needs --reference-peaks")
         if self.extra_novo_blind and self.extra_root is None:
@@ -729,6 +763,11 @@ class Fit(BaseModel):
             "extra_pack": None if extra is None else str(extra.pack),
             "extra_share": None if extra is None else self.extra_share,
             "extra_novo_blind": self.extra_novo_blind,
+            "two_stage": self.two_stage,
+            "second_weight": self.second_weight,
+            "second_residual": self.second_residual,
+            "residual_detach": self.residual_detach,
+            "train_tops": list(self.train_tops),
             "add_roots": [str(root) for root in self.add_roots],
             "val_root": None if validation is None else str(self.val_root),
             "table_packs": [str(cached.pack) for cached in (cache, *added)]

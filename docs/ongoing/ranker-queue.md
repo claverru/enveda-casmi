@@ -22,6 +22,10 @@ so its local numbers may be inflated; board scores are unaffected.
   ([design and commands](../validation/runs/one-model-ranker/fold0-class1-exact-matches.md#ii-own-timstof-references-on-fold-0)).
 - **Arm 5, rank then rerank the top 25:** two heads in one training (head 1 ranks the list, head 2 adds a residual on
   its top 25, ICEBERG tokens there); new model code, about a day [est.] ([GPU queue](../validation/runs/one-model-ranker/fold0-arms.md#gpu-queue)).
+  **Running 2026-12-01/02 as the two-stage ranker (user's design):**
+  - `fit --two-stage K`: one shared model. Pass 1 ranks every candidate with no GLACIER tokens; pass 2 re-reads pass 1's top K with them. The loss is listwise on both passes, pass 2 only when the truth made the top K. The output is pass 2's order on the top K, then pass 1's.
+  - Reviewed by reviewer. Checkpoints carry a `two_stage_top` buffer, so one-pass code refuses them.
+  - Queue `outputs/training/logs/two-stage-queue.sh` with jobs `two-stage-jobs.txt`: R_0's recipe on folds 1–4, read on fold 0's inner fold 0 against R_0, after a `--drop predicted` diagnostic of R_0.
 - **Kernel and board:** the outside reference spectra as bank rows shipped in sub 52 ([bank refresh](bank-refresh.md)); later the MIST formula judge, which changes the joint's inputs and needs the whole
   fold-0 set chain rebuilt (about a day) before a refit ([kernel and board](../validation/runs/one-model-ranker/fold0-kernel.md#kernel-and-board)).
 - **Lever 3, 1-step biosynthetic derivatives:** the recall gate cleared on CPU (137 / 329 missing fold-0 class-3 novel COCONUT truths have a 1-step parent; [read](../validation/runs/one-model-ranker/libmatch-analogue.md#library-match-analogue-match-and-the-recall-gate-2026-11-25)); derivative candidates went to the board as sub 65 ([ledger](../validation/submissions.yaml)).

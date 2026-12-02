@@ -1,3 +1,30 @@
+- number: 88
+  submitted: 2026-12-01 23:12:04
+  run_minutes: 38
+  score_minutes: 175
+  kind: main
+  parent: 87
+  title: "R_0 five units, rank fusion merge: per-fold joint, GLACIER and bank extra, sum of 1/(1+rank)"
+  adds: "Sub 87's kernel, units and mounts with one change: merge_units.py --merge rrf sums 1/(1+rank) (rank 1-indexed, 0 where absent) per structure key over the five units' post-network lists and keeps the top 25; slot C of the R_0 A/B/C set, user-approved 2026-12-01; dataset claverru/casmi-ranker-r0, kernel claverru/casmi-inference-ranker-r0-five-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 333/142/209/177/202 s and predict_ranker 244/266/192/322/170 s, RAM peaks 16.94/17.00/17.07/16.90/17.05 GiB, merge 12 s at 2.28 GiB. On the slice, rank 1 matched sub 87 on 19 of 20. Public .411: +.012 against 87 (.399), +.032 against 86 (.379), -.001 against 81 (.412), +.002 against 85 (.409), -.044 against 69 (.455). Rank fusion beats the probability merge, and five R_0 units together reach 81's single fold-0 model, so R_0 alone does not beat 81 on the board. Scoring 174.6 min (submitted 22:12:04 UTC, complete by 01:06:39 UTC, 30 s polling)."
+- number: 87
+  submitted: 2026-12-01 22:47:06
+  run_minutes: 37
+  score_minutes: 184
+  kind: main
+  parent: 86
+  title: "R_0 five units, probability merge: per-fold joint, GLACIER and bank extra, mean softmax"
+  adds: "Sub 86's kernel and code snapshot run once per unit k = 0..4, each with joint casmi-joint-definitive-fold{k} (de novo and retrieval), GLACIER casmi-glacier-fold{k}-fixed, fold k's bank extra (fold 0 casmi-bank-extra-v2-definitive, folds 1-4 fold k's embeddings over its symlinked files), priors-v2 with priors-v4's adduct overlay, and R_0 re-saved with unit k's bit table (units/unit{k}.ckpt, shas 43b9fc68..., 5f41ada6..., 1e4ab7eb..., 76fd474b..., d75059e5..., checked in the notebook); each unit runs its own network step and writes its whole post-network scored list (predict_ranker --scored, top-25 scores capped at the locked rank-1 score); merge_units.py --merge prob averages each list's softmax probability per structure key over the five units (0 where absent) and keeps the top 25; slot B of the R_0 A/B/C set, user-approved 2026-12-01; dataset claverru/casmi-ranker-r0, kernel claverru/casmi-inference-ranker-r0-five-prob v1"
+  detail: "Commit run on a 20-molecule visible slice (hidden rerun processes all): per unit joint 275/170/173/164/169 s and predict_ranker 234/268/186/300/224 s, RAM peaks 17.14/17.31/17.10/17.20/16.72 GiB, merge 12 s at 2.29 GiB; RAM is dominated by fixed loads, so the hidden run stays near 81's level. On the slice, merged rank 1 matched sub 86 on 17 of 20. Public .399: +.020 against 86 (.379), -.013 against 81 (.412), -.010 against 85 (.409), -.056 against 69 (.455). Merging five per-fold units recovers about two thirds of R_0's single-model loss but stays below 81. Scoring 184.3 min (submitted 21:47:06 UTC, complete by 00:51:21 UTC, 30 s polling), 3.6x sub 86's."
+- number: 86
+  submitted: 2026-12-01 22:29:53
+  run_minutes: 21
+  score_minutes: 52
+  kind: main
+  parent: 81
+  title: "R_0 single model: fold-0 joint, fixed GLACIER, ranker on the four OOF fold packs"
+  adds: "Sub 81's kernel and code snapshot (casmi-ranker-definitive/code) with the ranker swapped for R_0 (one-model ranker trained on the four OOF fold packs 1-4 of the upstream rebuild, sub 53's recipe without attention dropout; fold-r0 last.ckpt sha 0ba13715..., re-saved by Main with unit 0's bit table as units/unit0.ckpt sha 43b9fc68...), GLACIER casmi-glacier-fold0-fixed, adduct prior priors-v4 (fold 0's) over priors-v2's depositors; joint-definitive-fold0 for de novo and retrieval, bank extra v2-definitive, derivatives and --network as in 81; code adds only predict_ranker --scored and merge_units.py (unused here); slot A of the R_0 A/B/C set, user-approved 2026-12-01; dataset claverru/casmi-ranker-r0, kernel claverru/casmi-inference-ranker-r0-single v1. A first build on the live tree (pool-keys scan from /kaggle/input, spawn derivatives pool) ran over 70 min and was deleted"
+  detail: "Commit run: joint 516 s, predict_ranker 734 s (81: 477/702; stages encode 38, pool 192, derivatives 68, candidates 114, priors 6, predicted 291, score 9, network 5 s, all under 1.3x 81's), RAM peak 17.16 GiB, 400 valid rows; scored lists about 143 candidates per molecule. Rank 1 changed on 67 of 400 against 81, 67 against 85, 101 against 69. Public .379: -.033 against 81 (.412), -.030 against 85 (.409), -.076 against 69 (.455). R_0 beat 81's ranker on the fold0-definitive-v2 inner-fold-0 lists (board-like +.007, class 2 +.025, class 3 +.010, class 1 -.028) but loses on the board. Scoring 51.6 min (submitted 21:29:53 UTC, complete by 22:21:27 UTC, 30 s polling)."
 - number: 85
   submitted: 2026-12-01 13:22:50
   run_minutes: 25

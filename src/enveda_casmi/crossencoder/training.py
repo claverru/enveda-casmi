@@ -77,6 +77,11 @@ def training_loss(
     world_pos_weight: float = 1.0,
     world_target: str = "world",
 ) -> torch.Tensor:
+    if model.two_stage:
+        first, second, subset, _ = model.stages(batch, peak_drop)
+        return listwise_loss(
+            first, batch["truth"]
+        ) + model.second_weight * listwise_loss(second, subset["truth"])
     scores, reader, world = model.world_parts(batch, peak_drop)
     loss = listwise_loss(scores, batch["truth"])
     if reader_loss:
@@ -156,6 +161,11 @@ class RankerModule(ClippedModule):
             options.get("derivatives", False),
             options.get("decoupled_priors", False),
             options.get("prior_width", DEFAULT_PRIOR_WIDTH),
+            options.get("two_stage", 0),
+            options.get("second_weight", 1.0),
+            options.get("second_residual", False),
+            options.get("residual_detach", False),
+            tuple(options.get("train_tops", ())),
         )
         self.loss = training_loss
         self.cache = cache
