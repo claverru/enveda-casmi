@@ -1015,6 +1015,7 @@ __all__ = [
     "References",
     "SetCaches",
     "WideMatch",
+    "WidePredicted",
     "drawn",
     "store_keys",
 ]

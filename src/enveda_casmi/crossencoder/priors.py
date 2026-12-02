@@ -244,6 +244,7 @@ class SetPriors:
         root: Path,
         structures: pl.DataFrame,
         molecules: pl.DataFrame,
+        blind_counts: bool = False,
     ):
         folder = root / PRIORS_DIR
         table = structures.select("key").join(
@@ -265,7 +266,13 @@ class SetPriors:
             / DEPOSITOR_SCALE
         )
         self.structure_logits = table.select(LOGITS).to_numpy().astype(np.float32)
-        self.context_logits = rows.select(LOGITS).to_numpy().astype(np.float32)
+        self.context_logits = (
+            AdductModel.load(folder / ADDUCT_MODEL).context_logits(
+                rows.with_columns(pl.col(*SPECTRA_COUNTS).clip(0, 1))
+            )
+            if blind_counts
+            else rows.select(LOGITS).to_numpy().astype(np.float32)
+        )
         self.observed = observed_mask(rows)
         self.measured = measured_mask(rows)
         self.has_v3 = all(name in table.columns for name in V3_PRIORS)

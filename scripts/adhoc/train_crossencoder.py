@@ -510,6 +510,8 @@ class Fit(BaseModel):
             raise ValueError("--mask-seen-forward cannot combine with --extra-root")
         if self.drop_class1_libraries and not self.dropped_libraries:
             raise ValueError("--drop-class1-libraries needs --dropped-libraries")
+        if self.drop_class1_libraries and self.extra_root is not None:
+            raise ValueError("--drop-class1-libraries cannot combine with --extra-root")
         if self.drop_seen_w0 and self.extra_root is not None:
             raise ValueError("--drop-seen-w0 cannot combine with --extra-root")
         if self.energy_bands and self.extra_root is not None:
@@ -550,6 +552,7 @@ class Fit(BaseModel):
             self.analogue_match,
             self.derivatives,
             self.wide_match,
+            self.blind_instrument,
         )
         prior_width = (
             cache.prior_width if self.prior_width is None else self.prior_width
@@ -570,6 +573,7 @@ class Fit(BaseModel):
                 analogue_match=self.analogue_match,
                 derivatives=self.derivatives,
                 wide_match=self.wide_match,
+                blind_instrument=self.blind_instrument,
             )
             if extra.prior_width != cache.prior_width:
                 raise ValueError(
@@ -598,6 +602,7 @@ class Fit(BaseModel):
                 analogue_match=self.analogue_match,
                 derivatives=self.derivatives,
                 wide_match=self.wide_match,
+                blind_instrument=self.blind_instrument,
             )
             validate_prior_width(found.prior_width, prior_width, str(root))
             return found
@@ -777,7 +782,7 @@ class Fit(BaseModel):
             "min_epochs": self.min_epochs,
             "learning_rate": self.learning_rate,
             "prior_drop": self.prior_drop,
-            "matched_share": MATCHED_SHARE,
+            "matched_share": 0.0 if self.whole_lists else MATCHED_SHARE,
             "whole_lists": self.whole_lists,
             "bit_noise": self.bit_noise,
             "peak_drop": PEAK_DROP,

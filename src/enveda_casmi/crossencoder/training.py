@@ -214,6 +214,7 @@ class RankerModule(ClippedModule):
                 self.options.get("analogue_match", False),
                 self.options.get("derivatives", False),
                 self.options.get("wide_match", False),
+                self.options.get("blind_instrument", False),
             )
         if (
             stage == "fit"

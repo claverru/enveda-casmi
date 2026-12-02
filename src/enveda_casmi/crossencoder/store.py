@@ -481,6 +481,7 @@ class Cache:
         analogue_match: bool = False,
         derivatives: bool = False,
         wide_match: bool = False,
+        blind_instrument: bool = False,
     ):
         exclude = validate_exclude(exclude)
         if wide_match and "predicted" in exclude:
@@ -540,7 +541,7 @@ class Cache:
         self.extra = (
             None
             if "priors" in self.exclude
-            else SetPriors(root, self.structures, self.molecules)
+            else SetPriors(root, self.structures, self.molecules, blind_instrument)
         )
         self.prior_width = (
             DEFAULT_PRIOR_WIDTH
@@ -655,6 +656,8 @@ class Cache:
     def trainable(self, world: int, molecules: np.ndarray) -> np.ndarray:
         lists = self.lists[world]
         if world == 0:
+            molecules = molecules[self.has_reference[molecules]]
+        if world == 0 and self.reference_peaks:
             molecules = molecules[self.same_adduct[molecules]]
         found = np.array(
             [lists.truth[lists.span(item)].any() for item in molecules], dtype=bool
