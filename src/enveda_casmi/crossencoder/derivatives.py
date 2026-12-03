@@ -315,8 +315,6 @@ def _load_parent_index(
     coc_ids = np.flatnonzero(pool_coc > 0).astype(np.int64)
     pool_masses_path = root / "pool_masses.npy"
     if not pool_masses_path.exists():
-        import torch
-
         from enveda_casmi.inference.retrieval import pool_masses as compute_pool_masses
 
         pm = compute_pool_masses(
@@ -382,6 +380,8 @@ def write_derivatives(
         picked_all = _select_parents(
             parent, q_masses, q_probs, world_idx, min_cos, max_parents, device
         )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         need_pool = {
             int(coc_ids[orig - s2_n])
             for pk in picked_all
@@ -398,6 +398,7 @@ def write_derivatives(
                 graphs.codes = resident(pool_dir / GRAPH_CODES)
                 graphs.extras = resident(pool_dir / GRAPH_EXTRAS)
                 names = graph_names(graphs, need_arr)
+                del graphs
             for pid, item in zip(need_arr.tolist(), names, strict=True):
                 if item and item[0]:
                     pool_map[pid] = item[0]
