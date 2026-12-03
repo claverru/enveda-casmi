@@ -59,6 +59,29 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
 4. **MassSpecGym-train natural products back into classes 2 and 3** (about 10.7k more COCONUT structures; fold-0
    candidate rebuild about 1.8 h). They are in GLACIER's training, so their lists need GLACIER inputs hidden or masked
    (`--mask-seen-forward`).
+5. **Revisit the inference-only tools on S93's kernel (user, 2026-12-03).** Hand-coded overrides were ruled out to
+   keep the ranker from learning shortcuts; each is now worth a single-change board test on top of S93, since local reads
+   have mispredicted the board. Candidates, with their history:
+   - Demote labelled decoys in open lists (best spectral match below .90: every spectral structure except the best
+     match demoted): +.001 on the stack (sub 38), never on the board with the ranker. S93's five-pack reads: board-
+     weighted .6219 → .5985 (class-1 W0 .809 → .701, undocumented COCONUT .548 → .555); soft penalties also negative.
+   - Lock the spectral leader when the best match is at or above .90: +.004 on the stack (sub 10); the raw-peak shield
+     at ≥ .95 on the ranker gave ±.000 (sub 74 against 69). S93's reads: .6219 → .5991 at ≥ .90, .6210 at ≥ .98.
+   - Deeper pool lists: depths 150 / 250 / 500 gave −.001 / −.003 / ±.000 (subs 45 / 43 / 44) on S41's ranker, which
+     trained on hard lists of about 64 candidates; S93 trains on whole lists, so its answer may differ. Packs are built
+     at depth 100, so candidates 101 onwards stay unseen in training. Cost is mostly GLACIER pairs; S93 scored in 256
+     of 540 minutes, so profile depth 200 first.
+   - Explicit same-formula pool union (the top predicted formula's `FormulaPool` members): +.001 on the stack
+     (sub 11), never split from depth on the ranker.
+   - Own collision energy for the predicted peaks: +.001 on the stack (sub 36); the wide tokens add 60 eV, exact own
+     energy is not covered.
+   - Test-set networking after the five-unit merge instead of inside each unit, and the merge's RRF form (k, 1/rank
+     against 1/(1+rank)): untested; networking itself was +.001 (sub 64) and ±.000 later.
+   - ICEBERG, only as a strictly same-formula, low-weight top-25 step (public `exp355` +.003): the four ranker ports
+     lost and today's isomer checks found no signal beyond GLACIER ([closed](closed-ideas.md#retrieval-and-ranking)),
+     so lowest.
+   Fold-ranker averaging per unit (S89 +.010) is already planned with the inner-fold rankers
+   ([ranker queue](../ongoing/ranker-queue.md)).
 
 ## Retrieval
 
