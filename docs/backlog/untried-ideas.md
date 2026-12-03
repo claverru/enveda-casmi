@@ -156,75 +156,6 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
   stores key pairs by structure and condition class, so the energy has to join the key, and the kernel needs the same
   rule. The wide store (S93's `--wide-match`) already adds GLACIER at 60 eV; exact own energy remains. Low value for the
   board: `enveda-180` is 100% at 20/40/60 eV and `enveda-np-examples` 76% within ±5 eV of them.
-- **Ring-system head read on its own, bias at the label prior.** The topology oracle says a perfect ring-system
-  predictor lifts the 1,925 held-out class-2 lists from MRR .569 to .734. The overnight multitask (2026-11-18) left
-  the ring head underfit: zero-bias start, recall@1 .25. It also cost bits (`[M+H]+` isomer RR .758 → .745). First
-  read: a ring head on frozen carrier-MIST embeddings, bias initialised at log(prior), judged on recall@k and then on
-  the unfitted candidate term ([overnight 2026-11-17](../validation/runs/overnight-2026-11-17.md#mist-topology-fine-tune-results-0431-0450-no-go)).
-- **Ranker inside the joint fine-tune.** Train the one-model ranker in the same run as the joint encoder → MIST →
-  decoder model, so the ranking loss teaches the encoder to separate isomers. Lists are refreshed every few epochs
-  (structure-keyed GLACIER cache stays valid); leakage of training structures is the decoder's problem too and gets
-  the same answer (bit noise). Only ICEBERG's intensity network could join end to end; its fragment generator cannot.
-
-## Decoder training
-
-- **Refresh the joint's kNN memory every epoch.** Both `joint-roles` runs (2026-11-21) blew up their formula
-  loss early in epoch 6 after a stable stretch: at 2e-4 from step 9,509 (.010 → .03-.11, retrieval up, epoch-6 encoder
-  formula top-1 .686), at 1e-4 from step 9,760 (.005 → .085 within 50 steps). Same seed and batch order but 250 steps
-  apart, and the joint has no epoch schedule (teacher fade off, constant rate). The joint only updates the memory
-  online for the rows a batch visits (`modeling/encoder.py:143`), while the encoder screen re-embeds the whole bank each
-  epoch (`refresh_memory`, `training/lightning.py:360`) and stayed stable at 2e-4; stale keys for unvisited rows as the
-  encoder drifts is the hypothesis (unverified). Test: `refresh_memory` at each joint epoch start, read on the loss
-  watcher and the epoch reads.
-
-- **Third decoder pretraining pass.** Pass 2 of `pretrain-full-t512` was still rising at its last reads (novel p̂
-  with the true fingerprint and formula, 1,024 deciding molecules × 16: pass-1 end .719, 1,100k .784, 1,300k .798,
-  1,400k .807, 1,500k .812), about +.007 a 100k steps, with no plateau
-  ([training length](../validation/length-recipe.md)). About 13 GPU hours from `pass-2.ckpt` at constant rate with
-  the same stop rule. Check first how much of pass 2's gain survives cooldown (pass-2 + cooldown against pass-1 +
-  cooldown in the night chain's pick). Deferred by the user 2026-11-21.
-
-- **Joint fine-tune with the encoder's fingerprint at full weight.** The joint fine-tunes (v4, v5) weight the
-  encoder's bit BCE at 0.1, against 1.0 in `ft-512-b3`, and let the decoder's gradient reach the encoder bits through
-  the .5 blend (`detach_encoder_bits` off; `scripts/adhoc/train_joint_pipeline.py:70,562`). On the 59 natural
-  products the joint v4 encoder's bits alone rank the truth worse than `ft-512-b3`'s: cosine top-1 .27 against .39,
-  MRR .410 against .477. The blend with MIST is the best (.53 / .645)
-  ([dump tables](../validation/submissions/sub18-diagnosis.md#refit-result-1635), `outputs/experiments/sub18-diagnosis/tables-*`).
-  Only worth running if retrieval goes back to the encoder's bits alone. The shipped blend kernel (submission 19) reads
-  the blend everywhere: retrieval, scorer bit features, the decoder. Raising the weight would make the bits better alone
-  but less complementary to MIST, and could weaken the blend, which is the best fingerprint we have.
-
-- **Parked 2026-11-16 until the class-2 gap is closed: de novo and fingerprint follow-ups** (class 3; the user set
-  class 2 as the day's only focus). Re-weigh them: submission 16's merged-64 joint (2,016 × 16 found@16 +.021, novel
-  RR +.031) moved the board +.020, about four times the estimate.
-  - **Cross-fitted MIST on the merged-64 recipe.** Two fold MISTs (merged-64, 20,000 steps), with the decoder reading
-    out-of-fold bits. The merged-20 version at 2,016 × 64 against merged-20: found@64 +.019 ± .007 all, +.017 ± .011
-    novel, +.022 ± .010 relatives; RR −.001 / +.007 / −.009; p̂ −.030 ([bit noise](../validation/runs/bit-noise.md)).
-  - **Job and cost.** `outputs/training/queue-overnight.done/97-joint-e2e-cross-fit-merged-64-mist.sh` was stopped at
-    10:27 at step about 200 of fold 0; rerun it as is. About 5.5 h on the 3090 (fold MISTs 1.8 h each at 0.32 s a
-    step, then the joint run), and about 14 GB of host RAM while the fold MISTs train.
-  - **Bit-noise joint.** It crashed at its profile on a `torch.compile` pattern error in `noised_bits`
-    (`outputs/training/queue-overnight.done/93f-joint-e2e-bit-noise.sh`); fix it, then run it on merged-64.
-  - **Rejection audit's de novo items.** The MIST formula judge, the simulated-fragment encoder stage, simulated-COCONUT
-    MIST, rank-loss MIST, the bit refiner and isomer-contrastive MIST, each on merged-64
-    ([rejection audit](../research/review/2026-11-16-rejection-audit.md)).
-- **Decoder input and loss simplification.** On the 2026-11-04 short pretrainings, dropping the per-atom cycle counts
-  and six-walk, dropping the pair walk counts, and RRWP (K = 16) in place of four structural feature groups all came
-  out level, RRWP also on the best decoder; none was ported, and `src` still computes the adjacency powers twice
-  (`cycle_features` and `small_rings`). Untested removals: the valence-gap input (an exact linear function of the
-  neighbour counts), strain flags, the ring-pair loss weight, the valence and hydrogen-total losses, fragment
-  features and `endpoint_product`. A change for the next re-pretraining
-  ([Decoder simplification audit](../research/decoder/simplification-audit.md)).
-- **Isomer spectrum margin.** On identical noise, require lower graph loss with the right spectrum than with a
-  same-formula isomer's spectrum, turning the right-against-wrong cliff gap into a training target.
-- **Charged structures.** Graphs hold neutral atoms only; retrieval reaches charged structures through graphless
-  rows since the data fixes, but the decoder cannot (five-valent nitrogen needs a new pretraining for about +.002 on
-  class 3; [data rules](../data/data-rules.md)).
-- **DualLGD or DiffMS decoder.** Allowed, downloaded in `data/external/{duallgd,diffms}/`, taking 2048 bits, which our
-  4096-bit predictions fold to. Using them means replacing our decoder and losing peak tokens, the hydrogen head and
-  the solver; both need porting from Python 3.10 and torch_geometric, saw only exact fingerprints, and DiffMS is too
-  slow for 9 hours. Their other ideas, attention across all pair tokens and stronger fingerprint conditioning, are
-  untried here.
 
 ## Sampling and inference
 
@@ -315,11 +246,6 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   fine-tuned MIST-CF ranking the full candidate list, with a listwise objective, could pass the 95.5% ceiling.
   Never tried: the 2026-11-14 probe used released weights only ([MIST-CF](../research/encoder/mist-cf.md)).
 
-- **Autoregressive formula head.** A chain over the 8 hetero counts with prefix masks from the enumerated list
-  replaces the Gaussian head, the 512 sampled negatives and `chosen_nll`; exact likelihood, proper top-4 weights, a
-  sampler without votes. Expected 0 to +1.5 points of top-1 [est.], a likely tie at one screen's resolution: 324 of
-  382 roles-screen errors are rare-element isobaric swaps and the full-list softmax gave no gain. Design and screen in
-  [formula decoding head](../research/encoder/formula-decoding-head.md#6-screen).
 - **Formula scoring from fragments.** SIRIUS and its derivatives are banned; MIST-CF is named on the data page.
   Measured 2026-11-03 on frigid-e5 (503 molecules, top 256 candidates): the share of MS2 intensity explained by
   protonated or deprotonated closed-shell subformulas raised top-1 from 80.7% to 82.1% (cross-validated +0.8 and
@@ -330,54 +256,9 @@ found at best: the gains there come from training the decoder. Since retrieval, 
 - **Higher halogen limits.** `candidate_formulas` caps Br and I at 3 (`HETERO_LIMITS`), excluding 30 natural
   products; raising them to about 6 is a recall gain.
 
-## Representation
-
-- **Encoder fingerprint losses** (user, 2026-11-21). Every encoder screen kept the per-bit BCE
-  (`src/enveda_casmi/training/lightning.py:392`, weight 1.0, `certain`-weighted); no fingerprint-loss variant was
-  screened. MIST's fine-tune trains its sigmoid bits on cosine distance + 0.1 Tanimoto distance + 0.4 iterative
-  cosine on the intermediate outputs (`scripts/adhoc/finetune_mist.py:394`), with weighted, rank and isomer
-  variants available, and it beats the encoder on isomer ranking (.672 against the encoder bar .518), though part of
-  that gap is its subformula-annotated input. Explore the loss family on the encoder-screen recipe (2e-4): MIST's
-  set loss in place of BCE, the listwise and isomer-decoy terms, and weighted bits. Read bit recall and precision,
-  the timsTOF retrieval loss and isomer RR, and check calibration: the bit probabilities feed the decoder's bit
-  tokens and the Bernoulli likelihood terms, so a cosine-trained head needs a fitted scale before those reads, and
-  the .5 blend with MIST may gain less from a MIST-like encoder. About 1 h a screen; a new encoder means a new
-  joint and new fold-0 lists.
-
-- **Distillation as encoder pretraining** (set aside 2026-11-08 by the user;
-  [pretraining alternatives](../research/encoder/pretraining-alternatives/INDEX.md)). Noisy-student on GeMS-A (option 1): a
-  frozen fine-tuned encoder with its kNN memory labels clean GeMS spectra with its query and bit probabilities, and a
-  new backbone regresses both from noised copies; the only option that trains the kNN query and the readout on the
-  real task's targets; needs a teacher-init control. DreaMS-embedding distillation (option 4): a one-minute probe,
-  level expected.
-- **Encoder ensembling.** Average fingerprint logits from 2-3 seeds; each model needs its own memory table (about
-  1.3 GB). For the final submission only ([light encoder ideas](../research/encoder/light-encoder-ideas.md)).
-- **Curation and more spectra.** The data page lists deisotoping, per-window top-N and intensity floors.
-  [FragHub](https://github.com/eMetaboHUB/FragHub) overlaps the training data and may add spectra; data size is the
-  last lever, after B3 (labelled-spectra pretraining) gave nothing.
-
 ## Validation
 
-- **Encoder decisions on natural-product retrieval, from 5-fold models.** The encoder's bit metrics favoured v5 over
-  v4 in every validation group, timsTOF ones included, yet v5's retrieval lost natural products and sub 18 fell
-  −.036. On the 332 held-out timsTOF molecules only the 60 natural products ordered sub 16 and 18 as the board did;
-  GNPS and Enveda-180 queries did not ([held-out replay](../validation/submissions/sub18-diagnosis.md#held-out-timstof-replay-six-kernels-1505)).
-  Joint models trained on 5 folds would make all 250 `enveda-np-examples` structures held-out natural-product queries
-  for an encoder retrieval read, and give the ranker out-of-fold training rows. [Data splits](../data/data-splits.md#roadmap-user-2026-11-20) keeps it open as a later, optional
-  preranking K-fold.
-
-- **Scaffold split.** Hold out whole Murcko scaffolds as a class-3 proxy, because a random split leaves close
-  analogues in training.
 - **Hidden natural products by distance.** Hide natural products from the reference library and every candidate pool,
   so only generation or editing can reach them, and report MRR@25 and found by the Tanimoto to the nearest remaining
   pool structure (under .5, .5-.7, over .7). The far bins test de novo generation, the near ones retrieval plus
   editing. Our validation has only about 59 natural products per fold.
-- **MassSpecGym benchmark.** MIT licence; 231,104 spectra of 28,929 molecules, positive mode only, almost all in our
-  training data by InChIKey first block, so its value is the MCES split: remove its 2,998 test molecules from our
-  training and score with its known-formula protocol for a like-for-like comparison with DiffMS 2.3% and FRIGID 8.2%
-  top-1. Its labels (`outputs/experiments/forward-models/massspecgym/labels.parquet`) already serve the GLACIER
-  leakage split. Check the competition ruling before use.
-- **Fixed-noise ELBO.** A diffusion ELBO of the true graph with one fixed noise draw per step costs about 1/16 of a
-  16-sample evaluation and gives every molecule a deterministic score, as a screen for model and training changes
-  (blind to sampler changes); needs the check on saved checkpoints first
-  ([Decoder metric](../research/evaluation/decoder-metric.md)).

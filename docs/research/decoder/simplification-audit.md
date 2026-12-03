@@ -4,7 +4,7 @@
 night](../../validation/runs/decoder-night.md). Passed as removals: R2 (`-nocycles`), the pair walk counts
 (`-nowalks`) and P1, RRWP replacing I1-I5 (`-rrwp`, also level on rewire-lr8). None was ported: `src` keeps the
 original structural features, `valence_gap`, `endpoint_product`, `ring_weight` 4 and the valence and hydrogen-total
-losses ([backlog](../../backlog/untried-ideas.md#decoder-training)). A rollout variant of A1 was level and A2
+losses ([backlog](../../backlog/closed-ideas.md#dropped-2026-12-03-upstream-model-training)). A rollout variant of A1 was level and A2
 (absorbing diffusion) worse; R1 and R3-R9 were not run. Superseded: the ring diagnosis in section 1 (the decoder night
 traced the ring excess to the formula-conditioned prior) and the advice against joint hydrogens, which joined the
 recipe from `pretrain-short-jointh` on.

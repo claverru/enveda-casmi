@@ -29,7 +29,7 @@ truth's mass ([data rules](../../data/data-rules.md#rules); the encoder decision
 - **Option 3 (denoiser) last.** Eight integers under one linear constraint have a natural order and an exact chain
   rule; a denoiser gives up the likelihood and needs many samples for top-4 weights.
 - **What adds information is reading the peaks under a candidate formula**: the MIST judge, +2.8 points with votes
-  and +4.6 without, passed and still not integrated ([backlog](../../backlog/untried-ideas.md#formula)).
+  and +4.6 without, passed and still not integrated ([backlog](../../backlog/closed-ideas.md#dropped-2026-12-03-upstream-model-training)).
 
 Two corrections to the brief: .893 includes the kNN votes (the head-only number of the roles encoder is not on
 disk), and the mass bins quoted (.806 / .839 above 500 Da) are the 256-wide head-only column of an older run on the

@@ -31,7 +31,7 @@ Not losses, checked:
 - **Pre-ranker depth 100**: recall .956, depth 250 adds nothing ([pre-ranking](../evaluation/timstof-eval-set/set-and-results.md#database-pre-ranking)),
   measured on documented truths only.
 - **Peak cap 100**: 847,013 spectra (33%; `enveda-180` 57%) are truncated, but the top 100 hold 98.3% of intensity
-  ([backlog](../../backlog/untried-ideas.md#representation)).
+  ([backlog](../../backlog/closed-ideas.md#dropped-2026-12-03-upstream-model-training)).
 - **`MAX_SPECTRA` 16** equals the test maximum. **80 heavy atoms**: .015% of training and .24% of COCONUT in range.
 - **LOTUS and NPAtlas as candidates**: already inside COCONUT (`Wikidata Natural Products` 196,592 rows, `NPAtlas`
   34,748).

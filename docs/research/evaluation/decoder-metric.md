@@ -4,7 +4,7 @@
 rows, and from 2026-11-07 novel p̂ is the fine-tuning decision metric ([rankless
 night](../../validation/runs/rankless-night.md)). Not built: the fixed-noise ELBO, seeded sampling and the
 2,048-molecule validation (`validation.molecules` is still 512); they are in the
-[backlog](../../backlog/untried-ideas.md#validation).
+[backlog](../../backlog/closed-ideas.md#dropped-2026-12-03-upstream-model-training).
 
 Study of 2026-11-06 from the generation, loss and benchmark code, the `metrics.csv` files of the 21 five-epoch
 fine-tunes since `pretrained5mrewire-e5`, the 485-row benchmark parquets in `outputs/benchmark/rows/` and the

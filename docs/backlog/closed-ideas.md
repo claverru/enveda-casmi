@@ -4,6 +4,21 @@ Backlog ideas that were built, measured or dropped, with the result or the reaso
 Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 2026-11-03 is in
 `outputs/doc-snapshots/untried-ideas-2026-11-03.md`.
 
+## Dropped 2026-12-03: upstream model training
+
+The user dropped every untried idea that trains an upstream model (encoder, MIST, decoder, joint, GLACIER, formula
+head) to spend the slots left before the 2026-12-07 merger deadline on the ranker and the kernel. Full text and
+evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
+- Decoder training: kNN memory refresh at each joint epoch; a third decoder pretraining pass; the joint fine-tune with
+  the encoder's fingerprint at full weight; cross-fitted MIST, the bit-noise joint and the rejection audit's de novo
+  items on merged-64; decoder input and loss simplification; isomer spectrum margin; charged structures; DualLGD or
+  DiffMS decoders.
+- Encoder and representation: encoder fingerprint losses; distillation as encoder pretraining; encoder ensembling;
+  curation and more spectra; the ring-system head; the ranker inside the joint fine-tune.
+- Formula: the autoregressive formula head.
+- Validation that needs retrained upstream models: natural-product retrieval from 5-fold joint models, a scaffold
+  split, the MassSpecGym MCES benchmark, the fixed-noise ELBO screen.
+
 ## Retrieval and ranking
 
 - **ICEBERG as isomer evidence beside GLACIER, and distilling it into GLACIER** (closed 2026-12-03). On S93's
