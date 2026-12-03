@@ -32,6 +32,9 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
      `josepedrosolano/casmi26-v66ag` .517). First check: recall@25/@50 on the 329 missing fold-0 class-3 COCONUT
      truths, current against full-pool. The decoder's analogue start (under [Sampling and
      inference](#sampling-and-inference)) could refine rule edits it cannot reach.
+   - Second follow-up: wider derivative settings (`DERIV_MIN_COS` .55 → .45, `DERIV_MAX_PARENTS` 40 → 100,
+     `DERIV_TOP_K` 20 → 35); 40-64% of out-of-distribution molecules get no derivative today. Training and kernel
+     must use the same settings, so this is a retrain, not a kernel switch.
 2. **Natural-product recall before the ranker.** `preranker.json` cuts 85.8M PubChem and COCONUT structures to 100
    with a linear formula using unsigned ppm error and no natural-product priors, blind to timsTOF's about −1.5 ppm
    shift (median `|ppm|` 2.02 on `enveda-180` against 0.19 on MassBank). Change: a pre-ranker with signed ppm error and
@@ -69,12 +72,13 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
      at ≥ .95 on the ranker gave ±.000 (sub 74 against 69). S93's reads: .6219 → .5991 at ≥ .90, .6210 at ≥ .98.
    - Deeper pool lists: depths 150 / 250 / 500 gave −.001 / −.003 / ±.000 (subs 45 / 43 / 44) on S41's ranker, which
      trained on hard lists of about 64 candidates; S93 trains on whole lists, so its answer may differ. Packs are built
-     at depth 100, so candidates 101 onwards stay unseen in training. Cost is mostly GLACIER pairs; S93 scored in 256
-     of 540 minutes, so profile depth 200 first.
+     at depth 100, so candidates 101 onwards stay unseen in training: train at the depth the kernel uses (packs and
+     GLACIER pairs at depth 200), riding on the next retrain. S94 scored in 213 of 540 minutes; profile depth 200 first.
    - Explicit same-formula pool union (the top predicted formula's `FormulaPool` members): +.001 on the stack
      (sub 11), never split from depth on the ranker.
    - Own collision energy for the predicted peaks: +.001 on the stack (sub 36); the wide tokens add 60 eV, exact own
-     energy is not covered.
+     energy is not covered. Low value for the board: `enveda-180` is 100% at 20/40/60 eV and `enveda-np-examples` 76%
+     within ±5 eV of them (12% at 80 eV).
    - Test-set networking after the five-unit merge instead of inside each unit, and the merge's RRF form (k, 1/rank
      against 1/(1+rank)): untested; networking itself was +.001 (sub 64) and ±.000 later.
    - ICEBERG, as a strictly same-formula, low-weight top-25 step (public `exp355` +.003). Local reads never showed
@@ -96,9 +100,11 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
    - **Across units:** the merge is 1/(k + rank) with k = 1, and k acts as the temperature (smaller k weighs the top
      ranks more). The board already favoured the sharper merge: rank fusion .411 against the probability merge's .399
      (subs 88 and 87).
+   - **Next after S95-S97 (A: five-ranker mean, B: T 0.5 within units, C: one T 0.5 softmax average over 25):** if the
+     probability merge wins, T 0.35 and 0.7 around it; if rank fusion wins, k 0 and 0.5.
    - **Also to try, inside the members:** one scalar on the attention logits (`crossencoder/model.py` `attend`, the
      `scale` of `scaled_dot_product_attention`), on the cross-attention to the query spectrum, on the reader across
-     candidates, or on all.
+     candidates, or on all; τ about 0.75-0.85 on the 25-member ensemble first.
    - Evidence from the knee-abnormality competition (`../knee-abnormality`,
      `docs/validation/results/pooling-and-attention/2026-10-22-attention-temperature.md`): on unseen data AUC fitted
      a(τ) − v(τ)/N. Sharpening adds per-model variance that averaging removes. Single models gained from sharpening
@@ -107,6 +113,28 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
      explained locally.
    - Board only: every inner-fold ranker trained on the other folds' packs, so no local read of the ensemble is
      leak-free. Local reads only check for breakage.
+
+7. **Merged unique-peak GLACIER tokens (2026-12-03).** GLACIER's weights look capped (`glacier-fold0-sqrt` tied
+   `glacier-fold0-fixed` on strict out-of-distribution .5880 against .5882; [GLACIER sqrt](closed-ideas.md#retrieval-and-ranking)),
+   but the ranker's use of them is not. S94's tokens, the 16 strongest peaks at each of 20, 40 and 60 eV, repeat the
+   same m/z across energies: on fold 0's `predicted-wide` (5,000-50,000 rows) they cover a median of 28 unique peaks of
+   the store's 140, 55.3% of the merged sqrt mass (top 16 alone: 46.6% at 40 eV, 44.2% at 60 eV). Merging the three
+   energies by m/z (0.01 Da) into the 48 strongest unique peaks, each token carrying its three heights
+   (sqrt(h20), sqrt(h40), sqrt(h60)), gives 48 unique peaks and 72.4% of the mass at the same token count and speed
+   (64 tokens: 80.9%). Replaces S94's tokens; built from the `predicted-wide` stores on disk, no GLACIER rerun; the
+   kernel builds tokens the same way. Single change against the incumbent ranker recipe.
+8. **Wide match with linear power and energy bands (2026-12-03).** `crossencoder/wide_match.py` computes its
+   statistics at power 0.5 only, which flattens the spectral entropy (H 4.58; entropy weighting never active), and
+   matches each of 20/40/60 eV against the energy-merged query peaks (`match_mz`, `match_height`), not against the
+   query's low/mid/high-energy bands already stored per set (`match_band_mz.npy`, `match_band_height.npy`). Add
+   power-1 statistics and band-aligned matching (each predicted energy against its band). An addition, so tested
+   after item 7 and on its own.
+9. **Bank inflation on undocumented COCONUT queries (2026-12-03).** Since S93's `--drop-class1-libraries`, the
+   world-0 share among COCONUT training queries rose .311 → .399, and on world-1 undocumented COCONUT queries the
+   ranker's rank-1 pick comes from the bank in .230 of lists; MRR there .536 in S94 against .605 in S92. Prior-only MRR
+   also rose (world-1 documented .290 → .344, undocumented COCONUT .183 → .233) with 47% more training steps (21,786
+   against 14,845), without raising the prior's share on normal queries. Fix in what the model sees, not in class mix
+   or loss weights. After the merger deadline unless time remains.
 
 ## Retrieval
 
@@ -126,7 +154,8 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
   about 0.96× the current ICEBERG pairs, about 15 h [est.], because ICEBERG builds one tree per energy. A 60 eV pair for
   molecules with a spectrum at 50 eV or more adds 0.32×, about 5 h. GLACIER at exact energy costs under an hour. The
   stores key pairs by structure and condition class, so the energy has to join the key, and the kernel needs the same
-  rule. The wide store (S93's `--wide-match`) already adds GLACIER at 60 eV; exact own energy remains.
+  rule. The wide store (S93's `--wide-match`) already adds GLACIER at 60 eV; exact own energy remains. Low value for the
+  board: `enveda-180` is 100% at 20/40/60 eV and `enveda-np-examples` 76% within ±5 eV of them.
 - **Ring-system head read on its own, bias at the label prior.** The topology oracle says a perfect ring-system
   predictor lifts the 1,925 held-out class-2 lists from MRR .569 to .734. The overnight multitask (2026-11-18) left
   the ring head underfit: zero-bias start, recall@1 .25. It also cost bits (`[M+H]+` isomer RR .758 → .745). First
