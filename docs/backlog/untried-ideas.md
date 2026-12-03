@@ -77,9 +77,12 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
      energy is not covered.
    - Test-set networking after the five-unit merge instead of inside each unit, and the merge's RRF form (k, 1/rank
      against 1/(1+rank)): untested; networking itself was +.001 (sub 64) and ±.000 later.
-   - ICEBERG, only as a strictly same-formula, low-weight top-25 step (public `exp355` +.003): the four ranker ports
-     lost and today's isomer checks found no signal beyond GLACIER ([closed](closed-ideas.md#retrieval-and-ranking)),
-     so lowest.
+   - ICEBERG, as a strictly same-formula, low-weight top-25 step (public `exp355` +.003). Local reads never showed
+     much: about +.015 [M+H]+ isomer RR within 1-2 SE for the blend
+     ([ICEBERG](../research/encoder/forward-models/iceberg.md)), and no isomer signal beyond GLACIER in the 2026-12-03
+     checks, yet it gained +.011 and +.007 on the stack's board (subs 29, 33). The four ranker ports lost on the board
+     (subs 48, 49, 54, 55: −.013 to −.022), but none was this narrow form
+     ([closed](closed-ideas.md#retrieval-and-ranking)).
    Fold-ranker averaging per unit (S89 +.010) is already planned with the inner-fold rankers
    ([ranker queue](../ongoing/ranker-queue.md)).
 
