@@ -110,6 +110,15 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
 
 ## Retrieval
 
+- **GLACIER predictions in fp32 (found 2026-12-03).** GLACIER runs under bf16 autocast, and some pairs are not
+  reproducible between computations. Fold 0's wide store (local 3090) disagrees with its narrow store on the shared
+  20/40 eV peaks by more than 0.05 for 7.1% of 20,000 sampled pairs (fold 4: 5.9%), against 2.2-2.6% on folds 1-3
+  (Vast, median difference 0). Recomputing 200 of fold 0's disagreeing pairs with the same checkpoint and code matched
+  neither copy (median worst-peak difference .29 against the narrow cache, .36 against the wide), and 100 agreeing
+  pairs moved by a median .006. So every training cache and every kernel run draws its own noise on a few percent of
+  pairs; the kernel's Kaggle GPU adds another. Not yet known: how much is batch-neighbour dependence and how much is
+  the hardware. First check: the same pairs at batch 1 and 128, then fp32 cost; fp32 in both the caches and the
+  kernel removes the mismatch.
 - **Own collision energy for the ranker's predicted peaks (held for later by the user, 2026-11-22).** Submission 36
   gained +.001 on the stack by predicting GLACIER and ICEBERG at each spectrum's own mean energy, rounded to 1 eV, in
   place of the nearer of 20 and 40 eV. On the fold-0 hold-out, 14% of spectra have no energy and 40% sit at 20 or 40 eV.
