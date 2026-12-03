@@ -3,7 +3,7 @@
 **Status, 2026-11-11.** TIMS-Bench's library parquet read on 2026-11-11. Sources surveyed and checked against our training data on 2026-11-06. The GNPS ion-mobility
 spectra already in `train.parquet` were re-flagged as timsTOF ([timsTOF flag fix](../validation/runs/bit-pretraining.md));
 GeMS-A became the stage-1 encoder pretraining corpus ([run log](../validation/runs/encoder-pretraining.md)); the
-Multiplex Synthesis Library is an untried bank-reference idea in the [backlog](../backlog/untried-ideas.md#retrieval).
+Multiplex Synthesis Library is in the kernel bank as part of `bank-extra-v2` ([closed ideas](../backlog/closed-ideas.md#retrieval-and-ranking)).
 Nothing else here has been added to training.
 
 Survey from byte-range peeks (a few kB) at GNPS MGF headers and the ReDU metadata dump; counts marked "est." come

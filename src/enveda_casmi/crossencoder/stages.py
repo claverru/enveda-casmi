@@ -274,6 +274,7 @@ class Encode(Packed):
                     first.owners,
                     first.masses,
                     structures,
+                    molecules["metric_key"].to_list(),
                     lost is not None,
                 )
             found.write_parquet(folder / spectral_file(world))

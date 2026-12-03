@@ -8,9 +8,8 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import torch
-from rdkit import Chem
 
-from enveda_casmi.chemistry import canonical_molecule, molecule_from_graph, molecule_key
+from enveda_casmi.chemistry import graph_names_of
 from enveda_casmi.data.dataset import (
     ATOM_COUNTS,
     BIT_GAPS,
@@ -30,7 +29,7 @@ STRUCTURE_CHUNK = 2_000_000
 CANDIDATE_CHUNK = 32_768
 MOLECULE_BATCH = 64
 GRAPH_CHUNK = 1024
-DECODE_WORKERS = max(1, (os.cpu_count() or 1) - 2)
+DECODE_WORKERS = max(1, min(8, (os.cpu_count() or 1) - 2))
 DECODING = {}
 EPSILON = 1e-6
 MISSING_CID = 9.5
@@ -372,19 +371,19 @@ class PoolIndex:
         return found
 
 
-def decoded_chunk(ids: np.ndarray) -> list[tuple[str | None, str | None]]:
-    tensors = DECODING["graphs"].tensors(ids)
-    found = []
-    for atoms, mask, bonds in zip(
-        tensors["atoms"].numpy(),
+def graph_arrays(
+    graphs: CompactGraphs, ids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    tensors = graphs.tensors(ids)
+    return (
+        tensors["atoms"].numpy().astype(np.int16),
         tensors["atom_mask"].numpy(),
-        tensors["bonds"].numpy(),
-        strict=True,
-    ):
-        molecule = molecule_from_graph(atoms[mask], bonds[mask][:, mask])
-        smiles = None if molecule is None else Chem.MolToSmiles(molecule)
-        found.append((smiles, candidate_key(smiles)))
-    return found
+        tensors["bonds"].numpy().astype(np.int16),
+    )
+
+
+def decoded_chunk(ids: np.ndarray) -> list[tuple[str | None, str | None]]:
+    return graph_names_of(graph_arrays(DECODING["graphs"], ids))
 
 
 def graph_names(graphs: CompactGraphs, ids: np.ndarray) -> list[tuple]:
@@ -393,20 +392,25 @@ def graph_names(graphs: CompactGraphs, ids: np.ndarray) -> list[tuple]:
         unique[start : start + GRAPH_CHUNK]
         for start in range(0, len(unique), GRAPH_CHUNK)
     ]
-    DECODING["graphs"] = graphs
-    if len(chunks) > 1 and DECODE_WORKERS > 1:
-        with multiprocessing.get_context("fork").Pool(DECODE_WORKERS) as pool:
-            parts = pool.map(decoded_chunk, chunks)
+    workers = min(DECODE_WORKERS, len(chunks))
+    if workers > 1:
+        parts = []
+        with multiprocessing.get_context("spawn").Pool(workers) as pool:
+            for start in range(0, len(chunks), 2 * workers):
+                parts.extend(
+                    pool.map(
+                        graph_names_of,
+                        [
+                            graph_arrays(graphs, chunk)
+                            for chunk in chunks[start : start + 2 * workers]
+                        ],
+                    )
+                )
     else:
-        parts = [decoded_chunk(chunk) for chunk in chunks]
+        parts = [graph_names_of(graph_arrays(graphs, chunk)) for chunk in chunks]
     names = [item for part in parts for item in part]
     return [names[index] for index in inverse]
 
 
 def graph_smiles(graphs: CompactGraphs, ids: np.ndarray) -> list[str | None]:
     return [smiles for smiles, _ in graph_names(graphs, ids)]
-
-
-def candidate_key(smiles: str | None) -> str | None:
-    molecule = None if smiles is None else canonical_molecule(smiles)
-    return None if molecule is None else molecule_key(molecule)

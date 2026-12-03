@@ -4,197 +4,64 @@ Ideas not yet run, with the evidence behind each. Built, measured or dropped ide
 [Closed ideas](closed-ideas.md); active work is in [Ongoing work](../ongoing/INDEX.md). Board values are public
 leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../research/evaluation/board-like-metric.md).
 
-## Top priority: GLACIER and ranker training fixes (2026-12-02)
+## Top priority: class-3 recall and natural-product ranking (2026-12-03)
 
-Both come from agent reads checked against the code; the measurements are local, none has reached the board. Both can
-run locally the same day: the ranker change needs no rebuild (about 40 min training plus 15 min scoring on the 3090),
-GLACIER fold 0 about 3 h (1.4 h training, store about 1.5-2 h), folds 1-4 about 12 h more.
+**Where the gap sits (S93 `clean-full-blind` reads, inner fold 0 of the five packs).** Truth listed / in the top 25 /
+MRR@25: class 1 .994 / .991 / ≈.81, class 2 .970 / .966 / ≈.76, class 3 .586 / .586 / ≈.43. Once listed, the truth is
+almost always in the top 25, so the loss is retrieval (class 3) and reordering the top 25 (all classes); weighted by
+the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public board has about 130 molecules
+(`ishankarnick` .512 notebook: rank 1 alone .464, ranks 1-2 .500, all 25 .509), so one molecule moves it by about
+.004-.008 ([fundamental-ideas read](../research/public-notebooks.md#fundamental-ideas-for-our-setup-2026-12-02)).
 
-1. **GLACIER: sqrt targets, a separate enveda-180 instrument token, a bigger peak budget with 60 eV**
-   ([diagnosis](../research/encoder/forward-models/assessment.md#natural-product-bottleneck-and-what-could-fix-it-2026-12-02)).
-   - Evidence: GLACIER trains on linear max-normalized intensities with plain cosine (`glacier/training.py`
-     `cosine_loss`), while the released ms-pred GLACIER uses sqrt intensities (`ms_pred/common/misc_utils.py:2210`).
-     The base peak dominates, and the minor fragments that separate isomers barely count. On ranker-wrong fold-0
-     COCONUT, taking sqrt of 100 predicted peaks raised GLACIER's truth-over-best-rival preference from 61.5% to
-     73.1% (n=52), but only 47.2% to 48.3% at 16 peaks (n=176, another subset). It cost enveda-180 57.7% to 53.8%.
-   - The store keeps 16 peaks at 20 and 40 eV only (`crossencoder/store.py:38`, 32 per pair on disk). Peaks 17-100
-     carry 32-41% of the matched intensity on glycosides and molecules of 600 Da or more. 30-39% of test and bench
-     spectra are at 60 eV; on bench-multims2 60 eV spectra, scoring at the spectrum's own energy lifts entropy
-     similarity .327 to .447.
-   - 85% of the QTOF training rows are enveda-180 (`glacier-fold0-fixed/data.json`). Scoring real timsTOF
-     natural products (reframe-timstof, n=89) as Orbitrap raised entropy .507 to .548.
-   - Every earlier GLACIER fine-tune kept linear cosine, hard bins and the shared QTOF token.
-   - Cost: five fold trainings plus five store rebuilds, then a ranker retrain. The wider store widens the ranker's
-     input, so extra peaks could go to pass 2 (top 40) only.
-   - First check: fold 0 on GLACIER's own reads (OOD strict, reframe timsTOF, inner-fold-0 COCONUT preference) before
-     folds 1-4.
-   - Built 2026-12-02 and reverted after the no-go (never committed): sqrt targets in `cosine_loss`, and a
-     training-only enveda-180 token (5th one-hot column started as QTOF's; step-0 parity with the released model exact). `read_glacier_ood` takes `--peaks`, `--energies` and
-     `--power`. Launch script `outputs/training/logs/glacier-fold0-sqrt.sh`.
-   - Baseline reads of `glacier-fold0-fixed` (`forward-models/reads-sqrt-gate`), glacier score / strict / reframe
-     timsTOF / ext NP / e180 timsTOF ↑: 16 peaks at 20, 40 eV .586 / .566 / .577 / .592 / .596; 100 peaks at 20, 40,
-     60 eV .599 / .580 / .589 / .606 / .609; the same with post-hoc sqrt .604 / .588 / .599 / .615 / .593; released
-     GLACIER at 100 peaks .539 / .530 / .574 / .546 / .448. The retrain has to beat the post-hoc sqrt row (strict
-     .588) at 100 peaks without losing e180; otherwise only the wider stores are worth building.
-   - Fold 0 retrained 2026-12-02: strict .588 (a tie), e180 .617, ext NP .589 against .615; own diagnostic
-     shows no gain over the old model read in sqrt space and no QTOF fix ([result](../ongoing/glacier-sqrt.md#fold-0-result)).
-     No-go for the retrain; the wider store on the current fold GLACIERs remains.
-   - Store scale: the ranker takes the square root of stored predicted heights (`crossencoder/model.py`, as for raw
-     query heights), so a sqrt-trained GLACIER's raw outputs would reach it as intensity^0.25. Square them back
-     before storing unless a read says otherwise; the launch script also reads the new model squared (`--power 2`).
-   - The in-training reads (`finetune_glacier.py` `Reads`) still score 16 peaks at 20 and 40 eV; harmless for the
-     fixed 1-pass fold-0 run, but a cooldown pick or early stop would use that budget. A soft-bin or entropy loss and a hard-isomer contrastive stage come after, if this clears.
-2. **Ranker: the full list in pass 1, the live top 40 in pass 2, and a clean class-1 pool**
-   ([training-process read](../research/encoder/one-model-ranker-design.md#training-process-refinements-2026-12-02)).
-   - Evidence: training lists are hard lists (`crossencoder/batches.py` `hard_rows`): the truth, spectral and de novo
-     candidates, the bit-match top 31, then a random fill to 64. About 70% of class-2 lists get no fill, so the ~65
-     tail candidates appear about 3.3% of the time while a tail truth always does. That makes a tail candidate about
-     13× likelier to be the truth than in the full list, and it hides 93% of tail decoys ranked high by
-     fingerprint and 47% of same-formula COCONUT isomers. At inference the full list (median ~145) goes through: 38%
-     of pass 2's top 40 on COCONUT come from that tail, and 14-18% of wrong COCONUT picks too.
-   - Matched draws (`MATCHED_SHARE` 0.3) shrink COCONUT lists to a median of 10-14.
-   - Class 1: the unconditional same-adduct filter (`store.py` `trainable`) drops 46% of non-copy class-1 lists;
-     with structure balance, exact copies make up 50% of class-1 draws. Keeping enveda-180 only in class 1 (the clean
-     setup) makes a timsTOF query read as class 1 (52% vs 13%).
-   - Change: drop `hard_rows` and matched draws for two-stage training; pass 1 (no GLACIER, 2 tokens a candidate)
-     ranks the full list, pass 2 takes its live top 40. In class 1, gate same-adduct, drop exact copies and
-     enveda-180. Measured as 4-8% more tokens per batch; no cache rebuild.
-   - Differs from `whole-lists-e4` (.430 local, never submitted), which ran one pass with GLACIER on every
-     candidate.
-   - Mixed K (`--train-tops`) did not lift COCONUT (`clean-ts-kmix`, [ranker queue](../ongoing/ranker-queue.md)),
-     consistent with the hard lists being the cause rather than K.
-   - Next after it: put the MassSpecGym-train natural products back into classes 2 and 3 with pass 1's loss only
-     (about 10.7k more COCONUT structures; fold-0 candidate rebuild about 1.8 h).
-   - **Settle after items 3-5:** this item's class-1 pool changes overlap item 4's instrument fix, and it was written
-     for two-stage training, which item 6 parks.
-3. **Board test: S90 with the ranker's instrument flipped QTOF→Orbitrap at inference** (sent to the Submission
-   session 2026-12-02, user-approved).
-   - Evidence (S86-S91 forensic read): `--dropped-libraries enveda-180` drops enveda-180 from classes 2 and 3 only
-     (`train_crossencoder.py`), so with structure balance a timsTOF query reads as class 1. On timsTOF the sampled
-     class-1/2/3 shares are .524/.325/.152 against R_0-R_4's .053/.481/.466.
-   - The test is all timsTOF, encoded as QTOF.
-   - Flipping only the ranker's instrument token in S90's checkpoint lifts local reads: reframe-timstof undocumented
-     .662 to .711, reframe-timstof all .861 to .889, e180-replay class 2 .185 to .196 (bank share at rank 1 15.5% to
-     12.4%).
-   - GLACIER keeps the real instrument. No training needed.
-4. **Ranker without an instrument input, plus `--wide-match`, one pass** (clean recipe otherwise).
-   - Remove the instrument from the ranker's condition vector and from the peak tokens' instrument embedding, with its
-     proxies (energy summary, spectrum count, timsTOF share): `--blind-instrument`, first run `clean-blind` without
-     wide-match ([ranker queue](../ongoing/ranker-queue.md)). GLACIER stays instrument-conditioned. This changes what the model sees rather than filtering data; dropping enveda-180
-     from class 1 too would remove the only timsTOF class-1 data, and data filters have lost on the board.
-   - Add the wide match statistics ([wide store and statistics](../ongoing/glacier-sqrt.md#wide-match-statistics-2026-12-02-written-tables-building)).
-   - Gate before submitting, from the forensic read: reframe-timstof undocumented above .711, multims2-unseen above
-     .136, e180-replay class-2 bank share at rank 1 below 8%, and a QTOF→Orbitrap flip delta near zero.
-   - About 40 min a run, no cache rebuild beyond the wide-match tables.
-5. **Average the planned fold rankers per unit before the five-unit RRF** (S89's lift: .411 to .421 over S88), on
-   item 4's recipe.
-6. **Two-stage stays parked:** S91 (`clean-ts-k40`) lost .044 against S90 (.373 vs .417).
-   - Pass 1 has no GLACIER and cuts to 40 from a median of ~145 candidates while training saw hard lists of about 64.
-     On e180-replay class 2 the truth's top-40 coverage fell 92.4% to 88.9%, and bank decoys in the top 40 rose
-     12.5% to 26.9%.
-   - Revisit only after items 3-4, with whole lists in pass 1 (item 2); `--wide-match` gives pass 1 a GLACIER
-     signal.
-   - The read that a one-pass run of the two-stage checkpoint is also bad does not prove shared-weight poisoning:
-     that mode was never trained.
-
-## High priority: fundamental changes from the public notebooks (2026-12-02)
-
-From the [fundamental-ideas read](../research/public-notebooks.md#fundamental-ideas-for-our-setup-2026-12-02) (agent,
-numbers spot-checked against the notebooks). The public board has about 130 molecules (`ishankarnick` .512 notebook:
-rank 1 alone scored .464, ranks 1-2 .500, all 25 .509), so one molecule moves it by roughly .004-.008.
-
-1. **Train the ranker on cross-instrument natural-product matches.** `yuna5577`'s leak-free benchmark: timsTOF
-   natural products matched against libraries from other instruments get the answer first 86.8% of the time (97.3% on
-   enveda-180 queries), and with the answer removed from the library the match rule still promotes a wrong structure
-   for 32% (4% on enveda-180). In our five fold packs (320,796 lists) the board's case, a timsTOF natural-product query
-   against references from other instruments, is rare: enveda-180 lists are all timsTOF, but only 4.6% of the other
-   141,103 have mostly timsTOF spectra; 7.8% of lists are exact copies. So the ranker learns how much to trust a match
-   mostly from enveda-180, where a strong match nearly always means the truth. Change: weight or build class-1 training
-   lists towards timsTOF natural-product queries with only other-instrument references (hide the truth's
-   same-instrument references), and average library similarity over all query
-   spectra (zero for unmatched ones) instead of the best. Keep enveda-180 out of classes 2 and 3 (the
-   [clean ranker](../ongoing/ranker-queue.md)). First check: a cross-instrument class-1 read slice on inner fold 0,
-   then one retrain on the five packs.
-   **Reference check (2026-12-02, CPU).** Of the 166,326 class-1 lists in the five packs, 53% are enveda-180 and 97%
-   of those have no reference outside enveda-180 (truth match median .54). COCONUT lists (47,791) almost never have a
-   timsTOF query (1.2%); 83% see only other-instrument references, with the truth matching at median .96. The
-   board's case, a timsTOF query with only other-instrument references, is 2,948 lists (1.8%), and only 716 of them
-   are natural products (`gnps` 540, `enveda-np-examples` 176). References here are spectra of the same structure in
-   other libraries, which approximates what each fold's bank holds. So reweighting alone cannot teach the board's
-   case; it needs more timsTOF natural-product queries (script
-   `outputs/training/logs/class1_reference_check.py`).
-   **Class-2 natural-product breakdown (2026-12-02, clean ranker, inner fold 0 of the five packs,
-   `outputs/training/logs/class2_np_breakdown.py`).** Undocumented novel COCONUT class-2 lists (n = 343, so about
-   ±.03): truth at rank 1 in 52%, ranks 2-5 in 19%, ranks 6-25 in 12.5%, below 25 in 5%, not listed in 11%. The
-   loss is mostly ranking. When the truth is not first, the winner has the truth's formula in 90% of lists but is
-   structurally far from it (Tanimoto median .30, only 6% at .7 or more); 31% of winners come from the library
-   spectral list and 24% from de novo. On enveda-180 the winners are close isomers (Tanimoto .62, same formula 99.7%,
-   84% from de novo). So on natural products the ranker cannot tell distant same-formula isomers apart, and library
-   matches sometimes push a wrong isomer to the top.
-   **GLACIER on those isomers (2026-12-02, `outputs/training/logs/class2_glacier_check.py`).** Matched-peak cosine
-   (0.01 Da) between the query and GLACIER's predicted spectrum, averaged over the query's conditions, truth against
-   the rival (the winner when the ranker is wrong, rank 2 when it is right). On natural products GLACIER fits poorly
-   and cannot separate them: where the ranker is wrong it prefers the truth in 48% of lists (n = 126), with fits of
-   .30 against .29; where the ranker is right, 59% (n = 179, .44 against .35). On enveda-180 the fits are about .62
-   and GLACIER prefers the truth in 57-64%. So for natural-product isomers the forward model, not the ranker, is the
-   bottleneck: a better natural-product forward model is the lever (the ICEBERG-distilled GLACIER idea under
-   [Retrieval](#retrieval); the public `exp355` ICEBERG + GLACIER isomer step gave +.003).
-2. **A full-pool derivative and analogue channel with parent-spectrum evidence, replacing `derivatives.py`.** Public
-   gains: the virtual natural-product pool +.004 to +.008 (`ishankarnick` .509), parent spectra +.001 to +.002, the
-   analogue channel +.005 (`josepedrosolano/casmi26-v66ag`, .517). Ours searches 40 fingerprint-cosine parents with no
-   plausibility prior. Extends lever 3 below (1-step derivatives, recall gate passed) with a learned plausibility prior
-   and parent-spectrum similarity as ranker inputs, not overrides. First check: recall@25/@50 on the 329 missing
-   fold-0 class-3 COCONUT truths, current against full-pool.
-3. **Natural-product recall before the ranker.** `preranker.json` cuts 85.8M PubChem and COCONUT structures to 100
+1. **Derivative candidates built into the training packs.** S93's recipe with the kernel's derivative channel
+   (`DERIV_TOP_K` 20 a list, `DERIV_MIN_COS` .55, `DERIV_MAX_PARENTS` 40) added to the five packs' candidates, not
+   replacing de novo (dropping de novo cost −.017, sub 83), as one change against S93.
+   - Class-3 retrieval by channel: every listed class-3 truth comes from de novo, .587 of non-COCONUT molecules
+     (n = 51,965) but only .055 of COCONUT ones (n = 12,637). The packs hold no derivative candidates (pack 1 class 3:
+     0 rows with `deriv_rank` ≥ 0 against 991,194 de novo rows), so S93-era rankers meet derivatives only zero-shot in
+     the kernel, where they gave +.006 (sub 65). Training with derivatives reached the board only in sub 60 (.426),
+     together with library match, energy bands, match statistics and GLACIER v14, so it was never isolated.
+   - Recall gate (2026-11-25, `fold0-priors-e4`): 41.6% of missing class-3 novel COCONUT truths are strict 1-step
+     biosynthetic derivatives (±Me, ±OH, ±O, ±Ac, ±sugar, ±H2) of a COCONUT, LOTUS or training structure (listed
+     recall upper bound 16.7% → 51.4%). Public: the 47.7M 1-step virtual natural-product pool (`casmi26-vt0`) gave
+     +.004 to +.008 paired, Engine-1 analogue derivation +.002 ([public top
+     notebooks](../research/review/2026-11-24-public-top-notebooks.md)).
+   - Follow-up if it lifts the board: a full-pool derivative index with a leave-one-out plausibility prior and
+     parent-spectrum similarity as ranker inputs, replacing `derivatives.py`, which searches 40 fingerprint-cosine
+     parents with no prior (public parent spectra +.001 to +.002, analogue channel +.005 in
+     `josepedrosolano/casmi26-v66ag` .517). First check: recall@25/@50 on the 329 missing fold-0 class-3 COCONUT
+     truths, current against full-pool. The decoder's analogue start (under [Sampling and
+     inference](#sampling-and-inference)) could refine rule edits it cannot reach.
+2. **Natural-product recall before the ranker.** `preranker.json` cuts 85.8M PubChem and COCONUT structures to 100
    with a linear formula using unsigned ppm error and no natural-product priors, blind to timsTOF's about −1.5 ppm
-   shift. Change: a pre-ranker with signed ppm error and COCONUT, LOTUS and NPAtlas membership (overlaps lever 4 below,
-   which targets the ranker's priors rather than recall). First check: truth recall in the top 100 on masked class-2
-   `enveda-np-examples`, current against the new pre-ranker.
-
-## High priority: one-model ranker gap-closing queue (2026-11-25)
-
-Ordered levers adapted from the top public notebooks (real board ceiling .509 vs our best ranker submission 53 at .449; [public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)) to our one-model deep ranker. None requires retraining the joint model, encoder, decoder, MIST, or GLACIER; all sit downstream of the joint pack and retrain only the ranker (~25 min).
-
-| # | Lever | Est. board ↑ | Component(s) affected | Retrain / new store needed |
-|---|---|---:|---|---|
-| 1 | Direct raw peak-to-peak library matching (`train + ExtLib`) — **validated on fold 0 (2026-11-25): `+1.5 ± 0.2` unbiased, `+0.9 ± 0.4` truly clean vs sub 53; pending board** | +.020 to +.035 | `crossencoder/` (`library_match.py`, `model.py`), `predict_ranker.py`, Kaggle `bank_peaks` | Done on `fold0` (`fold0-libmatch-cool-e3-0.5`; [ranker queue](../ongoing/ranker-queue.md)); remaining: visible replay + Kaggle `bank_peaks` upload. |
-| 2 | Cross-mass library analogue propagation (±200 Da) — **validated on fold 0 (2026-11-25): `+0.4 ± 0.1` over `libmatch`, `+1.9 ± 0.2` over baseline, `+1.6 ± 0.5` truly clean vs sub 53** | +.010 to +.025 | `crossencoder/analogue_match.py`, `build_crossencoder_caches.py`, `predict_ranker.py` (reuses `bank_peaks/`, zero new Kaggle datasets) | Done on `fold0` (`fold0-libmatch-anamatch-constant/checkpoints/epoch-6.ckpt`; [ranker queue](../ongoing/ranker-queue.md)); ready for board or Wave B. |
-| 3 | 1-step biosynthetic derivatives (`Virtual NPs` / `P5 Tail`) as a 4th candidate channel — **CPU recall gate PASSED (2026-11-25): 41.6% strict 1-step recall on missing class-3 novel COCONUT truths (`16.7% → 51.4%` upper bound)** | +.006 to +.020 | Candidate generation (`Candidates` + derivative store/generator), `predict_ranker.py`, shared GLACIER store (`predict_missing`) | Gate passed; next: derivative store + rebuild `candidates` + incremental GLACIER + Wave B ranker fit (~25 min). No joint or de novo rebuild. |
-| 4 | Natural-product source priors (`NPX`, LOTUS, NPAtlas, `enveda-180`) + NP-aligned training / decoupled prior head (+ signed −1.5 ppm mass error) | +.005 to +.015 | `crossencoder/priors.py` (sidecar prior table + LightGBM `NPX`), `training.py` (NP reweighting or decoupled prior head), `predict_ranker.py`, Kaggle priors dataset | Ranker retrain (~25 min) + rebuild `priors/` (~30–60 min CPU) + update Kaggle `casmi-ranker-priors` dataset. *(Only needs `candidates`/de novo/incremental GLACIER if un-banning `massspecgym_train` NPs from class 2/3.)* |
-| 5 | Two-pass transductive test-set neighbour network (`Omni-Adduct N-1c`) | ≤ +.005 | `crossencoder/` (`batches.py`, `model.py` analogue/network inputs), `predict_ranker.py` (two-pass inference loop over `test.parquet`) | Ranker retrain (~25 min) + within-fold spectral graph & Pass-1 OOF cache on `fold0` (~15–30 min). No new Kaggle reference store (computed live on `test.parquet`). |
-
-1. **Direct raw peak-to-peak library matching (`train + ExtLib`) inside the ranker — stop demoting exact library matches (2026-11-22 → 2026-11-25).** Submission 41 (`fold0-full-e4`, public .442) scored visible .822 against .957 for sub 31 (76 of 238 visible exact hits at ranks 2-5); submission 53 (`fold0-priors-e4`, public .449) is still .830 against the stack's .998. On fold 0 (`fold0-priors-e4`), exact copies score rank-1 .704 / MRR .823 against the base's .950 (timsTOF −20.5); on the 305 lost exact copies, 99.7% had `spectral_rank == 0` (median `spectral_score` .962) yet lost to a non-bank candidate 94.4% of the time. Simultaneously, on clean class-2 COCONUT losses (`54 / 437`), 59.3% are beaten by a labelled `bank` decoy from the spectral list, and `--bank-extra` through encoder cosine gave +.000 (sub 52) while public `ExtLib` raw-peak matching gives +.007. Earlier attempts: `own-timstof-reference-e4` on tier A (.978 against .453 on those lists, losses elsewhere), and `--reference-peaks` (lifted fold-0 exact copies .849 → .906, but failed on visible in sub 47: .809, .910 when truths' blocks were blanked; [fold-0 fits](../validation/runs/one-model-ranker/fold0-arms.md#first-fold-0-fits-queued-2026-11-22), [lookup arms](../validation/runs/one-model-ranker/lookup-arms.md), [fold-0 kernel](../validation/runs/one-model-ranker/fold0-kernel.md#reference-peaks-in-the-kernels-class-2-world-2026-11-23-0905)). Root cause in `references.py` / `batches.py`: `--reference-peaks` overwrote GLACIER's 32 peaks with 16 peaks of one static bank spectrum picked by peak count (`MEASURED_SPECTRA = 1`), and `measured=True` was a negative in 83% of training lists. Next form: full-resolution raw-peak match scalars per candidate (`max_direct_entropy`, `max_shifted_entropy`, `matched_peaks`, `n_ref_spectra`, gap to list best) computed across all allowed `train + bank-extra` spectra, identically in worlds 0/1/2 and the kernel, **without** overwriting GLACIER peaks. On tier A the leader's raw-peak similarity is median 1.000 for copy truths and at most .978 for class-2 decoy leaders; on fold 0 exact-copy AUC is .9998 (.935 non-copy class 1).
-2. **Cross-mass library analogue propagation (±200 Da) in the ranker (2026-11-25).** `fold0-priors-e4` trains and serves with `analogues = False`, seeing only `neighbour` (max Tanimoto to same-mass ±10 ppm top-5 spectral hits). In the public stack, ±200 Da precursor-shifted modified-cosine / entropy analogue propagation against the reference library is the single strongest class-2 NP witness (.521 class-2 NP MRR alone against .468 for fingerprints; [public gap ranking](../research/review/2026-11-16-public-gap-ranking.md)). Most of the code already exists (`inference/analogues.py` and `model.py`'s `analogue_inputs`, never run on `fold0/holdout/packs/roles`); run the `analogues` cache stage on fold 0 and enrich with summary scalars (`max sim³·Tanimoto`, `sim⁶·Tanimoto`, `sim¹·Tanimoto`, polarity-matched forms, and 23-edit chemical mass-difference plausibility) alongside the analogue memory tokens. Also creates the interface reused by item 5.
-3. **1-step biosynthetic derivatives (`Virtual NPs` / `P5 Tail`) as a 4th candidate channel (2026-11-25, consolidates rule-based analogues).** On `fold0-priors-e4`, class-3 novel COCONUT truths (`n = 395`) have only **16.7%** `listed` recall from our diffusion decoder (`MRR@25 = .105`), against 47.4% on `enveda-180` synthetics (`.385`); yet when a class-3 COCONUT truth *is* listed, our ranker scores it at **.665 MRR** (`.627` novel). In the public line, the only clean paired gain above .505 is 47.7M 1-step biosynthetic derivatives of the 710k COCONUT/LOTUS/train pool (`casmi26-vt0`, ~45 single-step edits `±Me, ±OH, ±O, ±Ac, ±sugar, ±H2`: .505 → .509 `+.004` paired, and `+.008` on .492 → .500), plus Engine-1 transformable-first analog derivation (`P5 Tail`, `+.002`; [public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)). Earlier unverified reports on ~34 edits / 46 one-step rules gave 39–65% candidate recall and .175–.37 MRR@25 on close-relative hidden NPs (median nearest Tanimoto .80), though standalone replacement scored .451 vs .472 on an earlier board. First step (10-min CPU gate): measure what fraction of our 83.3% missing fold-0 class-3 novel COCONUT truths are 1-step biosynthetic derivatives of another COCONUT/LOTUS/train structure. If recall jumps, shortlist top derivatives by predicted-fingerprint `f·z` + leave-one-out plausibility prior and inject them into `Candidates` so GLACIER + our one-model ranker score them natively alongside pool and diffusion candidates.
-4. **Natural-product source priors (`NPX`, LOTUS, NPAtlas, `enveda-180`) + NP-aligned training or decoupled prior head (2026-11-24 → 2026-11-25).** Add LOTUS, NPAtlas and `enveda-180` membership plus a learned stereo-free natural-product likeness logit (`NPX`, LightGBM on NP registries vs `enveda-180` synthetics) as candidate prior columns beside `coconut` (`store.PRIORS` / `crossencoder/priors.py`), plus signed / timsTOF-calibrated ppm error (timsTOF offset about −1.5 ppm; today `mass_error` is unsigned, median `|ppm|` 2.02 on `enveda-180` vs 0.19 on MassBank). Public evidence: the 710k train ∪ COCONUT ∪ LOTUS pool + `NPX` (about +.004 across pages) + `E180X` (`enveda-180` non-NPs demoted, +.001) ([public top notebooks](../research/review/2026-11-24-public-top-notebooks.md)); depositor classes read mostly redundant locally ([depositor priors](../research/encoder/depositor-priors.md)) yet gained +.007 on the board (sub 53). Earlier local read: NP-likeness and COCONUT fields no gain ([data rules](../data/data-rules.md)). **Anti-inversion requirement (2026-11-25):** on `fold0/holdout`, because `massspecgym_train` removes most GNPS/MoNA/RIKEN/MassBank NPs from class 2/3, only **9.3%** of class-2 truths (`985 / 10,595`) and **2.7%** of class-3 truths (`164 / 6,102`) are COCONUT while **66%–79%** are `enveda-180` synthetics. Naive fitting on unweighted `fold0` will invert `NPX` and `enveda-180` weights; pair these columns with NP-reweighted training (or restoring `massspecgym_train` NPs under `--mask-seen-forward` / role-split GLACIER) or an explicit decoupled additive prior head.
-5. **Two-pass transductive test-set neighbour network (`Omni-Adduct N-1c`) (2026-11-25).** The one remaining external information source our ranker lacks: other test molecules' candidates from the same biological extract (`≤ +.005` public board across `Omni-Adduct N-1c` + `D-L1`; [public pass](../research/review/2026-11-22-public-pass.md)). Native form: Pass 1 scores all test molecules with network features dropped; build a same-adduct modified-cosine graph over `test.parquet` (`≥ .60`, `≥ 6` matched peaks, down-weighted `0.5×` off the 23 NP edit masses); Pass 2 feeds each candidate's Pass-1 neighbor-propagated Tanimoto support (`Σ w_ij⁴ Σ_k p_j(k) Tan(c, k)`) into item 2's analogue channel (trained on fold 0 with a within-fold spectral graph, self-structure masked, and family dropout so Pass 1 stays in-distribution). Lowest priority of the five: small ceiling for 1–2 days of code, cleanest after item 2 lands.
+   shift (median `|ppm|` 2.02 on `enveda-180` against 0.19 on MassBank). Change: a pre-ranker with signed ppm error and
+   COCONUT, LOTUS and NPAtlas membership, plus a learned natural-product likeness (`NPX`, LightGBM on NP registries
+   against `enveda-180` synthetics) as ranker prior columns beside `coconut`. Public: the 710k train ∪ COCONUT ∪ LOTUS
+   pool with `NPX` about +.004, `E180X` +.001. Anti-inversion: only 9.3% of class-2 and 2.7% of class-3 truths in
+   `fold0/holdout` are COCONUT and 66-79% are `enveda-180`, so a naive fit inverts `NPX`; pair it with NP-reweighted
+   training or a decoupled prior head. `npx_v2` and `e180_only_non_np` priors (`priors.py`) went to the board only
+   inside Clean Pack v3 (subs 66/67, .405 / .416) with other changes, trained on enveda-180-heavy folds. An earlier local read of NP-likeness and COCONUT fields gave no gain ([data
+   rules](../data/data-rules.md)). First check: truth recall in the top 100 on masked class-2 `enveda-np-examples`,
+   current against the new pre-ranker.
+3. **More timsTOF natural-product queries with other-instrument references in training.** `yuna5577`'s leak-free
+   benchmark: timsTOF natural products matched against other instruments' libraries get the answer first 86.8% of the
+   time, and with the answer removed the match still promotes a wrong structure for 32% (4% on enveda-180).
+   - Reference check (2026-12-02, `outputs/training/logs/class1_reference_check.py`): of 166,326 class-1 lists in the
+     five packs, 53% are enveda-180 and 97% of those have no reference outside enveda-180; the board's case, a timsTOF
+     query with only other-instrument references, is 2,948 lists (1.8%), 716 of them natural products. Reweighting
+     alone cannot teach it; it needs more such queries.
+   - Class-2 breakdown (clean ranker, `class2_np_breakdown.py`, n = 343 undocumented novel COCONUT): truth at rank 1
+     52%, ranks 2-5 19%, 6-25 12.5%, below 25 5%, not listed 11%. Wrong winners share the truth's formula in 90% but are
+     far from it (Tanimoto median .30); 31% come from the library spectral list, 24% from de novo.
+   - GLACIER on those isomers (`class2_glacier_check.py`): where the ranker is wrong it prefers the truth in 48%
+     (n = 126, fits .30 against .29), so for natural-product isomers the forward model is the bottleneck. Neither
+     ICEBERG adds isomer signal ([closed](closed-ideas.md#retrieval-and-ranking)).
+4. **MassSpecGym-train natural products back into classes 2 and 3** (about 10.7k more COCONUT structures; fold-0
+   candidate rebuild about 1.8 h). They are in GLACIER's training, so their lists need GLACIER inputs hidden or masked
+   (`--mask-seen-forward`).
 
 ## Retrieval
 
-- **Fold-0 ranker: Multiplex's class-1 gain without its class-2 loss in one training (user, 2026-11-22).** Adding the
-  fold-0 Multiplex set (`fold0-multiplex-e4`, `--extra-root fold0/multiplex`) gave, paired against `fold0-full-e4`, class 1
-  novel +2.2 ± .2 and class 2 novel undocumented −1.9 ± .2, so board-like stayed level (public .440 against .442). The
-  aim is one training that keeps both. The fix must change what the model sees, not a share or weight knob
-  ([fold-0 fits](../validation/runs/one-model-ranker/fold0-arms.md#first-fold-0-fits-queued-2026-11-22)).
-  Flip read (CPU, 2026-11-22, saved fold-0 scores): the Multiplex lists are easy. Their truth is a de novo candidate in
-  75% (hold-out class 2: 58%), with a de novo share of .38 against .20, and it is the Bernoulli leader (median rank 1
-  against 2), because isomer-free molecules have no same-formula rivals. So the Multiplex ranker moves score towards de
-  novo candidates and high Bernoulli in every world: within-list correlation of the score shift with `novo` is .19 /
-  .35 / .42 and with `bernoulli` .19 / .38 / .46 for classes 1 / 2 / 3. In class 1 that lifts `enveda-180` (+3.3 on
-  2,474 lists), where the truth is often the top de novo sample. In class 2 it loses 616 lists, mostly `enveda-180`
-  (−2.0 on 4,804). There the new winner is a de novo candidate in 81% of the lost lists; the truth is in 38%.
-  Candidate fixes: Multiplex molecules as class-1 lists only, where the gain is; or Multiplex class-2 lists given
-  same-formula rivals, so they stop teaching that the de novo leader wins.
-  The second fix is built as arm 2: the label's close isomers are no longer masked
-  ([ranker queue](../validation/runs/one-model-ranker/fold0-multiplex-priors.md#arm-2-multiplex-without-the-de-novo-lesson)). It moves the leader shares
-  by only 1-2 points of a 20-point gap: Bernoulli leader .609 → .603 against .414 on the hold-out, top de novo .550 →
-  .529 against .341. The lists already hold about 100 same-formula rivals (hold-out 104). The rivals are there; they
-  lose because the joint's draw and bits are surer on Multiplex chemistry (truth Bernoulli +4.6 over the best rival,
-  hold-out −4.6). The class-1-only fix needs Multiplex spectra in the bank export, so it is not built.
-  A third route, de novo scalars zeroed on Multiplex lists (`--extra-novo-blind`), is built and queued under arm 2.
-  Read 2026-11-23 (before the 2026-11-24 fixes): `fold0-combined-multiplex-blind-e4` lost class 2 novel undocumented
-  −1.8 ± .2 against the combination, so Multiplex lists cost class 2 even without the de novo inputs; the rivals arm was
-  the night's filler and has no read ([fold-0 results](../validation/runs/one-model-ranker/fold0-arms.md#results)).
 - **Own collision energy for the ranker's predicted peaks (held for later by the user, 2026-11-22).** Submission 36
   gained +.001 on the stack by predicting GLACIER and ICEBERG at each spectrum's own mean energy, rounded to 1 eV, in
   place of the nearer of 20 and 40 eV. On the fold-0 hold-out, 14% of spectra have no energy and 40% sit at 20 or 40 eV.
@@ -202,26 +69,7 @@ Ordered levers adapted from the top public notebooks (real board ceiling .509 vs
   about 0.96× the current ICEBERG pairs, about 15 h [est.], because ICEBERG builds one tree per energy. A 60 eV pair for
   molecules with a spectrum at 50 eV or more adds 0.32×, about 5 h. GLACIER at exact energy costs under an hour. The
   stores key pairs by structure and condition class, so the energy has to join the key, and the kernel needs the same
-  rule.
-- **Distil ICEBERG into GLACIER (2026-11-24).** Fine-tune the role-table GLACIER on ICEBERG's predicted spectra for
-  structures outside fold 0 (bank and pool candidates), beside its measured targets. ICEBERG's chemistry then reaches
-  the ranker through the GLACIER peaks it already reads, so neither the ranker nor the kernel needs an ICEBERG store or
-  stage. Evidence: ICEBERG as an inference-only rerank lost .011 (submission 49) and as ranker tokens .032 (46, a
-  leaked fit), while on the stack it gained +.018. The ranker on GLACIER peaks alone (41, .442) already matches the
-  stack with ICEBERG (29, .442), so ICEBERG adds little beside GLACIER at inference. It may still teach GLACIER.
-  Leak rule: no fold-0 structure may appear among the distillation targets.
-- **One-model ranker as rank, then rerank the top 25 (user's idea, 2026-11-19).** One training with two heads. Head 1
-  scores the whole list from the spectral match, fingerprint and priors. Head 2, the cross-encoder with predicted-peak
-  tokens, sees only head 1's top 25 and adds a residual starting at zero. The cut is detached, and each head has its own
-  listwise loss. This mirrors the stack's rank then forward-model rerank. Evidence: the stack takes the encoder's
-  spectral order by default (.963 plain spectral order against .968 for the fast base on the class-1 replay), while the
-  one-model ranker re-decides every list and steps over true leaders at about the rate of its training draw.
-  Submission 31 scored .412, against .431 for the fast base
-  ([review](../research/review/2026-11-19-ranker-vs-champion.md), [board](../validation/runs/one-model-ranker/external-truths.md)).
-  The ranker sees GLACIER peaks only; ICEBERG tokens are a candidate input for head 2. Fine-tuned ICEBERG moved the
-  board on the fast base: submission 29 .442 against .431 ([ICEBERG submissions](../validation/submissions/iceberg-submissions.md)).
-  GLACIER is cached for every list candidate; ICEBERG needs a new cache, about 12 h on the local GPU for tier A [est.,
-  not profiled]; fold 0 of [data splits](../data/data-splits.md) is about 2.5× tier A, because it builds each fragment tree step by step.
+  rule. The wide store (S93's `--wide-match`) already adds GLACIER at 60 eV; exact own energy remains.
 - **Ring-system head read on its own, bias at the label prior.** The topology oracle says a perfect ring-system
   predictor lifts the 1,925 held-out class-2 lists from MRR .569 to .734. The overnight multitask (2026-11-18) left
   the ring head underfit: zero-bias start, recall@1 .25. It also cost bits (`[M+H]+` isomer RR .758 → .745). First
@@ -231,34 +79,6 @@ Ordered levers adapted from the top public notebooks (real board ceiling .509 vs
   decoder model, so the ranking loss teaches the encoder to separate isomers. Lists are refreshed every few epochs
   (structure-keyed GLACIER cache stays valid); leakage of training structures is the decoder's problem too and gets
   the same answer (bit noise). Only ICEBERG's intensity network could join end to end; its fragment generator cannot.
-- **External and newer public spectra as bank references** (data fix C2). Strong matches from libraries outside
-  `train.parquet` promoted late gave about +.003 to +.009 in the public notebooks. Sources: MassBank 2026.03 (about
-  3.1k CyanoMetDB plus 1.4k other spectra), the GNPS export delta (1.0M against our 220,849), and the Multiplex
-  Synthesis Library (211,818 spectra of 77,177 new passing structures, positional labels often wrong;
-  [audit](../research/external-spectra.md#multiplex-synthesis-library)). The host allows Multiplex as an inference-time reference library (D/757307, 2026-11-21).
-  2026-11-14 [key audit](../research/external-spectra.md#massbank-202603-and-multiplex-against-our-labelled-structures-2026-11-14):
-  MassBank 2026.03 adds only 2,880 new test-adduct spectra; Multiplex 203,175, unmeasurable on validation.
-  0.5-2.2 GB of downloads, bank refresh only, no training
-  ([data audit](../research/review/2026-11-12-data-audit.md)).
-- **Depositor priors** (data fix C3). PubChem `SID-Map` depositor classes; a flag including the NIST depositor is allowed (D/760328, 2026-11-22). A candidate
-  prior for the one-model ranker. ChEBI and PubChemLite membership gave +1.1 board-like as features
-  ([version 5](../research/encoder/forward-models/glacier-rerank.md#version-5-database-memberships-2026-11-14)). Table built and read
-  on fold 0 without a fit (2026-11-22, [depositor priors](../research/encoder/depositor-priors.md)): with the SID-count
-  bin held, the natural-product and metabolome classes match ChEBI and PubChemLite, and holding those flags too takes
-  them to chance. What remains is small and of doubtful transfer: spectral (likely leak), vendors +.03, patents −.03,
-  medchem. Low priority for a fit.
-  Fitted 2026-11-23 as `--extra-priors` with the adduct-pattern prior (arms 4 and 4b): class 2 novel undocumented +.9 ±
-  .2 on fold 0 against the ICEBERG parent, before the 2026-11-24 fixes; ranker B (energy bands plus these priors) is
-  unread ([fold-0 results](../validation/runs/one-model-ranker/fold0-arms.md#results)).
-- **GLACIER: keep the natural-product gain past pass 1 (2026-11-23).** In the role-table GLACIER run
-  ([GLACIER fine-tune](../validation/runs/glacier-finetune.md)) novel COCONUT truths peak at
-  pass 1 and fall after it, paired against pass 1 on 1,688 molecules: 1.5 passes −.019 ± .006, 2.0 −.011 ± .006, and a
-  tenth-of-a-pass cooldown from pass 1 −.017 ± .005 (the same sign in both random halves each time); all COCONUT is
-  flat, and non-COCONUT truths keep rising (+.014 ± .010 at 2.0). COCONUT is 30% of the training rows but 9% of the
-  distinct structures (about 19k of 212k; RIKEN, GNPS, MoNA hold many spectra a structure, `enveda-180` is 656k rows
-  of synthetic chemistry), so later passes and the cooldown fit the training chemistry at the expense of new natural
-  products. Candidates: weight averaging with the pass-1 or released weights, weight decay, or more distinct natural
-  products in training (external spectra); decide on novel COCONUT. *(Update 2026-11-28: `WiSE-FT`, checkpoint averaging, `--per-structure 9`, uncapped `--per-group`, and `--np-weight 2.0` all lost in [GLACIER fine-tune](../validation/runs/glacier-finetune.md) and `glacier-np-fold0`; active fix in [48-hour queue](../validation/runs/post-phase-3-queue/glacier-fold0-clean.md) restores `batch_size = 32, lr = 1e-4` with `0.5`-pass cooldowns and replaces Orbitrap-heavy `list_read.py` with external `GlacierOODEvaluator`.)*
 
 ## Decoder training
 

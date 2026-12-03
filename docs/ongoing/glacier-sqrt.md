@@ -1,6 +1,6 @@
 # GLACIER sqrt retrain
 
-Top-priority backlog item 1 ([GLACIER: sqrt targets, enveda-180 token, bigger peak budget](../backlog/untried-ideas.md#top-priority-glacier-and-ranker-training-fixes-2026-12-02)),
+Top-priority backlog item 1 ([GLACIER: sqrt targets, enveda-180 token, bigger peak budget](../backlog/closed-ideas.md#retrieval-and-ranking)),
 fold 0 first.
 
 ## Fold 0 (finished 2026-12-02 15:13; no-go)
@@ -79,4 +79,4 @@ for match statistics the ranker reads beside its 32 peak tokens.
 - **Masking:** rows hidden by `--mask-seen-forward` or `--forward-drop`, a dropped predicted family, and rolled reads get zeros.
 - **Jobs:** `outputs/training/logs/wide-match.sh ROOT WORKERS FOLD...` waits for each fold's `wide-store: done fold k`, then builds the table. Running in tmux `match` on both Vast hosts (folds 1-2 and 3-4, 96 workers) and as `wide-match-local` (fold 0, 16 workers); watcher `wide-match-watch.sh`.
 - **Review (reviewer, 2026-12-02):** fixed: two-stage pass 2 now gathers `wide_match` for its top K (`CANDIDATE_KEYS`), and the builder prints how many pair-conditions had no predicted peaks. Open: `score_ood_benchmarks.py --predicted-dir` swaps the GLACIER peaks but still reads the pack's GLACIER table.
-- **Next:** pull the tables and stores; sanity-read the truth's rank by the merged entropy; train the one-pass clean recipe without the instrument input plus `--wide-match` ([backlog item 4](../backlog/untried-ideas.md#top-priority-glacier-and-ranker-training-fixes-2026-12-02)); two-stage is parked after S91. The kernel side (`predict_ranker.py`) runs GLACIER once at 20/40/60 eV, slices the 32 tokens and computes the 16 scalars with the same functions.
+- **Next:** pull the tables and stores; sanity-read the truth's rank by the merged entropy; train the one-pass clean recipe without the instrument input plus `--wide-match` ([backlog item 4](../backlog/closed-ideas.md#retrieval-and-ranking)); two-stage is parked after S91. The kernel side (`predict_ranker.py`) runs GLACIER once at 20/40/60 eV, slices the 32 tokens and computes the 16 scalars with the same functions.

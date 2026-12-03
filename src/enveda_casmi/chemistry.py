@@ -198,3 +198,19 @@ def molecule_from_graph(atoms: np.ndarray, bonds: np.ndarray) -> Chem.Mol | None
     if len(Chem.GetMolFrags(molecule)) != 1:
         return None
     return molecule.GetMol()
+
+
+def candidate_key(smiles: str | None) -> str | None:
+    molecule = None if smiles is None else canonical_molecule(smiles)
+    return None if molecule is None else molecule_key(molecule)
+
+
+def graph_names_of(
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> list[tuple[str | None, str | None]]:
+    found = []
+    for atoms, mask, bonds in zip(*arrays, strict=True):
+        molecule = molecule_from_graph(atoms[mask], bonds[mask][:, mask])
+        smiles = None if molecule is None else Chem.MolToSmiles(molecule)
+        found.append((smiles, candidate_key(smiles)))
+    return found

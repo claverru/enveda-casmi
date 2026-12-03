@@ -10,7 +10,7 @@ from pydantic_settings import CliApp
 from rdkit import Chem
 from tqdm import tqdm
 
-from enveda_casmi.chemistry import molecule_from_graph
+from enveda_casmi.chemistry import candidate_key, molecule_from_graph
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import load_config
 from enveda_casmi.data.dataset import (
@@ -24,7 +24,7 @@ from enveda_casmi.data.dataset import (
 )
 from enveda_casmi.data.structures import key_codes
 from enveda_casmi.glacier.training import prepared
-from enveda_casmi.inference.retrieval import ROWS, candidate_key, pool_formulas
+from enveda_casmi.inference.retrieval import ROWS, pool_formulas
 
 KEY_SEED = 20261114
 FORMULA_CHUNK = 2_000_000

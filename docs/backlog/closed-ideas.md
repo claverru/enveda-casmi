@@ -6,10 +6,61 @@ Open ideas are in [Untried ideas](untried-ideas.md). The backlog text before 202
 
 ## Retrieval and ranking
 
+- **ICEBERG as isomer evidence beside GLACIER, and distilling it into GLACIER** (closed 2026-12-03). On S93's
+  rankings, inner fold 0 of the five packs, matched-peak cosine (0.01 Da, 16 peaks at 20 and 40 eV) of truth against
+  the rival (`outputs/training/logs/class2_iceberg_check.py`, outputs in
+  `outputs/experiments/one-model-ranker/reads/iceberg-check/`). Truth preferred, GLACIER / ICEBERG:
+  - released `msg_all` (leak-free here): COCONUT ranker wrong .533 / .500 (n = 90), right .694 / .561 (n = 98);
+    enveda-180 wrong .525 / .467 (n = 120). Where GLACIER prefers the rival on COCONUT, ICEBERG prefers the truth in
+    only 33%;
+  - fine-tuned `03d0610e` on clean molecules (`held_out.parquet`): pooled ranker-wrong lists .49 / .52 (n = 171),
+    COCONUT .421 / .474 (n = 19, about ±.12);
+  - blending the two margins at ICEBERG weight 0 to 1: .531 → .465 (released, n = 243), .485 → .520 (fine-tuned,
+    n = 171), no consistent gain.
+
+  Neither ICEBERG carries isomer signal GLACIER lacks, so an ICEBERG second stage, ICEBERG statistics or distillation
+  into GLACIER are not worth building.
+- **GLACIER sqrt targets and an enveda-180 instrument token** (closed 2026-12-02): fold 0 retrained, strict .588
+  against the post-hoc sqrt read of the old model .588 (a tie), ext NP .589 against .615; no QTOF fix
+  ([result](../ongoing/glacier-sqrt.md#fold-0-result)). Its other half, the wider store (100 peaks at 20, 40 and 60 eV),
+  shipped as `--wide-match` in S93 (.445) and as wide tokens in the inner-fold rankers. A sqrt-trained GLACIER's outputs
+  must be squared back before storing, since the ranker takes the square root of stored heights.
+- **GLACIER: keep the natural-product gain past pass 1** (closed 2026-12-02): novel COCONUT peaked at pass 1 and fell
+  after it (1.5 passes −.019 ± .006). `WiSE-FT`, checkpoint averaging, `--per-structure 9`, uncapped `--per-group` and
+  `--np-weight 2.0` all lost ([GLACIER fine-tune](../validation/runs/glacier-finetune.md)); superseded by
+  `glacier-fold0-fixed`.
+- **Ranker training-process fixes of 2026-12-02** ([read](../research/encoder/one-model-ranker-design.md#training-process-refinements-2026-12-02)):
+  whole lists in place of hard lists and the class-1 library drop shipped in S93 (`--whole-lists
+  --drop-class1-libraries`, .445). The two-stage form (pass 1 full list, pass 2 its top 40) lost: S91 (`clean-ts-k40`)
+  .373 against S90's .417; pass 1 cut the truth's top-40 coverage on e180-replay class 2 from 92.4% to 88.9% and
+  doubled bank decoys in the top 40. This also closes the user's rank-then-rerank idea of 2026-11-19.
+- **Ranker instrument: flip QTOF→Orbitrap at inference, or hide it** (closed 2026-12-02): `--dropped-libraries
+  enveda-180` made a timsTOF query read as class 1 (sampled class shares .524 / .325 / .152). The flip lifted local reads
+  but was not submitted; hiding the instrument and its proxies (`--blind-instrument`) went in instead: S92 .417 (level
+  with S90), and with `--wide-match` S93 .445.
+- **One-model ranker gap-closing queue of 2026-11-25** (from the public top notebooks), each on the board:
+  - raw-peak library matching: sub 56 .426 (−.023 against 53), sub 60 .426 with everything else, Clean Pack v3 subs
+    66/67 .405 / .416, the inference-only library shield sub 74 .455 (below 69's .455)
+    ([audit](../research/review/2026-11-25-libmatch-submission-audit.md));
+  - ±200 Da library analogues: sub 57 .405, zero-shot sub 78 .444 (−.011 against 69);
+  - test-set molecular networking: sub 64 .450 (+.001 against 53), kept in sub 68 onwards;
+  - 1-step derivatives: zero-shot in sub 65 (+.006, kept); training on them is open in
+    [untried ideas](untried-ideas.md#top-priority-class-3-recall-and-natural-product-ranking-2026-12-03), with the
+    natural-product priors.
+- **Depositor priors** (data fix C3, closed 2026-11-23): PubChem depositor classes and the adduct-pattern prior as
+  `--extra-priors`; sub 53 .449 (+.007), in every ranker since ([depositor priors](../research/encoder/depositor-priors.md)).
+- **External and newer public spectra as bank references** (data fix C2, closed 2026-11-27): Multiplex, MassBank
+  2026.03, GNPS and the e180-replay timsTOF spectra form `bank-extra-v2`, in every kernel since sub 52 (.442, level
+  with 41) ([external spectra](../research/external-spectra.md)).
+- **Multiplex lists in fold-0 ranker training** (closed 2026-11-24): sub 42 .440 against 41's .442; class 1 novel +2.2
+  and class 2 novel undocumented −1.9. Multiplex truths teach that the de novo leader wins (truth a de novo candidate
+  in 75%, Bernoulli leader at median rank 1); the same-formula-rivals arm and `--extra-novo-blind` kept the class-2
+  loss ([fold-0 results](../validation/runs/one-model-ranker/fold0-arms.md#results)). Multiplex reached training
+  through `roles-v2` instead; the class-1-only form was never built.
 - **ICEBERG at inference on the one-model ranker** (closed 2026-11-24): every inference-only use lost on the board
   against its parent. Submission 49 (the champion's ICEBERG step, .90 scope) −.011; 54 (GLACIER and ICEBERG peaks
   blended per block) −.022; 55 (L1 blend, open lists only, on sub 53) −.019. As trained tokens (46) it was fitted on
-  leaked fold-0 truths. What is left is distilling ICEBERG into GLACIER ([untried ideas](untried-ideas.md)); an
+  leaked fold-0 truths. Distillation into GLACIER is closed above; an
   ICEBERG store for training is too costly ([ranker queue](../ongoing/ranker-queue.md)).
 - **Known structures and library search** (closed 2026-11-11): built as the spectral and fingerprint lists of the
   inference (`src/enveda_casmi/inference/retrieval.py`): the kNN bank's structures by spectrum-embedding cosine, and

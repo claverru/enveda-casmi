@@ -1,3 +1,21 @@
+- number: 93
+  submitted: 2026-12-03 00:02:46
+  run_minutes: 41
+  score_minutes: 256
+  kind: main
+  parent: 92
+  title: "Clean-full-blind ranker with 16 wide GLACIER match scores in sub 92's five-unit rank fusion setup"
+  adds: "Sub 92's kernel, units, mounts and rank fusion merge with the ranker swapped for clean-full-blind: clean-blind's recipe plus --wide-match (per candidate 16 wide GLACIER match scores: GLACIER predicted at 20/40/60 eV, top 100 peaks per energy, sqrt-height match statistics against each query condition, mean and max over conditions), whole lists, class-1 library drop and blind priors (context logits from adduct counts with spectra counts clipped to 0..1); re-saved per unit with unit k's bit table (shas 94f305ab..., 734f8219..., 8d55dbc9..., fc21bb57..., 295a6b7b..., checked in the notebook). Code: casmi-ranker-clean-blind's snapshot with the wide channel ported from 1f06785/afb444d (store, batches, training, priors, peaks, new wide_match.py with a spawn pool; predict_ranker stages wide_predicted and wide_match after the unchanged 20/40 eV token prediction); ported matching reproduced the training wide-match.parquet exactly (21,206 pairs), reviewed with findings fixed. User-approved 2026-12-02 via Main; dataset claverru/casmi-ranker-clean-wide v1, kernel claverru/casmi-inference-ranker-clean-wide-five-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 253/162/171/170/167 s and predict_ranker 308/302/250/268/348 s (unit 0 stages predicted 64.4 s, wide_predicted 68.9 s, wide_match 13.2 s), RAM peaks 16.78-17.92 GiB, merge 10 s at 2.31 GiB. On the slice, rank 1 changed on 1 of 20 against 92; mean top-25 overlap with 92 20.55. Public .445: +.028 against 92 (.417) and 90 (.417), +.024 against 89 (.421), +.033 against 81 (.412), -.010 against 69 (.455). Wide GLACIER match scores with whole lists and the class-1 library drop give the largest one-model-ranker gain so far. Scoring 256.1 min (submitted 23:02:46 UTC, complete by 03:18:50 UTC, 30 s polling)."
+- number: 92
+  submitted: 2026-12-02 20:06:36
+  run_minutes: 40
+  score_minutes: 181
+  kind: main
+  parent: 90
+  title: "Clean-blind ranker (instrument, energy and spectrum-count inputs hidden) in sub 90's five-unit rank fusion setup"
+  adds: "Sub 90's kernel, units, mounts and rank fusion merge with the clean ranker swapped for clean-blind: the clean ranker's recipe (same flags, seed, 4 epochs, 9,253 steps, five fold packs) plus --blind-instrument, which zeroes condition-vector columns 11-18 and 20 (instrument shares, energy mean/min/max, spectrum count, timsTOF share) and drops the instrument embedding from the GLACIER peak tokens (GLACIER still predicted and looked up with the real instrument); trained on a Vast 4090, re-saved per unit with unit k's bit table (shas e428d6f1..., 4045384d..., 790fe3f1..., 2fe91748..., 0201ed10..., checked in the notebook). Code: casmi-ranker-clean-ts's snapshot with the live model.py (blind_instrument, unused wide_match), store.py BLINDED_FEATURES and WIDE_MATCH_WIDTH, RankerModule passing both options; reviewed. Replaces the held inference-time QTOF-to-Orbitrap flip (stopped by the user before submit). User-approved 2026-12-02 via Main; dataset claverru/casmi-ranker-clean-blind v1, kernel claverru/casmi-inference-ranker-clean-blind-five-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 292/203/144/166/196 s and predict_ranker 252/226/270/196/366 s, RAM peaks 17.13/17.02/17.20/16.77/16.85 GiB, merge 12 s at 2.54 GiB. On the slice, rank 1 changed on 0 of 20 against 90; mean top-25 overlap with 90 20.6. Public .417, listed just below 90 (.417) in the score-sorted listing: about -.000 against 90, -.004 against 89 (.421), +.006 against 88 (.411), +.005 against 81 (.412), -.038 against 69 (.455). Hiding the instrument, energy and spectrum-count inputs leaves the board unchanged, so the timsTOF-to-class-1 shortcut does not cost the clean ranker on the board. Scoring 180.7 min (submitted 19:06:36 UTC, complete by 22:07:15 UTC, 30 s polling)."
 - number: 91
   submitted: 2026-12-02 12:42:02
   run_minutes: 39

@@ -41,6 +41,7 @@ class ExtraBank:
     embeddings: torch.Tensor
     owners: torch.Tensor
     formulas: torch.Tensor
+    keys: dict[int, str]
 
     @classmethod
     def load(
@@ -55,12 +56,22 @@ class ExtraBank:
                 f"{total}: pass --references {folder}"
             )
         extra = torch.from_numpy(np.load(folder / EXTRA_FORMULAS).astype(np.int16))
+        table = pl.read_parquet(
+            folder / EXTRA_STRUCTURES, columns=["structure", "metric_key"]
+        )
         return cls(
             torch.from_numpy(np.load(folder / EXTRA_EMBEDDINGS)).to(device),
             torch.from_numpy(np.load(folder / EXTRA_OWNERS).astype(np.int64)).to(
                 device
             ),
             torch.cat([memory.formulas, extra.to(memory.formulas.device)]),
+            dict(
+                zip(
+                    table["structure"].to_list(),
+                    table["metric_key"].to_list(),
+                    strict=True,
+                )
+            ),
         )
 
     def merged(
@@ -71,6 +82,7 @@ class ExtraBank:
         owners: torch.Tensor,
         masses: np.ndarray,
         structures: np.ndarray,
+        truth_keys: list[str | None],
         keep_truth: bool,
     ) -> pl.DataFrame:
         index = SpectralIndex(
@@ -87,7 +99,11 @@ class ExtraBank:
         ):
             best = dict(zip(row["spectral_ids"], row["spectral_scores"], strict=True))
             for item, score in zip(extra_ids, extra_scores, strict=True):
-                if keep_truth or item != structures[place]:
+                truth_key = truth_keys[place]
+                if keep_truth or (
+                    item != structures[place]
+                    and (truth_key is None or self.keys.get(item) != truth_key)
+                ):
                     best[item] = max(best.get(item, -np.inf), float(score))
             kept = sorted(best.items(), key=lambda pair: -pair[1])[:GUESSES]
             ids.append([item for item, _ in kept])

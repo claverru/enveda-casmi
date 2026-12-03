@@ -1,3 +1,4 @@
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -158,7 +159,10 @@ def write_wide_match(root: Path, pack: Path, workers: int) -> str:
         for start in range(0, len(items), CHUNK_MOLECULES)
     ]
     with ProcessPoolExecutor(
-        workers, initializer=_start, initargs=(str(root),)
+        workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_start,
+        initargs=(str(root),),
     ) as pool:
         found = list(
             tqdm(pool.map(_chunk, chunks), total=len(chunks), desc="wide match")
