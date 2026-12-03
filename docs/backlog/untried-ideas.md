@@ -85,6 +85,20 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
      ([closed](closed-ideas.md#retrieval-and-ranking)).
    Fold-ranker averaging per unit (S89 +.010) is already planned with the inner-fold rankers
    ([ranker queue](../ongoing/ranker-queue.md)).
+6. **Attention temperature τ for the fold-ranker ensemble (user, 2026-12-03).** One inference-only scalar dividing the
+   attention logits in every ranker member (`crossencoder/model.py` `attend`, the `scale` of
+   `scaled_dot_product_attention`), applied to all 25 members (5 inner-fold rankers × 5 units). Within a unit the
+   members' raw logits are averaged, so a temperature on the outputs would not change the order; it has to act inside
+   the members.
+   - Evidence from the knee-abnormality competition (`../knee-abnormality`,
+     `docs/validation/results/pooling-and-attention/2026-10-22-attention-temperature.md`): on unseen data AUC fitted
+     a(τ) − v(τ)/N. Sharpening adds per-model variance that averaging removes. Single models gained from sharpening
+     only up to about the training attention width, while the 60-model ensemble kept gaining further: the board picked
+     τ 0.4-0.43 against 0.85 from local validation (S188 0.968, first of seven 0.968s). The ensemble part was never
+     explained locally, so it does not depend on a train/inference size mismatch and applies to our whole-list
+     rankers too.
+   - Test only on the board, on the five-ranker kernel: τ 1 against one or two sharper values (for example .7 and .5).
+     Local reads only check for breakage.
 
 ## Retrieval
 
