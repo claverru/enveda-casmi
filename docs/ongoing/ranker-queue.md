@@ -80,8 +80,30 @@ so its local numbers may be inflated; board scores are unaffected.
     - On fold 0's sampler, a timsTOF query's chance of being a class-1 draw falls from .543 to .120 (R_0-R_4: .053).
     - The class-1 pool loses 2,648 molecules, and timsTOF spectra drop from 11.1% to 5.8% of draws.
     - Stopped by the user at step about 8,100 of 9,250 (no reads), replaced by clean full below.
-  - **Clean full (`runs/clean-full` or `runs/clean-full-blind`, `outputs/training/logs/clean-full.sh visible|blind`, prepared 2026-12-02, not launched):** clean-blind-no-e180's recipe with the instrument kept or hidden as S92 decides, plus `--wide-match` and `--whole-lists` (which also turns off matched draws), one pass.
+  - **Clean full (`runs/clean-full` or `runs/clean-full-blind`, `outputs/training/logs/clean-full.sh visible|blind`, trained 2026-12-02 with the instrument hidden as `runs/clean-full-blind`, approved as S93):** clean-blind-no-e180's recipe with the instrument kept or hidden as S92 decides, plus `--wide-match` and `--whole-lists` (which also turns off matched draws), one pass.
     - New code: the class-1 pool keeps molecules with no same-adduct own reference. `store.py` `trainable` now applies that filter only with `--reference-peaks`, the only feature that needs it.
     - Effect: trainable non-enveda-180 class-1 molecules outside inner fold 0 (truth in the class-1 list) go from about 11.1-12.2k to 11.9-13.0k per pack, about +760 (+6.5%). Most molecules without a same-adduct reference have no class-1 list anyway.
     - Extra GLACIER peaks as tokens are left out: fold 4's wide store is missing.
+    - Trained 22:30-23:18 (14,845 steps, final loss .48), sent to Submission as S93 (checkpoint sha `a028e684…`). Inner-fold-0 reads of all five packs, MRR@25 ↑ (`clean_read.py`, `wide_shortcut.py`), against S90, S92 (clean-blind) and clean-wide:
+
+      | Slice | S90 | S92 | clean-wide | S93 (clean-full-blind) |
+      |---|---|---|---|---|
+      | Class 1 | .854 | .831 | .878 | .809 |
+      | Class 2 undocumented | .715 | .744 | .733 | .759 |
+      | Class 2 undocumented, COCONUT | .612 | .605 | .598 | .548 |
+      | Class 2 undocumented, enveda-180 | .714 | .753 | .736 | .769 |
+      | Class 3 | .418 | .429 | .422 | .434 |
+      | Class 1, timsTOF | .849 | .817 | .882 | .785 |
+      | Classes 2-3, timsTOF | .583 | .608 | .595 | .621 |
+      | Classes 2-3 timsTOF: rank 1 is a bank structure ↓ | .144 | .104 | .141 | .074 |
+      | Classes 2-3 not timsTOF: rank 1 is a bank structure ↓ | .051 | .055 | .050 | .073 |
+    - The shortcut check: the wrong bank pick at rank 1 on timsTOF classes 2-3 falls to the non-timsTOF level (.074 against .073), so timsTOF no longer pushes toward library structures. S92 scored .417 on the board, below S90 (.417) by less than .001.
+  - **Wide peak tokens (`--wide-tokens`, code in worktree `../enveda-CASMI-wide-tokens`, branch `wide-tokens`, 2026-12-02, not trained):** the GLACIER peak tokens become the 16 strongest peaks at each of 20, 40 and 60 eV (48 a condition instead of 32), sliced from the wide store into `predicted-wide-tokens/` (`build_crossencoder_caches.py wide-tokens`); a third energy embedding row; batch sizing counts the wider stream.
+    - Combines only with GLACIER alone, without `--reference-peaks` or `--energy-bands`.
+    - Token stores: folds 0-3 built; fold 4 waits for its wide store rebuild (`wide-store-fold4-queue.sh`, then `wide-tokens-fold4.sh`).
+    - CPU smoke check on fold 0: batches of [lists, candidates, conditions, 48], 60 eV peaks differ from 20 eV on 97% of positions, all three energy rows and `wide_match_in` move.
+    - Kernel: the 48 tokens are slices of the wide prediction Submission is porting for S93, so this needs one GLACIER pass instead of two.
+    - S93 won the board pick (.445 against S92's .417), so the fold rankers use S93's recipe plus `--wide-tokens`.
+    - **Leave-one-pack-out fold rankers (`wide-tokens-fold-rankers.sh`, runs `wt-full-blind-r0..4`, 2026-12-03 04:22-09:03):** R_k trains on the four packs other than k with inner fold 0 held out as well, about 12k steps and 53 min each, so 16 of 25 pack-by-inner-fold cells; it is read on inner fold 0 of pack k. Unit k averages the four R_j with j != k (S89's layout, whose fold rankers held out both too). Not submitted: each model saw 64% of the data and the set changes data share, tokens and ensembling at once against S93, so the inner-fold set below replaces it (user, 2026-12-03).
+    - **Inner-fold rankers (`wide-tokens-inner-rankers.sh`, runs `wt-full-blind-inner0..4`, started 2026-12-03 09:08):** ranker k trains on all five packs except inner fold k (20 of 25 cells, S93's size), so every ranker sees every unit's joint and all five can score every unit; reads on inner fold k of every pack run after the five trainings. Inner fold 0 also holds the 332 held-out and 59 NP molecules, so rankers 1-4 train on them. Leaving pack k out on top of an inner-fold hold-out only removed data; this replaces that layout.
   - **Clean two-stage, mixed K (`runs/clean-ts-kmix`, `clean-ts-kmix.sh`):** `--two-stage 64 --train-tops '[25,40,64]'` (K drawn per training step, 64 at inference), board-like .607, .622, .629 by epoch, 41 min. Against K 40, MRR@25 / top-1 ↑: class 1 .885 / .814 (.887 / .816), class 2 undocumented .753 / .625 (.775 / .662), COCONUT .592 / .480 (.593 / .497), enveda-180 .764 / .636 (.788 / .676), class 3 .413 / .329 (.398 / .312), COCONUT .120 / .111 (.122 / .117), enveda-180 .447 / .346 (.426 / .320). Not submitted.

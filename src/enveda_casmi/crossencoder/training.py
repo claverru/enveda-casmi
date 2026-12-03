@@ -169,6 +169,7 @@ class RankerModule(ClippedModule):
             tuple(options.get("train_tops", ())),
             options.get("wide_match", False),
             options.get("blind_instrument", False),
+            options.get("wide_tokens", False),
         )
         self.loss = training_loss
         self.cache = cache
@@ -215,6 +216,7 @@ class RankerModule(ClippedModule):
                 self.options.get("derivatives", False),
                 self.options.get("wide_match", False),
                 self.options.get("blind_instrument", False),
+                self.options.get("wide_tokens", False),
             )
         if (
             stage == "fit"

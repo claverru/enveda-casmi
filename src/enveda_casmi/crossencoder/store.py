@@ -141,6 +141,8 @@ WIDE_DIR = "predicted-wide"
 WIDE_ENERGIES = (20.0, 40.0, 60.0)
 WIDE_EACH = 100
 WIDE_PEAKS = WIDE_EACH * len(WIDE_ENERGIES)
+WIDE_TOKENS_DIR = "predicted-wide-tokens"
+WIDE_TOKEN_PEAKS = PREDICTED_EACH * len(WIDE_ENERGIES)
 WIDE_MATCH_FILE = "wide-match.parquet"
 WIDE_MATCH_WIDTH = 2 * (len(STATISTICS) + len(WIDE_ENERGIES))
 WIDE_MATCH_COLUMNS = tuple(f"wide_{index}" for index in range(WIDE_MATCH_WIDTH))
@@ -482,10 +484,20 @@ class Cache:
         derivatives: bool = False,
         wide_match: bool = False,
         blind_instrument: bool = False,
+        wide_tokens: bool = False,
     ):
         exclude = validate_exclude(exclude)
         if wide_match and "predicted" in exclude:
             raise ValueError("wide_match needs predicted peaks")
+        if wide_tokens and (
+            "predicted" in exclude
+            or tuple(forward_models) != (GLACIER,)
+            or reference_peaks
+            or energy_bands
+        ):
+            raise ValueError(
+                "wide_tokens needs GLACIER peaks alone, without reference_peaks or energy_bands"
+            )
         if (
             reference_peaks
             and "predicted" not in exclude
@@ -511,6 +523,14 @@ class Cache:
         self.derivatives = channel_enabled(derivatives, "derivatives", exclude)
         self.derivatives_width = DERIV_WIDTH
         self.wide_match = wide_match
+        self.wide_tokens = wide_tokens
+        if wide_tokens:
+            for part in (PAIR_ROWS, PREDICTED_MZ, PREDICTED_HEIGHT):
+                if not (root / WIDE_TOKENS_DIR / part).exists():
+                    raise FileNotFoundError(
+                        f"{root / WIDE_TOKENS_DIR / part} missing: run build_crossencoder_caches.py wide-tokens"
+                    )
+        self.predicted_peaks = WIDE_TOKEN_PEAKS if wide_tokens else PREDICTED_PEAKS
         self.pack = pack
         self.depth = depth
         self.exclude = exclude
@@ -612,7 +632,15 @@ class Cache:
             if self.forward_models:
                 self.forward = [
                     tuple(
-                        RowFile(root / FORWARD_DIRS[name] / part)
+                        RowFile(
+                            root
+                            / (
+                                WIDE_TOKENS_DIR
+                                if self.wide_tokens
+                                else FORWARD_DIRS[name]
+                            )
+                            / part
+                        )
                         for part in (PAIR_ROWS, PREDICTED_MZ, PREDICTED_HEIGHT)
                     )
                     for name in self.forward_models
@@ -620,6 +648,14 @@ class Cache:
                 self.pair_rows, self.predicted_mz, self.predicted_height = self.forward[
                     0
                 ]
+                for _, mz, height in self.forward:
+                    if (
+                        mz.shape[1:] != (self.predicted_peaks,)
+                        or height.shape != mz.shape
+                    ):
+                        raise ValueError(
+                            f"predicted peaks are {mz.shape[1:]} / {height.shape[1:]}, the cache expects {self.predicted_peaks}"
+                        )
             if self.reference_peaks:
                 folder = root / REFERENCE_DIR
                 self.reference_rows = np.load(folder / PAIR_ROWS, mmap_mode="r")
