@@ -290,7 +290,6 @@ class PredictRankerCLI(CLISettings):
                 self.workers,
                 worlds=(1,),
                 split=SPLIT,
-                exclude_holdout_noncoc=False,
             ),
         )
         timed(

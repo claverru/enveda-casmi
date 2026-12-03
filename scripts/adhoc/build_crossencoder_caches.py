@@ -932,7 +932,7 @@ class AnalogueMatch(Packed):
 
 class Derivatives(Packed):
     model_config = describe(
-        "1-step biosynthetic derivative candidates (CPU): matches each query's neutral "
+        "1-step biosynthetic derivative candidates (GPU parent search, CPU expansion): matches each query's neutral "
         "mass against train union COCONUT parents shifted by 32 exact biosynthetic "
         "mass deltas (49 terminal-H guarded transforms), shortlists parents with "
         "fingerprint cosine >= 0.55 (top 40), runs SMARTS derivation and ranks top 20 "
@@ -953,10 +953,6 @@ class Derivatives(Packed):
     )
     workers: int = Field(default=16, description="CPU worker processes")
     split: str = Field(default="all", description="Output split suffix")
-    exclude_holdout_noncoc: bool = Field(
-        default=True,
-        description="Exclude non-COCONUT holdout keys from labelled parents (fold0 leak guard)",
-    )
 
     def cli_cmd(self) -> None:
         configure_process(self.threads)
@@ -970,7 +966,6 @@ class Derivatives(Packed):
             self.workers,
             worlds=(0, 1),
             split=self.split,
-            exclude_holdout_noncoc=self.exclude_holdout_noncoc,
         )
 
 

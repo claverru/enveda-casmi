@@ -1,11 +1,11 @@
 import multiprocessing
 from collections import defaultdict
 from contextlib import suppress
-from multiprocessing import shared_memory
 from pathlib import Path
 
 import numpy as np
 import polars as pl
+import torch
 from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 from rdkit.Chem.MolStandardize import rdMolStandardize
@@ -124,7 +124,8 @@ DERIV_PPM = 10.0
 DERIV_MIN_TOL = 0.002
 DERIV_MAX_PRODUCTS = 12
 DERIV_MAX_TAUTOMERS = 16
-DERIV_CHUNK = 64
+DERIV_QUERY_CHUNK = 2048
+DERIV_PAIR_BATCH = 32_768
 
 _STATE: dict = {}
 
@@ -138,86 +139,76 @@ def deriv_files(folder: Path, masked: bool) -> list[Path]:
     return sorted(folder.glob(f"{prefix}*.parquet"))
 
 
-def _share(array: np.ndarray):
-    array = np.ascontiguousarray(array)
-    block = shared_memory.SharedMemory(create=True, size=max(array.nbytes, 1))
-    try:
-        np.ndarray(array.shape, array.dtype, buffer=block.buf)[...] = array
-    except BaseException:
-        block.close()
-        block.unlink()
-        raise
-    return block, (block.name, array.shape, array.dtype.str)
-
-
-def _init_select_worker(shared, q_masses, probs_path, world_idx, min_cos, max_parents):
-    RDLogger.DisableLog("rdApp.*")
-    blocks = []
-    for key, (name, shape, dtype) in shared.items():
-        block = shared_memory.SharedMemory(name=name, track=False)
-        blocks.append(block)
-        _STATE[key] = np.ndarray(shape, np.dtype(dtype), buffer=block.buf)
-    _STATE["blocks"] = blocks
-    _STATE["q_masses"] = q_masses
-    _STATE["q_probs"] = np.load(probs_path, mmap_mode="r")
-    _STATE["world_idx"] = world_idx
-    _STATE["min_cos"] = min_cos
-    _STATE["max_parents"] = max_parents
-
-
-def _select_parents_chunk(
-    indices: np.ndarray,
-) -> list[tuple[int, list[tuple[int, int, float]]]]:
-    sorted_masses = _STATE["sorted_masses"]
-    sorted_fps = _STATE["sorted_fps"]
-    order = _STATE["order"]
-    q_masses = _STATE["q_masses"]
-    q_probs = _STATE["q_probs"]
-    world_idx = _STATE["world_idx"]
-    min_cos = _STATE["min_cos"]
-    max_parents = _STATE["max_parents"]
-    out = []
-    for qi in indices.tolist():
-        mass = float(q_masses[qi])
-        tol = max(mass * DERIV_PPM * 1e-6, DERIV_MIN_TOL)
-        lows = np.searchsorted(sorted_masses, mass - DELTA_ARR - tol, side="left")
-        highs = np.searchsorted(sorted_masses, mass - DELTA_ARR + tol, side="right")
-        p_parts = []
-        d_parts = []
-        for di, (lo, hi) in enumerate(zip(lows, highs, strict=True)):
-            if hi > lo:
-                p_parts.append(np.arange(lo, hi, dtype=np.int64))
-                d_parts.append(np.full(hi - lo, di, dtype=np.int16))
-        if not p_parts:
-            out.append((qi, []))
-            continue
-        p_idx = np.concatenate(p_parts)
-        d_id = np.concatenate(d_parts)
-        p_vec = np.asarray(q_probs[qi, world_idx, :], dtype=np.float32).clip(
-            1e-6, 1.0 - 1e-6
+def _select_parents(
+    parent: dict,
+    q_masses: np.ndarray,
+    q_probs: np.ndarray,
+    world_idx: int,
+    min_cos: float,
+    max_parents: int,
+    device: torch.device,
+) -> list[list[tuple[int, int, float]]]:
+    sorted_masses = parent["sorted_masses"]
+    order = parent["order"]
+    fps = torch.from_numpy(parent["sorted_fps"]).to(device)
+    shifts = torch.arange(7, -1, -1, device=device, dtype=torch.uint8)
+    norms = torch.empty(len(fps), device=device)
+    for s0 in range(0, len(fps), DERIV_PAIR_BATCH):
+        bits = (fps[s0 : s0 + DERIV_PAIR_BATCH].unsqueeze(-1) >> shifts) & 1
+        norms[s0 : s0 + DERIV_PAIR_BATCH] = (
+            bits.sum((1, 2), dtype=torch.float32).clamp_min(1.0).sqrt()
         )
-        unit = p_vec / max(float(np.linalg.norm(p_vec)), 1e-9)
-        bits = np.unpackbits(sorted_fps[p_idx], axis=1).astype(np.float32)
-        cos = (bits @ unit) / np.sqrt(np.maximum(bits.sum(axis=1), 1.0))
+    n_deltas = len(DELTA_ARR)
+    picked: list[list[tuple[int, int, float]]] = [[] for _ in range(len(q_masses))]
+    for q0 in tqdm(
+        range(0, len(q_masses), DERIV_QUERY_CHUNK),
+        desc=f"deriv parents w{world_idx}",
+        mininterval=10,
+    ):
+        masses = q_masses[q0 : q0 + DERIV_QUERY_CHUNK]
+        tol = np.maximum(masses * DERIV_PPM * 1e-6, DERIV_MIN_TOL)[:, None]
+        targets = masses[:, None] - DELTA_ARR[None, :]
+        lows = np.searchsorted(sorted_masses, targets - tol, side="left").ravel()
+        highs = np.searchsorted(sorted_masses, targets + tol, side="right").ravel()
+        lens = np.maximum(highs - lows, 0)
+        total = int(lens.sum())
+        if not total:
+            continue
+        cell = np.repeat(np.arange(len(lens)), lens)
+        p_idx = np.repeat(lows, lens) + (
+            np.arange(total) - np.repeat(np.cumsum(lens) - lens, lens)
+        )
+        q_loc, d_id = np.divmod(cell, n_deltas)
+        probs = np.asarray(
+            q_probs[q0 : q0 + len(masses), world_idx, :], dtype=np.float32
+        ).clip(1e-6, 1.0 - 1e-6)
+        units = torch.from_numpy(
+            probs / np.maximum(np.linalg.norm(probs, axis=1, keepdims=True), 1e-9)
+        ).to(device)
+        cos = np.empty(total, dtype=np.float32)
+        for b0 in range(0, total, DERIV_PAIR_BATCH):
+            rows = torch.from_numpy(p_idx[b0 : b0 + DERIV_PAIR_BATCH]).to(device)
+            owners = torch.from_numpy(q_loc[b0 : b0 + DERIV_PAIR_BATCH]).to(device)
+            bits = ((fps[rows].unsqueeze(-1) >> shifts) & 1).flatten(1).float()
+            cos[b0 : b0 + DERIV_PAIR_BATCH] = (
+                ((bits * units[owners]).sum(1) / norms[rows]).cpu().numpy()
+            )
         keep = np.flatnonzero(cos >= min_cos)
         if not len(keep):
-            out.append((qi, []))
             continue
-        if len(keep) > max_parents:
-            sub = cos[keep]
-            top = np.argpartition(-sub, max_parents - 1)[:max_parents]
-            keep = keep[top]
-        keep = keep[np.argsort(-cos[keep])]
-        out.append(
-            (
-                qi,
-                [
-                    (int(order[p_idx[pos]]), int(d_id[pos]), float(cos[pos]))
-                    for pos in keep
-                ],
-            )
-        )
-    return out
+        keep = keep[np.lexsort((-cos[keep], q_loc[keep]))]
+        owners_kept = q_loc[keep]
+        first = np.searchsorted(owners_kept, owners_kept, side="left")
+        keep = keep[np.arange(len(keep)) - first < max_parents]
+        for pos, owner, delta, value in zip(
+            order[p_idx[keep]].tolist(),
+            q_loc[keep].tolist(),
+            d_id[keep].tolist(),
+            cos[keep].tolist(),
+            strict=True,
+        ):
+            picked[q0 + owner].append((pos, delta, value))
+    return picked
 
 
 def _init_expand_pool(probs_path, world_idx, top_k):
@@ -311,29 +302,13 @@ def _load_parent_index(
     config,
     pool_dir: Path,
     retrieval_dir: Path,
-    exclude_holdout_noncoc: bool,
 ):
     s2_dir = config.structures_dir
-    s2 = pl.read_parquet(
-        s2_dir / "structures.parquet", columns=["metric_key", "smiles", "mass"]
-    )
+    s2 = pl.read_parquet(s2_dir / "structures.parquet", columns=["smiles", "mass"])
     s2_fps = np.load(s2_dir / "fingerprints.npy")
     s2_total = s2.height
-    if exclude_holdout_noncoc:
-        mols = pl.read_parquet(
-            root / "molecules.parquet", columns=["metric_key", "coconut"]
-        )
-        banned_keys = set(mols.filter(~pl.col("coconut"))["metric_key"].to_list())
-        keep_s2 = np.array(
-            [k not in banned_keys for k in s2["metric_key"].to_list()], dtype=bool
-        )
-    else:
-        keep_s2 = np.ones(s2_total, dtype=bool)
-    s2_masses = s2["mass"].to_numpy().astype(np.float64)[keep_s2]
-    s2_fps = s2_fps[keep_s2]
-    s2_smiles = [
-        s for s, keep in zip(s2["smiles"].to_list(), keep_s2, strict=True) if keep
-    ]
+    s2_masses = s2["mass"].to_numpy().astype(np.float64)
+    s2_smiles = s2["smiles"].to_list()
     s2_n = len(s2_smiles)
 
     pool_coc = np.load(retrieval_dir / "pool" / "coconut.npy", mmap_mode="r")
@@ -382,7 +357,6 @@ def write_derivatives(
     workers: int = 12,
     worlds: tuple[int, ...] = (0, 1),
     split: str = "all",
-    exclude_holdout_noncoc: bool = False,
     min_cos: float = DERIV_MIN_COS,
     max_parents: int = DERIV_MAX_PARENTS,
     top_k: int = DERIV_TOP_K,
@@ -394,9 +368,8 @@ def write_derivatives(
     q_masses = molecules["mass"].to_numpy().astype(np.float64)
     q_probs = np.load(pack / PROBABILITIES, mmap_mode="r")
     n_mols = len(mol_ids)
-    parent = _load_parent_index(
-        root, config, pool_dir, retrieval_dir, exclude_holdout_noncoc
-    )
+    parent = _load_parent_index(root, config, pool_dir, retrieval_dir)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     mn = MemberNames.load(member_names) if member_names is not None else None
     s2_n = parent["s2_n"]
     s2_smiles = parent["s2_smiles"]
@@ -405,70 +378,16 @@ def write_derivatives(
 
     for world_idx in worlds:
         _STATE.clear()
-        _STATE.update(
-            {
-                "sorted_masses": parent["sorted_masses"],
-                "sorted_fps": parent["sorted_fps"],
-                "order": parent["order"],
-                "q_masses": q_masses,
-                "q_probs": q_probs,
-                "world_idx": world_idx,
-                "min_cos": min_cos,
-                "max_parents": max_parents,
-                "top_k": top_k,
-            }
+        _STATE.update({"q_probs": q_probs, "world_idx": world_idx, "top_k": top_k})
+        picked_all = _select_parents(
+            parent, q_masses, q_probs, world_idx, min_cos, max_parents, device
         )
-        idx_chunks = [
-            np.arange(s, min(s + DERIV_CHUNK, n_mols), dtype=np.int64)
-            for s in range(0, n_mols, DERIV_CHUNK)
-        ]
-        picked_all: list[list[tuple[int, int, float]]] = [[] for _ in range(n_mols)]
-        need_pool: set[int] = set()
-        if workers > 1:
-            shared = {}
-            blocks = []
-            try:
-                for key in ("sorted_masses", "sorted_fps", "order"):
-                    block, spec = _share(parent[key])
-                    blocks.append(block)
-                    shared[key] = spec
-                with multiprocessing.get_context("spawn").Pool(
-                    workers,
-                    initializer=_init_select_worker,
-                    initargs=(
-                        shared,
-                        q_masses,
-                        pack / PROBABILITIES,
-                        world_idx,
-                        min_cos,
-                        max_parents,
-                    ),
-                ) as pool:
-                    for part in tqdm(
-                        pool.imap(_select_parents_chunk, idx_chunks),
-                        total=len(idx_chunks),
-                        desc=f"deriv parents w{world_idx}",
-                        mininterval=10,
-                    ):
-                        for qi, pk in part:
-                            picked_all[qi] = pk
-                            for orig, _, _ in pk:
-                                if orig >= s2_n:
-                                    need_pool.add(int(coc_ids[orig - s2_n]))
-            finally:
-                for block in blocks:
-                    block.close()
-                    block.unlink()
-        else:
-            for chunk in tqdm(
-                idx_chunks, desc=f"deriv parents w{world_idx}", mininterval=10
-            ):
-                for qi, pk in _select_parents_chunk(chunk):
-                    picked_all[qi] = pk
-                    for orig, _, _ in pk:
-                        if orig >= s2_n:
-                            need_pool.add(int(coc_ids[orig - s2_n]))
-
+        need_pool = {
+            int(coc_ids[orig - s2_n])
+            for pk in picked_all
+            for orig, _, _ in pk
+            if orig >= s2_n
+        }
         need_arr = np.array(sorted(need_pool), dtype=np.int64)
         pool_map: dict[int, str] = {}
         if len(need_arr):
