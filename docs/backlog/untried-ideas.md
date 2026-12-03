@@ -85,20 +85,28 @@ the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public 
      ([closed](closed-ideas.md#retrieval-and-ranking)).
    Fold-ranker averaging per unit (S89 +.010) is already planned with the inner-fold rankers
    ([ranker queue](../ongoing/ranker-queue.md)).
-6. **Attention temperature τ for the fold-ranker ensemble (user, 2026-12-03).** One inference-only scalar dividing the
-   attention logits in every ranker member (`crossencoder/model.py` `attend`, the `scale` of
-   `scaled_dot_product_attention`), applied to all 25 members (5 inner-fold rankers × 5 units). Within a unit the
-   members' raw logits are averaged, so a temperature on the outputs would not change the order; it has to act inside
-   the members.
+6. **Temperature τ for the fold-ranker ensemble (user, 2026-12-03).** Sharpen each member's output before combining,
+   at the two combination steps of the five-ranker kernel (5 inner-fold rankers × 5 units):
+   - **Within a unit:** today the members' raw logits are averaged, which is linear, so a temperature changes nothing.
+     Averaging softmax(logit / T) over the members instead makes T a knob: large T gives back the logit mean's order,
+     small T tends to a vote over each member's top candidate. Choose T against the members' typical top-1 to top-2
+     logit gap. Two variations: within a unit only, keeping rank fusion across units; or within and between units, one
+     softmax(logit / T) average over all 25 members in place of rank fusion (sub 87's probability merge was this at
+     T = 1 with one ranker a unit).
+   - **Across units:** the merge is 1/(k + rank) with k = 1, and k acts as the temperature (smaller k weighs the top
+     ranks more). The board already favoured the sharper merge: rank fusion .411 against the probability merge's .399
+     (subs 88 and 87).
+   - **Also to try, inside the members:** one scalar on the attention logits (`crossencoder/model.py` `attend`, the
+     `scale` of `scaled_dot_product_attention`), on the cross-attention to the query spectrum, on the reader across
+     candidates, or on all.
    - Evidence from the knee-abnormality competition (`../knee-abnormality`,
      `docs/validation/results/pooling-and-attention/2026-10-22-attention-temperature.md`): on unseen data AUC fitted
      a(τ) − v(τ)/N. Sharpening adds per-model variance that averaging removes. Single models gained from sharpening
      only up to about the training attention width, while the 60-model ensemble kept gaining further: the board picked
      τ 0.4-0.43 against 0.85 from local validation (S188 0.968, first of seven 0.968s). The ensemble part was never
-     explained locally, so it does not depend on a train/inference size mismatch and applies to our whole-list
-     rankers too.
-   - Test only on the board, on the five-ranker kernel: τ 1 against one or two sharper values (for example .7 and .5).
-     Local reads only check for breakage.
+     explained locally.
+   - Board only: every inner-fold ranker trained on the other folds' packs, so no local read of the ensemble is
+     leak-free. Local reads only check for breakage.
 
 ## Retrieval
 
