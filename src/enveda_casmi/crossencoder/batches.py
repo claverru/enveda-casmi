@@ -68,8 +68,9 @@ def stream_tokens(
     analogues: bool = False,
     own_reference: bool = False,
     forward_models: int = 1,
+    predicted_peaks: int = PREDICTED_PEAKS,
 ) -> int:
-    width = STREAM_FIXED + PREDICTED_PEAKS * forward_models * conditions
+    width = STREAM_FIXED + predicted_peaks * forward_models * conditions
     return size * (count * width + memory_tokens(exclude, analogues, own_reference))
 
 
@@ -253,7 +254,7 @@ class ListBatches(Dataset):
         )
         mzs, heights = [], []
         if not cache.forward_models:
-            shape = (size, count, conditions, PREDICTED_PEAKS)
+            shape = (size, count, conditions, cache.predicted_peaks)
             mzs.append(np.zeros(shape, cache.reference_mz.dtype))
             heights.append(np.zeros(shape, cache.reference_height.dtype))
         for pair_rows, predicted_mz, predicted_height in (
@@ -269,7 +270,9 @@ class ListBatches(Dataset):
             )
             rows = np.where(listed[..., None] & (slots[:, None, :, 0] >= 0), rows, -1)
             present = rows >= 0
-            mz = np.zeros((size, count, conditions, PREDICTED_PEAKS), dtype=np.float32)
+            mz = np.zeros(
+                (size, count, conditions, cache.predicted_peaks), dtype=np.float32
+            )
             height = np.zeros_like(mz)
             if present.any():
                 unique, inverse = np.unique(rows[present], return_inverse=True)
@@ -565,6 +568,7 @@ def token_batches(
                     cache.analogues,
                     cache.own_reference,
                     cache.predicted_blocks,
+                    cache.predicted_peaks,
                 )
                 > budget
             ):

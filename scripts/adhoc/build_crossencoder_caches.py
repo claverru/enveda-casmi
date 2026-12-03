@@ -98,7 +98,7 @@ from enveda_casmi.crossencoder.store import (
     referenced,
     spectral_file,
 )
-from enveda_casmi.crossencoder.wide_match import write_wide_match
+from enveda_casmi.crossencoder.wide_match import write_wide_match, write_wide_tokens
 from enveda_casmi.crossencoder.worlds import (
     BANNED,
     banked_spectra,
@@ -892,6 +892,18 @@ class WideMatch(Packed):
         print(write_wide_match(self.output, self.folder(), self.workers))
 
 
+class WideTokens(Common):
+    model_config = describe(
+        "GLACIER peak tokens from the set's predicted-wide/ store (CPU): the 16 "
+        "strongest peaks at each of 20, 40 and 60 eV (48 a pair, same pair_rows), "
+        "written to predicted-wide-tokens/ for the ranker's --wide-tokens"
+    )
+
+    def cli_cmd(self) -> None:
+        configure_process(self.threads)
+        print(write_wide_tokens(self.output), flush=True)
+
+
 class AnalogueMatch(Packed):
     model_config = describe(
         "Strictly cross-mass (0.05..200 Da) raw peak-to-peak spectral entropy analogue "
@@ -984,6 +996,7 @@ class CachesCLI(CLISettings):
     bank_peaks: CliSubCommand[BankPeaksBuild] = command(BankPeaksBuild)
     predicted: CliSubCommand[Predicted] = command(Predicted)
     wide_predicted: CliSubCommand[WidePredicted] = command(WidePredicted)
+    wide_tokens: CliSubCommand[WideTokens] = command(WideTokens)
     iceberg_predicted: CliSubCommand[IcebergPredicted] = command(IcebergPredicted)
     references: CliSubCommand[References] = command(References)
     bank_references: CliSubCommand[BankReferences] = command(BankReferences)
@@ -1016,6 +1029,7 @@ __all__ = [
     "SetCaches",
     "WideMatch",
     "WidePredicted",
+    "WideTokens",
     "drawn",
     "store_keys",
 ]

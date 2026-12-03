@@ -52,7 +52,9 @@ from enveda_casmi.crossencoder.store import (
     RAW_SPECTRA,
     SCALARS,
     TOP_BITS,
+    WIDE_ENERGIES,
     WIDE_MATCH_WIDTH,
+    WIDE_TOKEN_PEAKS,
     channel_enabled,
     condition_class,
     validate_exclude,
@@ -320,11 +322,22 @@ class Ranker(nn.Module):
         train_tops: tuple[int, ...] = (),
         wide_match: bool = False,
         blind_instrument: bool = False,
+        wide_tokens: bool = False,
     ):
         super().__init__()
         if blind_instrument and reference_peaks:
             raise ValueError("blind_instrument cannot combine with reference_peaks")
+        if wide_tokens and (
+            reference_peaks
+            or energy_bands
+            or tuple(forward_sources) != (0,)
+            or "predicted" in validate_exclude(exclude)
+        ):
+            raise ValueError(
+                "wide_tokens needs GLACIER peaks alone, without reference_peaks or energy_bands"
+            )
         self.blind_instrument = blind_instrument
+        self.predicted_peaks = WIDE_TOKEN_PEAKS if wide_tokens else PREDICTED_PEAKS
         self.two_stage = two_stage
         self.second_weight = second_weight
         self.second_residual = second_residual
@@ -399,7 +412,10 @@ class Ranker(nn.Module):
         self.instrument_embedding = (
             None if blind_instrument else nn.Embedding(len(INSTRUMENTS) + 1, WIDTH)
         )
-        self.energy_embedding = nn.Embedding(len(ENERGIES) + reference_peaks, WIDTH)
+        self.energy_embedding = nn.Embedding(
+            (len(WIDE_ENERGIES) if wide_tokens else len(ENERGIES)) + reference_peaks,
+            WIDTH,
+        )
         self.condition_in = small_mlp(CONDITION_FEATURES)
         self.memory_norm = nn.LayerNorm(WIDTH)
         self.scalar_in = small_mlp(
@@ -512,12 +528,16 @@ class Ranker(nn.Module):
     def predicted_tokens(self, batch: dict, prefix: str):
         mz, height = batch["predicted_mz"], batch["predicted_height"]
         size, count, conditions, peaks = mz.shape
+        if peaks != self.predicted_peaks * len(self.forward_sources):
+            raise ValueError(
+                f"batch has {peaks} predicted peaks, the model expects {self.predicted_peaks * len(self.forward_sources)}"
+            )
         slots = batch["slots"].long()
         classes = torch.where(
             slots[..., 0] >= 0, condition_class(slots[..., 0], slots[..., 1]), -1
         )
         places = torch.arange(peaks, device=mz.device)
-        within = places % PREDICTED_PEAKS
+        within = places % self.predicted_peaks
         matched, raw_share, similarity, summary, measured_glacier = (
             predicted_match_features(
                 batch,
@@ -549,7 +569,7 @@ class Ranker(nn.Module):
         rank = self.rank_embedding(within % PREDICTED_EACH)
         if self.source_embedding is not None:
             rank = rank + self.source_embedding(
-                self.forward_sources[places // PREDICTED_PEAKS]
+                self.forward_sources[places // self.predicted_peaks]
             )
         fixed = (adduct + instrument).unsqueeze(2) + (energy + rank)
         tokens = (

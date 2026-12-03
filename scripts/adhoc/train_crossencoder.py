@@ -350,6 +350,12 @@ class Fit(BaseModel):
         "drop the instrument embedding from the predicted peak tokens (GLACIER rows are "
         "still looked up by the real instrument)",
     )
+    wide_tokens: bool = Field(
+        default=False,
+        description="Read the GLACIER peak tokens from predicted-wide-tokens/ "
+        "(build_crossencoder_caches.py wide-tokens): the 16 strongest peaks at each of "
+        "20, 40 and 60 eV instead of predicted/'s 16 at 20 and 40 eV",
+    )
     energy_bands: bool = Field(
         default=False,
         description="Match the 20 eV predicted peaks against the condition's query peaks "
@@ -529,6 +535,15 @@ class Fit(BaseModel):
             )
         if self.blind_instrument and self.reference_peaks:
             raise ValueError("--blind-instrument cannot combine with --reference-peaks")
+        if self.wide_tokens and (
+            self.reference_peaks
+            or self.energy_bands
+            or tuple(self.forward_models) != ("glacier",)
+            or "predicted" in self.exclude
+        ):
+            raise ValueError(
+                "--wide-tokens needs GLACIER peaks alone, without --reference-peaks or --energy-bands"
+            )
         if self.analogue_match and "analogue_match" in self.exclude:
             raise ValueError(
                 "--analogue-match cannot combine with --exclude analogue_match"
@@ -553,6 +568,7 @@ class Fit(BaseModel):
             self.derivatives,
             self.wide_match,
             self.blind_instrument,
+            self.wide_tokens,
         )
         prior_width = (
             cache.prior_width if self.prior_width is None else self.prior_width
@@ -574,6 +590,7 @@ class Fit(BaseModel):
                 derivatives=self.derivatives,
                 wide_match=self.wide_match,
                 blind_instrument=self.blind_instrument,
+                wide_tokens=self.wide_tokens,
             )
             if extra.prior_width != cache.prior_width:
                 raise ValueError(
@@ -603,6 +620,7 @@ class Fit(BaseModel):
                 derivatives=self.derivatives,
                 wide_match=self.wide_match,
                 blind_instrument=self.blind_instrument,
+                wide_tokens=self.wide_tokens,
             )
             validate_prior_width(found.prior_width, prior_width, str(root))
             return found
@@ -838,6 +856,7 @@ class Fit(BaseModel):
             "derivatives": self.derivatives,
             "wide_match": self.wide_match,
             "blind_instrument": self.blind_instrument,
+            "wide_tokens": self.wide_tokens,
             "e180_weight": self.e180_weight,
             "np_weight": self.np_weight,
             "decoupled_priors": self.decoupled_priors,

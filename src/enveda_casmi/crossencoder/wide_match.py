@@ -1,3 +1,4 @@
+import shutil
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from enveda_casmi.crossencoder.store import (
     MATCH_HEIGHT,
     MATCH_MZ,
     PAIR_ROWS,
+    PREDICTED_EACH,
     PREDICTED_HEIGHT,
     PREDICTED_MZ,
     WIDE_DIR,
@@ -19,6 +21,8 @@ from enveda_casmi.crossencoder.store import (
     WIDE_MATCH_COLUMNS,
     WIDE_MATCH_FILE,
     WIDE_MATCH_WIDTH,
+    WIDE_PEAKS,
+    WIDE_TOKENS_DIR,
     WORLDS,
     RowFile,
     candidate_file,
@@ -29,6 +33,10 @@ from enveda_casmi.inference.forward_rerank import EMPTY, match_statistics, merge
 WIDE_POWER = 0.5
 ABSENT = np.array(EMPTY + (0.0,) * len(WIDE_ENERGIES), np.float32)
 CHUNK_MOLECULES = 256
+TOKEN_CHUNK = 1_000_000
+TOKEN_COLUMNS = np.concatenate(
+    [band * WIDE_EACH + np.arange(PREDICTED_EACH) for band in range(len(WIDE_ENERGIES))]
+)
 
 _state = {}
 
@@ -173,3 +181,33 @@ def write_wide_match(root: Path, pack: Path, workers: int) -> str:
     path = pack / WIDE_MATCH_FILE
     table.write_parquet(path)
     return f"{path}: {len(table)} pairs, {missing} of {measured} pair-conditions without predicted peaks"
+
+
+def write_wide_tokens(root: Path) -> str:
+    source = root / WIDE_DIR
+    target = root / WIDE_TOKENS_DIR
+    if target.exists():
+        raise FileExistsError(f"{target} exists")
+    staged = root / f"{WIDE_TOKENS_DIR}.partial"
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir()
+    outputs = []
+    for name in (PREDICTED_MZ, PREDICTED_HEIGHT):
+        found = np.load(source / name, mmap_mode="r")
+        if found.shape[1:] != (WIDE_PEAKS,):
+            raise ValueError(
+                f"{source / name} is {found.shape}, expected N x {WIDE_PEAKS}"
+            )
+        kept = np.lib.format.open_memmap(
+            staged / name, "w+", found.dtype, (len(found), len(TOKEN_COLUMNS))
+        )
+        for start in tqdm(range(0, len(found), TOKEN_CHUNK), desc=name):
+            kept[start : start + TOKEN_CHUNK] = found[start : start + TOKEN_CHUNK][
+                :, TOKEN_COLUMNS
+            ]
+        kept.flush()
+        outputs.append(kept.shape)
+        del kept
+    shutil.copyfile(source / PAIR_ROWS, staged / PAIR_ROWS)
+    staged.rename(target)
+    return f"{target}: {outputs[0][0]} rows x {outputs[0][1]} peaks"

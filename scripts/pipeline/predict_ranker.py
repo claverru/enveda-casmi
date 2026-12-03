@@ -564,6 +564,11 @@ def validate_checkpoint_options(options: dict, priors: Path) -> None:
             "predict_ranker.py does not support checkpoints with analogues or "
             "own_reference enabled"
         )
+    if options.get("wide_match") or options.get("wide_tokens"):
+        raise ValueError(
+            "predict_ranker.py does not build the wide GLACIER inputs that wide_match "
+            "and wide_tokens checkpoints read"
+        )
     if "priors" not in options["exclude"]:
         validate_prior_width(
             prior_width_of(priors),
