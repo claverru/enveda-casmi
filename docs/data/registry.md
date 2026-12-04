@@ -391,6 +391,7 @@ files; `data-check` warns when a staged file is no longer a hard link (a stale c
 ## Other inputs
 
 - Overnight single-change caches (2026-12-03/04, `outputs/training/logs/overnight-queue.sh`, built in the five fold sets `one-model-ranker/fold0-definitive-v2/holdout` and `fold{1..4}-definitive/holdout`): `predicted-merged-tokens/` (from `predicted-wide/`, `build_crossencoder_caches.py merged-tokens` in worktree `enveda-CASMI-b2-merged-tokens`), `wide_band_{mz,height}.npy` and `packs/definitive/wide-match-bands.parquet` (`wide-bands`, `wide-match --bands` in `enveda-CASMI-b3-band-match`), `priors-npx/` (`priors` in `enveda-CASMI-b4-npx-prior`, whose `PRIORS_DIR` is `priors-npx`, from the symlink sources `one-model-ranker/priors-v4-npx` and `priors-v4-fold{1..4}-npx`: `priors-v4*` files plus `priors-v3`'s `npx_v2/` and `e180_only_non_np.parquet`). Read only by those worktrees' rankers; delete with them if their ideas lose on the board.
+- Native ranker query caches (2026-12-04, `build_crossencoder_caches.py native-queries` in worktree `enveda-CASMI-native-ranker`, in the same five fold sets): `strat_{mz,precursor_mz,height,ce_band,adduct,class}.npy`, 64 energy-stratified query peaks a molecule (about 18 MB a set). Read only by the native ranker; delete with its worktree if it loses on the board.
 
 - outputs/analysis/database-membership/ (deleted 2026-11-20) held the tables and scripts of the
   [database-membership study](../research/encoder/database-membership.md). Nothing in the pipeline reads them;
