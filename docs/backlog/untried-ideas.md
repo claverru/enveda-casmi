@@ -41,11 +41,17 @@ rank fusion, 1/(k + rank) with k = 0 (S98). The probability merge and the merge 
 ## Ranker retrains
 
 One ranker model on the incumbent recipe with one change, then the five inner-fold rankers if it wins. Training and
-kernel must build the same inputs. Merged unique-peak GLACIER tokens, wide match with energy bands, the `npx_v2` prior
-column and a LambdaRank MRR@25 loss are trained or training in the [ranker queue](../ongoing/ranker-queue.md); derivative
-candidates in training lost on the board ([closed](closed-ideas.md#retrieval-and-ranking)). The NP-aware signed-ppm
-pre-ranker was dropped: its −1.5 ppm timsTOF shift predates the electron-mass fix
-([ranking audit](untried-ideas-ranking.md)).
+kernel must build the same inputs. Merged unique-peak GLACIER tokens, wide match with energy bands and a LambdaRank
+MRR@25 loss are trained or training in the [ranker queue](../ongoing/ranker-queue.md); derivative candidates in training
+lost on the board ([closed](closed-ideas.md#retrieval-and-ranking)).
+
+- **B4. Natural-product likeness as a prior column (`npx_v2`).** Built, not trained: worktree
+  `enveda-CASMI-b4-npx-prior` (`PRIORS_DIR = "priors-npx"`), priors per set from source folders that link `priors-v4*`
+  plus `priors-v3`'s `npx_v2/`, trained with `--prior-width 17` (keeps `npx_v2`, drops `e180_only_non_np`). Public:
+  the train ∪ COCONUT ∪ LOTUS pool with `NPX` about +.004. `npx_v2` reached the board only bundled in Clean Pack v3
+  (subs 66/67, .405 / .416). The kernel needs the `npx_v2` model staged on Kaggle. Taken out of the queue by the user
+  on 2026-12-04 for deep-learning-native ranker work. The NP-aware signed-ppm pre-ranker was dropped: its −1.5 ppm
+  timsTOF shift predates the electron-mass fix ([ranking audit](untried-ideas-ranking.md)).
 
 - **B5. Bank inflation on undocumented COCONUT queries.** Since S93's `--drop-class1-libraries`, the world-0 share
   among COCONUT training queries rose .311 → .399, and on world-1 undocumented COCONUT queries the rank-1 pick comes from
