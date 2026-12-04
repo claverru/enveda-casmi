@@ -25,8 +25,14 @@ train/kernel parity on 40 molecules and a T4 fp32 NaN smoke test. The design's Â
   min for four epochs on five sets. Compiled and eager agree to rounding (scores within 8e-6, gradient cosine 1.000000).
   Eager GPU time was a quarter LayerNorm on the 64-wide pair tensor, then dtype casts and `amax` backward.
 
+- **Reviews (2026-12-04):** an outside review and a code review; fixes up to worktree commit 7ed8cd7 (EMA kept out
+  of the module tree with fp64 buffers, native resume from `raw_state_dict`, bit noise, sorted query buckets with caches
+  rebuilt, `--exclude match` honoured, token-ranker flags rejected). Open: `score_ood_benchmarks.py` and
+  `predict_ranker.py` do not read native batches yet.
+
 ## Next
 
-1. code review of the code.
+1. A short end-to-end `--native` fit (Lightning path, EMA, checkpoint save and resume), then the launch with
+   `--prior-drop 0.5 --forward-drop 0.08 --cosine` explicit.
 2. Inner-fold-0 training on S94's recipe with `--native`, read with `read_ranker_fold0.py` against S94 inner-0.
 3. Kernel port (`predict_ranker.py`: native queries at inference, T4 fp32 batches) and the parity check.
