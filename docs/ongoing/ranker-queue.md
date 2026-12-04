@@ -57,7 +57,7 @@ runs strictly serial, with no CPU or GPU overlap (OOM risk).
 
 | Idea | Worktree | Run | Change | Caches | ETA |
 |---|---|---|---|---|---|
-| B2 | `enveda-CASMI-b2-merged-tokens` | `wt-merged-tokens-inner0` | merged unique-peak GLACIER tokens (`--merged-tokens`) | `build_crossencoder_caches merged-tokens`, about 2 min a pack | ~04:40 |
+| B2 (closed: sub 100 .460, worktree removed 2026-12-04, branch `idea/b2-merged-tokens` kept) | — | `wt-merged-tokens-inner0` | merged unique-peak GLACIER tokens (`--merged-tokens`) | `build_crossencoder_caches merged-tokens`, about 2 min a pack | ~04:40 |
 | B3 | `enveda-CASMI-b3-band-match` | `wt-band-match-inner0` | wide match with 3 energy bands (30/50 eV edges) and power-1 statistics (`--band-match`) | `wide-bands` and `wide-match --bands`, about 1 h | ~07:20 |
 | LambdaRank | `enveda-CASMI-lambdarank-mrr` | `wt-lambdarank-inner0` | loss mimicking the Kaggle metric (MRR@25): pairwise truth-vs-candidate RankNet terms weighted by the reciprocal-rank change at cutoff 25 (`--lambdarank`) | none | ~14:00 |
 

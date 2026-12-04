@@ -24,6 +24,14 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
 
 ## Retrieval and ranking
 
+- **Merged unique-peak GLACIER tokens in the token-stream ranker** (B2, closed 2026-12-04). S100: S94's recipe with
+  `predicted-wide-tokens/` (16 strongest peaks at each of 20, 40 and 60 eV) swapped for `predicted-merged-tokens/` (the
+  three energies merged within 0.01 Da, the 48 with the largest summed square-root height, three heights each;
+  `--merged-tokens`, worktree commit cab463c). Fold-0 read −0.4 board-like (.618 against .622, every pack −0.2 to
+  −0.7, class 1 −1.2); board .460, −.006 against S94 (.466) ([ranker queue](../ongoing/ranker-queue.md),
+  [submissions](../validation/submissions.yaml)). In S94's architecture, where `wide_match` does the matching, the
+  per-energy tokens stay. The merged-token caches stay on disk as the native ranker's candidate fragments
+  ([native ranker](../ongoing/native-ranker.md)), a different use not judged by this result.
 - **Derivative candidates in the ranker's training packs** (closed 2026-12-04). S99: S94's recipe plus `--derivatives`
   on pack `definitive-deriv`, with the training pool priors ported to the kernel's de novo and derivative rows (parity
   on 40 fold-0 holdout molecules). Board .444, −.022 against S94 (.466), although the fold-0 read gained +1.1
