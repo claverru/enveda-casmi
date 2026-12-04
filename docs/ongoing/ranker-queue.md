@@ -63,17 +63,20 @@ runs strictly serial, with no CPU or GPU overlap (OOM risk).
 
 
 **Fold-0 reads** (`read_ranker_fold0.py` per pack against S94 inner-0's 2026-12-03 reads, molecule-weighted over the
-five packs; reports in `reads/overnight-queue/compare/b3-pack*.md`). Local reads are not verdicts; the board decides.
+five packs; reports in `reads/overnight-queue/compare/{b3,lambdarank}-pack*.md`). Local reads are not verdicts; the board
+decides. The queue finished at 13:52 on 2026-12-04.
 
-| Row | Rows | S94 inner-0 | B2 merged tokens | B3 band match |
-|---|---|---|---|---|
-| Board-like MRR@25 ↑ | 35,208 | .622 | .618 (−0.4) | .627 (+0.5) |
-| Class 1 novel MRR@25 ↑ | 16,230 | .808 | .796 (−1.2) | .815 (+0.7) |
-| Class 2 novel undocumented MRR@25 ↑ | 31,196 | .758 | .753 (−0.6) | .768 (+0.9) |
-| Class 3 novel MRR@25 ↑ | 35,208 | .435 | .435 (±0.0) | .436 (+0.1) |
-| timsTOF board-like MRR@25 ↑ | 25,590 | .637 | .632 (−0.5) | .644 (+0.6) |
+| Row | Rows | S94 inner-0 | B2 merged tokens | B3 band match | LambdaRank |
+|---|---|---|---|---|---|
+| Board-like MRR@25 ↑ | 35,208 | .622 | .618 (−0.4) | .627 (+0.5) | .617 (−0.5) |
+| Class 1 novel MRR@25 ↑ | 16,230 | .808 | .796 (−1.2) | .815 (+0.7) | .795 (−1.3) |
+| Class 2 novel undocumented MRR@25 ↑ | 31,196 | .758 | .753 (−0.6) | .768 (+0.9) | .752 (−0.6) |
+| Class 3 novel MRR@25 ↑ | 35,208 | .435 | .435 (±0.0) | .436 (+0.1) | .436 (+0.1) |
+| timsTOF board-like MRR@25 ↑ | 25,590 | .637 | .632 (−0.5) | .644 (+0.6) | .633 (−0.4) |
 
-B3 gains board-like on every pack (+0.4 to +0.7); B2 loses on every pack (−0.2 to −0.7).
+B3 gains board-like on every pack (+0.4 to +0.7); B2 loses on every pack (−0.2 to −0.7); LambdaRank loses on every pack
+(−0.2 to −0.6), mostly on class 1 (−1.0 to −1.7). LambdaRank unit checkpoints are in
+`outputs/kaggle/ranker-wt-lambdarank-inner0-units`; S94's kernel runs them unchanged.
 
 B4-lite (`npx_v2` prior column) was taken out of the queue on 2026-12-04 at 12:15 and is back in the
 [backlog](../backlog/untried-ideas.md#ranker-retrains).
