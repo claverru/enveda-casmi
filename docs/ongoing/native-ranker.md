@@ -19,8 +19,14 @@ train/kernel parity on 40 molecules and a T4 fp32 NaN smoke test. The design's �
   Bernoulli score (max |Δ| 4e-6) and `s_final == s_phys`; loss 3.25 → about 1.6 within 125 steps; 238 ms a step, 5.5 GiB
   peak, mean batch 18 lists of 135 candidates; about 1,070 batches per set and epoch.
 
+- **Speed (2026-12-04, RTX 3090, 140 steady steps on fold 0):** eager 238 ms a step; compiling the whole loss
+  recompiles across batch shapes (726 ms); compiling the parts (`NativeRanker.compile_parts`: axial blocks, spec and
+  reader layers, fingerprint interaction, kernel core) gives 104 ms (27 graphs, 4.2 GiB peak, loader wait 0), about 37
+  min for four epochs on five sets. Compiled and eager agree to rounding (scores within 8e-6, gradient cosine 1.000000).
+  Eager GPU time was a quarter LayerNorm on the 64-wide pair tensor, then dtype casts and `amax` backward.
+
 ## Next
 
-1. Profile and accelerate (compiled step, kernel hot spots), then the code review.
+1. code review of the code.
 2. Inner-fold-0 training on S94's recipe with `--native`, read with `read_ranker_fold0.py` against S94 inner-0.
 3. Kernel port (`predict_ranker.py`: native queries at inference, T4 fp32 batches) and the parity check.
