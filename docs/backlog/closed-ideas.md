@@ -24,6 +24,11 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
 
 ## Retrieval and ranking
 
+- **Band-aligned wide match** (B3, closed 2026-12-04). S101: S94's recipe plus `--band-match`, the wide GLACIER match
+  computed per collision-energy band (30 and 50 eV edges, 38 features in `wide-match-bands.parquet`; worktree commit
+  a24b04b). Fold-0 read +0.5 board-like (.627 against .622, every pack +0.4 to +0.7); board .460, −.006 against S94
+  (.466) ([ranker queue](../ongoing/ranker-queue.md), [submissions](../validation/submissions.yaml)). Its band caches,
+  units and worktree were deleted; the branch `idea/b3-band-match` keeps the code.
 - **Merged unique-peak GLACIER tokens in the token-stream ranker** (B2, closed 2026-12-04). S100: S94's recipe with
   `predicted-wide-tokens/` (16 strongest peaks at each of 20, 40 and 60 eV) swapped for `predicted-merged-tokens/` (the
   three energies merged within 0.01 Da, the 48 with the largest summed square-root height, three heights each;
