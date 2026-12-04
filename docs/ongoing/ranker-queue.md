@@ -61,5 +61,19 @@ runs strictly serial, with no CPU or GPU overlap (OOM risk).
 | B3 | `enveda-CASMI-b3-band-match` | `wt-band-match-inner0` | wide match with 3 energy bands (30/50 eV edges) and power-1 statistics (`--band-match`) | `wide-bands` and `wide-match --bands`, about 1 h | ~07:20 |
 | LambdaRank | `enveda-CASMI-lambdarank-mrr` | `wt-lambdarank-inner0` | loss mimicking the Kaggle metric (MRR@25): pairwise truth-vs-candidate RankNet terms weighted by the reciprocal-rank change at cutoff 25 (`--lambdarank`) | none | ~14:00 |
 
+
+**Fold-0 reads** (`read_ranker_fold0.py` per pack against S94 inner-0's 2026-12-03 reads, molecule-weighted over the
+five packs; reports in `reads/overnight-queue/compare/b3-pack*.md`). Local reads are not verdicts; the board decides.
+
+| Row | Rows | S94 inner-0 | B2 merged tokens | B3 band match |
+|---|---|---|---|---|
+| Board-like MRR@25 ↑ | 35,208 | .622 | .618 (−0.4) | .627 (+0.5) |
+| Class 1 novel MRR@25 ↑ | 16,230 | .808 | .796 (−1.2) | .815 (+0.7) |
+| Class 2 novel undocumented MRR@25 ↑ | 31,196 | .758 | .753 (−0.6) | .768 (+0.9) |
+| Class 3 novel MRR@25 ↑ | 35,208 | .435 | .435 (±0.0) | .436 (+0.1) |
+| timsTOF board-like MRR@25 ↑ | 25,590 | .637 | .632 (−0.5) | .644 (+0.6) |
+
+B3 gains board-like on every pack (+0.4 to +0.7); B2 loses on every pack (−0.2 to −0.7).
+
 B4-lite (`npx_v2` prior column) was taken out of the queue on 2026-12-04 at 12:15 and is back in the
 [backlog](../backlog/untried-ideas.md#ranker-retrains).
