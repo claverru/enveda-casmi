@@ -53,7 +53,7 @@ so their local reads may be inflated; the board scores of submissions built on t
    are rebuilt from the picked encoder, whose formula shortlist they hold.
    **Step 4 (user, 2026-11-20: does not wait for the user):** `outputs/training/logs/step4-chain.sh` waits for the night
    chain, exports the picked joint (`export_joint.py` into `outputs/kaggle/joint-novo-roles/dataset`, pack `roles`), runs
-   the fold-0 slice check, then the [fold-0 ranker set](../../ongoing/ranker-fold0.md#commands) stages for the hold-out and Multiplex
+   the fold-0 slice check, then the [fold-0 ranker set](one-model-ranker/fold0-sets.md#commands) stages for the hold-out and Multiplex
    sets (encode, pool, masked and class-1 de novo, candidates, GLACIER with two shards, ICEBERG, references); a failure
    stops the chain at that stage.
 

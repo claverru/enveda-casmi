@@ -62,7 +62,7 @@ The encoder screen as a comparison tool keeps its 5-epoch budget; only the check
 measured.
 
 
-Picks since the 2026-11-29 [upstream rebuild](../ongoing/upstream-rebuild.md) (measured on fold 0, applied unchanged to folds 1-4):
+Picks since the 2026-11-29 [upstream rebuild](runs/upstream-rebuild-reads.md) (measured on fold 0, applied unchanged to folds 1-4):
 
 - **Encoder:** `clean-encoder-fold0-v2`, E = 5 epochs + 0.5-epoch cooldown (picked on `ood/score`).
 - **MIST:** 12 passes + 0.1-pass cooldown.

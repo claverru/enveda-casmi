@@ -148,7 +148,7 @@ Steps 1-5 are done; step 6 is GLACIER (done 2026-11-23, [GLACIER fine-tune](../v
    then the decoder's second pass and cooldown (user, 2026-11-20; the joint takes it only if the decoder benchmark's
    novel p̂ on the deciding slice beats `pretrain-full-t512-cool`), then joint.
 4. **Hold-out caches:** de novo draws, GLACIER and ICEBERG stores for fold 0 from the shipped forward models (about
-   2.5× today's tier A caches; 3.9× by molecules, [ranker fold-0 sets](../ongoing/ranker-fold0.md#cost)).
+   2.5× today's tier A caches; 3.9× by molecules, [ranker fold-0 sets](../validation/runs/one-model-ranker/fold0-sets.md#cost)).
 5. **Ranker re-baseline** on the new caches.
 6. **Pending, last:** GLACIER and ICEBERG training-length runs on the new roles; whether they then retrain on
    everything is undecided.

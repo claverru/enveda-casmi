@@ -1,7 +1,7 @@
 # ICEBERG store build speed (review, 2026-11-22)
 
 How to cut the 16 h of `build_crossencoder_caches.py iceberg-predicted` on the fold-0 hold-out
-([ranker fold-0 sets](../../ongoing/ranker-fold0.md#cost)). Read-only review of the port
+([ranker fold-0 sets](../../validation/runs/one-model-ranker/fold0-sets.md#cost)). Read-only review of the port
 (`src/enveda_casmi/iceberg/`), the store code (`crossencoder/peaks.py`), the tier-A build log and the docs linked
 below; nothing was run. The kernel's forward rerank is out of scope and named only where a change carries over.
 Tags: **[doc]**, **[log]**, **[code]**, **[disk]** (files listed, none loaded), **[inference]**, **[est.]**.
@@ -38,7 +38,7 @@ Rows 3-7 are cumulative; each range runs from every earlier row paying to none p
   `one-model-ranker/logs/iceberg-predicted-tier-a.log`]; the ten fp32 chunks before took 16-34 min.
 - **Batch (row 2).** Those chunks ran in batches of 128 [doc; `queue/70-iceberg-peaks.sh` passes `--batch 128`].
   `IcebergPredicted` defaults to 32 and the fold-0 command in
-  [ranker fold-0 sets](../../ongoing/ranker-fold0.md#commands) passes none [code]. In fp32 the port ran 182
+  [ranker fold-0 sets](../../validation/runs/one-model-ranker/fold0-sets.md#commands) passes none [code]. In fp32 the port ran 182
   spectra/s at 32 against 222 at 128 [doc], so the command as written would take about 19 h; the gap under TF32 is
   not measured.
 - **Split** (2,000-pair profile, 3090, fp32) [doc: [ranker ICEBERG peaks](../../validation/runs/one-model-ranker/iceberg-peaks.md#store-build-2026-11-20)]:
@@ -66,7 +66,7 @@ Rows 3-7 are cumulative; each range runs from every earlier row paying to none p
 - **Paused tier-A build:** 17 chunks, 1.7M pairs (about 3 h of GPU), in the old `pairs.npy` layout keyed by
   registry id. That set's `structures.parquet` is deleted and its candidate tables carry only `molecule` and `sid`
   [disk, parquet footers], so the keys cannot be recovered without rebuilding its candidates, as
-  [ranker fold-0 sets](../../ongoing/ranker-fold0.md#design) says. Its lists came from the old pack and its overlap
+  [ranker fold-0 sets](../../validation/runs/one-model-ranker/fold0-sets.md#design) says. Its lists came from the old pack and its overlap
   with the fold-0 lists is not measured; the ceiling was 3 h, and what is usable is 0 h.
 - **Fine-tune trees** (`iceberg-gen/inten/dags`, 938,069 conditions): labelled truths at their own energies, in
   ms-pred's layout. Store pairs are candidates at 20 and 40 eV, about 1 truth in 100. No reuse.

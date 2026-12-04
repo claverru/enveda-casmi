@@ -124,6 +124,10 @@ $P.read_ranker_fold0 --root $F/holdout --pack $N --fold 0 --common-lists \
 
 ### (ii) Own timsTOF references on fold 0
 
+**Status (2026-12-03): never run.** The CPU rows (`$F/holdout-own-rows`) were built, but the GPU stages and the fit
+were held unless reference peaks left the exact-copy loss in place; the rows were deleted with
+`outputs/experiments/one-model-ranker/fold0/` on 2026-12-03 ([data registry](../../../data/registry.md)).
+
 The arm names two things:
 - **The rows:** `build_crossencoder_lists own-reference`, tier A's `own-timstof-reference` lists. Each `enveda-180`
   molecule with two spectra of one adduct and first energy gets one class-1-only row: one spectrum leaves the query and
@@ -150,7 +154,7 @@ Commands (`R=$F/holdout-own-rows`, `M=$F/holdout-own`). Times are this cycle's f
 | 5 | `$P.sample_crossencoder_novo --output $R --pack $N --joint $J --world class1` | GPU | about 2.8 h (4 h 11 min for 34,048) |
 | 6 | `$P.build_crossencoder_caches merge --source $F/holdout --rows $R --output $M --pack $N` | CPU | minutes; writes about 11 GB (`peaks.npy`) |
 | 7 | `$P.build_crossencoder_caches candidates --output $M --pack $N --workers 4` | CPU | about 2-3 h at 4 workers beside a fit (1 h 22 min at 12 between fits) |
-| 8 | `predicted` on `$M`: two `--shard 0\|1 --shards 2` processes, then `--shards 1` (flags as in [fold-0 commands](../../../ongoing/ranker-fold0.md#commands)) | GPU | missing pairs only: about 0.3-1M [est.], 10-35 min at 460 pairs/s |
+| 8 | `predicted` on `$M`: two `--shard 0\|1 --shards 2` processes, then `--shards 1` (flags as in [fold-0 commands](fold0-sets.md#commands)) | GPU | missing pairs only: about 0.3-1M [est.], 10-35 min at 460 pairs/s |
 | 9 | `$P.build_crossencoder_caches iceberg-predicted --output $M --packs '["'$N'"]' --weights $G/iceberg-gen/inten/export/iceberg.pt --batch 128` | GPU | the same pairs, about 0.6-1.8 h at 637 s per 100,000 |
 | 10 | `$P.build_crossencoder_caches references --output $M --joint $J --packs '["'$N'"]'` | CPU | about 1 min (40 s) |
 | 11 (flag only) | `$P.build_crossencoder_caches analogues --output $M --pack $N --joint $J` | GPU | about 2.4 h for 86,855 molecules at tier A's 10 a second |

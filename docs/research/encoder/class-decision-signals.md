@@ -150,7 +150,7 @@ new substances (few references, high IDs).
   out correct database ones, so a common score is not a class decision [local, .148 class 3 against .316 class 1].
 - **MS2Mol** (Enveda): its confidence scorer's top 10% reach 63% close-match [verified, abstract via search].
   Kaggle participants keep a protected database list above generated candidates (.464 against .456, unverified,
-  [backlog](../../backlog/untried-ideas.md#retrieval)).
+  [backlog](../../backlog/untried-ideas.md#inference-only-tools)).
 
 No CASMI entry published a "do not trust retrieval" rule; COSMIC's FDR cut-off is the nearest thing.
 

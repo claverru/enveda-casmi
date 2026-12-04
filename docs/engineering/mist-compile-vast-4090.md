@@ -30,5 +30,5 @@ on Vast, fold 3 locally, fold 1's input) were discarded.
   like the 3090: .98 / .88 / .79 at steps 99 / 499 / 1,199). It runs with model compile off (~67 min a fold).
 - Speed: 2 MIST passes take ~7.5 min on the 4090 (3090: ~14), first estimated at about 50 min a fold; with model compile off it measured ~67 min a fold.
 - MIST folds 1–2 were retrained locally, 3–4 on Vast; the dispatcher reran all four joints
-  ([current state](../ongoing/upstream-rebuild.md#current-state)).
+  ([current state](../validation/runs/upstream-rebuild-reads.md#fixed-glacier-and-folds-1-4-2026-11-30-to-12-01)).
 - Fold 1 annotations: 1,579,475 rows, 226,262 structures.

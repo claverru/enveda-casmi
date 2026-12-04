@@ -3,7 +3,7 @@
 The ranker's candidates carry GLACIER's predicted peaks only. ICEBERG's are a second view of the same candidate, and in the
 stack they add on the board (submission 29, .442 against .431). This line gives the ranker ICEBERG's peaks, from the
 generator-plus-intensity fine-tune of [ICEBERG generator fine-tune](../iceberg-generator-finetune.md). Status: the tier-A store build is paused and
-overtaken by [data splits](../../../data/data-splits.md) (2026-11-20); the arms wait for the fold-0 caches. Since 2026-11-20 `iceberg-predicted` writes to the shared store (`stores/iceberg`, keyed by structure key) and no longer reads a set's own `predicted-iceberg/chunks`, so the paused tier-A build cannot be resumed as written below ([ranker fold-0 sets](../../../ongoing/ranker-fold0.md#design)).
+overtaken by [data splits](../../../data/data-splits.md) (2026-11-20); the arms wait for the fold-0 caches. Since 2026-11-20 `iceberg-predicted` writes to the shared store (`stores/iceberg`, keyed by structure key) and no longer reads a set's own `predicted-iceberg/chunks`, so the paused tier-A build cannot be resumed as written below ([ranker fold-0 sets](fold0-sets.md#design)).
 
 ## Code (2026-11-20, untested)
 

@@ -13,7 +13,7 @@ Status: picked model below; iteration stopped (user, 2026-11-23 16:00) with no a
   10,358 steps of 128).
 - No training row shares a structure, metric key or raw InChIKey first block with the hold-out (checked 2026-11-23).
 - The released weights trained on MassSpecGym's training fold, which holds 4,533 fold-0 structures: the read leaves
-  them out, and the next ranker masks or reads them apart ([ranker queue](../../ongoing/ranker-queue.md)).
+  them out, and the next ranker masks or reads them apart ([fold-0 forward leak](one-model-ranker/fold0-forward-leak.md)).
 - COCONUT is 30% of the training rows (22% after the cap) but 9% of the distinct structures (about 19k): RIKEN,
   GNPS and MoNA hold many spectra a structure, `enveda-180` (656k rows) is synthetic.
 
@@ -149,7 +149,7 @@ inflated; board scores are unaffected.
 
 ## Fold-0 rebuild recipe and reads (2026-11-29)
 
-The GLACIER of the [upstream rebuild](../../ongoing/upstream-rebuild.md) (plan and open decisions there), retrained on the
+The GLACIER of the [upstream rebuild](upstream-rebuild-reads.md) (recipe per fold there), retrained on the
 role table's fold 0 after the 2026-11-29 board losses. Code changes are in `scripts/adhoc/finetune_glacier.py`,
 `scripts/adhoc/build_glacier_magma_cache.py` and `src/enveda_casmi/evaluation/glacier_ood.py`, all reviewed:
 
@@ -188,6 +188,54 @@ v14 uses strict.
 - **Winner:** the 1e-4 arm resumed from 1 pass; the stop rule fired at 2.0 passes (reads 1.0 .577, 1.5 .570, 2.0 .576);
   0.5-pass cooldowns: 1.0 → .583 / .565 strict, 2.0 → .587 / .562 (reframe .583, ext NP .581, e180 .605, negative .593).
   Done 17:44; **pick 2.0 + cooldown** (user), `forward-models/glacier-fold0-all-winner.json`; P = 2.0 for folds 1–4.
-- **Fixed-code retrain (2026-11-30):** in progress, see the [plan](../../ongoing/upstream-rebuild.md#current-state). Its reads
-  are not comparable with the ones above (fixes #1, #3, #7, #14 of the
-  [bug-fix batch](../../research/review/2026-11-29-code-audit/fix-status-2026-11-30.md)).
+- **Fixed-code retrain (2026-11-30):** `glacier-fold0-fixed`, the same recipe on the bug-fix batch's `merge` branch
+  (fixes #1, #3, #7, #14 of the [bug-fix batch](../../research/review/2026-11-29-code-audit/fix-status-2026-11-30.md)),
+  trained on the gcloud L4 VM; its reads are not comparable with the ones above. Shipped as sub 82 (.417, −.008 against
+  sub 79); folds 1-4 then ran the fixed recipe at 1.0 pass + 0.5-pass cooldown as `glacier-fold{1..4}-fixed`
+  ([upstream rebuild](upstream-rebuild-reads.md#fixed-glacier-and-folds-1-4-2026-11-30-to-12-01)).
+
+## Fold-0 sqrt retrain (2026-12-02, no-go)
+
+`forward-models/glacier-fold0-sqrt` (script `outputs/training/logs/glacier-fold0-sqrt.sh`): the fixed fold recipe
+(released `glacier-msg`, `--magma-cache magma-cache-all`, fragment learning rate 1e-4, 1.0 pass, then a 0.5-pass
+cooldown) with square-rooted targets and a training-only enveda-180 instrument token. Trained 14:02-14:52, cooldown to
+15:08; checkpoint `cooldown/step-42281-0.5/checkpoints/final.ckpt`, export `export/glacier.pt`. The sqrt-target and
+token code was reverted (never committed), so this five-column checkpoint no longer loads on the live tree. Go bar for
+folds 1-4: at 100 peaks, strict above .588 (the post-hoc sqrt read of `glacier-fold0-fixed`) with e180 timsTOF not
+below .609.
+
+Gate reads (`forward-models/reads-sqrt-gate`), glacier score / strict / reframe timsTOF / ext NP / e180 timsTOF ↑:
+
+| Read | Score | Strict | reframe | ext NP | e180 |
+|---|---|---|---|---|---|
+| `glacier-fold0-fixed`, 16 peaks at 20, 40 eV (the store then) | .586 | .566 | .577 | .592 | .596 |
+| new, 16 peaks at 20, 40 eV | .590 | .567 | .593 | .574 | .610 |
+| `glacier-fold0-fixed`, 100 peaks at 20, 40, 60 eV | .599 | .580 | .589 | .606 | .609 |
+| the same, post-hoc sqrt (the bar) | .604 | .588 | .599 | .615 | .593 |
+| new, 100 peaks at 20, 40, 60 eV | .598 | .588 | .598 | .589 | .617 |
+| new, the same squared back | .589 | .585 | .586 | .572 | .625 |
+
+Truth against the best same-formula rival on fold-0 inner-fold-0 undocumented class 2 (`diag_np_part34.py`,
+entropy preference at 100 peaks unless noted); the new model's native output is sqrt-space, so it compares with the
+old model's post-hoc sqrt column:
+
+| Slice | Old native | Old post-hoc sqrt | New native | New squared |
+|---|---|---|---|---|
+| COCONUT, ranker wrong (n=52) | 61.5% | 73.1% | 65.4% | 71.2% |
+| COCONUT, all (n=104) | 71.2% | 74.0% | 69.2% | 74.0% |
+| enveda-180 (n=26) | 57.7% | 53.8% | 57.7% | 57.7% |
+| COCONUT ranker wrong, 16 peaks at 20, 40 eV | 57.7% | | 67.3% | |
+| COCONUT ranker right, 16 peaks at 20, 40 eV | 80.8% | | 71.2% | |
+
+- The enveda-180 column of the atom encoder moved away from QTOF's (cosine .76 after training; QTOF's own column moved
+  .91 from the released one), but on reframe timsTOF (n=29) scoring as Orbitrap still beats QTOF (entropy .512 against
+  .546 before, .503 against .530 now); on fold-0 COCONUT QTOF lists (n=29) the preference fell from 69.0% to 51.7%.
+- Untargeted checks held: breakpoint recall .646 against .646 on COCONUT; [M+Na]+ preference rose (52.9% to 76.5%),
+  [M-H]- fell (66.7% to 50.0%), all small slices.
+- **Verdict:** sqrt training does not beat reading the old model in sqrt space, strict only ties the bar (.588), and
+  the token did not remove the QTOF penalty; folds 1-4 were not trained
+  ([postmortem](../../research/encoder/forward-models/assessment.md#fold-0-sqrt-retrain-why-it-did-not-help-2026-12-02)).
+- The ranker already square-roots stored heights (`crossencoder/model.py` `height_in(height.sqrt())`), so the
+  post-hoc sqrt gain is largely in place; the stores lacked budget: 100 peaks at 20, 40 and 60 eV read +.014 strict
+  over 16 at 20 and 40 eV on the same GLACIER. That became the
+  [wide store and wide match](one-model-ranker/clean-ranker-line.md#wide-glacier-store-and-wide-match-statistics).

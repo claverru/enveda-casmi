@@ -1,7 +1,7 @@
 # Post-Phase-3 48-hour queue (2026-11-28 to 2026-11-30)
 
 Run logs of the queue that followed the clean fold-0 plan's Phases 1-3, superseded on 2026-11-29 by the
-[fold-0 upstream rebuild](../../../ongoing/upstream-rebuild.md). Times are CET on 2026-11-28 unless a later date is
+[fold-0 upstream rebuild](../upstream-rebuild-reads.md). Times are CET on 2026-11-28 unless a later date is
 stated in the entry.
 
 | Read when | Document |

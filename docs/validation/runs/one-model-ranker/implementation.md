@@ -1,6 +1,6 @@
 # One-model ranker: implementation (milestone 1 code and stage 0)
 
-**Set superseded (2026-11-20):** tier A (`held_out.parquet`, `probe-isomer-negatives-20k`) and the fold-0 validation draw are replaced by the hold-out of [data splits](../../../data/data-splits.md); the runs here used the old sets. The new sets, the fold-based fit and score, and the shared predicted-peak stores are in [ranker fold-0 sets](../../../ongoing/ranker-fold0.md); the `select`, `validation`, `pin`, `check` and `control` stages named below are gone.
+**Set superseded (2026-11-20):** tier A (`held_out.parquet`, `probe-isomer-negatives-20k`) and the fold-0 validation draw are replaced by the hold-out of [data splits](../../../data/data-splits.md); the runs here used the old sets. The new sets, the fold-based fit and score, and the shared predicted-peak stores are in [ranker fold-0 sets](fold0-sets.md); the `select`, `validation`, `pin`, `check` and `control` stages named below are gone.
 
 Code for the [one-model ranker design](../../../research/encoder/one-model-ranker-design.md) (sections 1-7; milestone 2 is not built). Written 2026-11-18
 without GPU or real data: only `ruff`, `--help` of every script, and CPU runs on synthetic tensors and a tiny synthetic
@@ -21,7 +21,7 @@ truths, world head, own reference) and the guesses at the design are in
   `reference.npy`, `raw_mz.npy`, `raw_height.npy`, `raw_rank.npy`, `raw_slot.npy`, `raw_class.npy`, `condition_slots.npy`,
   `condition_vector.npy`, `partners.npy`; the registry `structures.parquet` and `fingerprints.npy` (append-only);
   `predicted/` and `predicted-iceberg/` (`pair_rows.npy`, `predicted_mz.npy`, `predicted_height.npy`), copied from the
-  shared store (`stores/glacier`, `stores/iceberg`, keyed by structure key x condition class; [ranker fold-0 sets](../../../ongoing/ranker-fold0.md#design)).
+  shared store (`stores/glacier`, `stores/iceberg`, keyed by structure key x condition class; [ranker fold-0 sets](fold0-sets.md#design)).
 - **Pack** `<set>/packs/<name>/` (one per joint model): `probabilities.npy`, `peaks.npy`, `peak_counts.npy`,
   `bit-embedding.npz`, `top_formulas.npy`, `spectral-class{1,2}.parquet`, `fingerprint-class{1,2}.parquet`,
   `novo-masked-<split>.parquet`, `novo-class1-<split>.parquet` (one file per split drawn; `candidates` reads them all) with
@@ -61,7 +61,7 @@ adduct prior built before this need `build_crossencoder_lists.py` and `fit_adduc
 
 ## Open items
 
-**Status (2026-11-30):** these items were written on 2026-11-18, before any real run. Since then the code ran end to end: tier-A and fold-0 builds and fits ([run logs](INDEX.md)) and the kernel path (`predict_ranker.py`, shipped in every ranker submission since sub 38); the tier-A items (select, bar rows, external groups) belong to sets that the [role-table hold-out](../../../ongoing/ranker-fold0.md) replaced. Read the list as the record of what was unmeasured then; still open work is in the [ranker queue](../../../ongoing/ranker-queue.md).
+**Status (2026-11-30):** these items were written on 2026-11-18, before any real run. Since then the code ran end to end: tier-A and fold-0 builds and fits ([run logs](INDEX.md)) and the kernel path (`predict_ranker.py`, shipped in every ranker submission since sub 38); the tier-A items (select, bar rows, external groups) belong to sets that the [role-table hold-out](fold0-sets.md) replaced. Read the list as the record of what was unmeasured then; running work is in [ongoing work](../../../ongoing/INDEX.md) and untried ideas in the [backlog](../../../backlog/untried-ideas.md#ranker-retrains).
 
 - **Real-data run.** Nothing past the synthetic checks ran. Expect fixes at the first real build, most likely in
   `encode` (spectral queries inside the joint memory), `candidates` (formula layout of the top-formula hash, the
@@ -88,7 +88,7 @@ adduct prior built before this need `build_crossencoder_lists.py` and `fit_adduc
 - **The new attention block is unmeasured.** Its mask is (molecules, 1, candidates x stream, 385) booleans a forward;
   memory and speed need stage 0c, and `--tokens` needs re-setting because the budget now counts memory tokens.
 - **Validation is one read.** A crashed run has no read; the last checkpoint is written only at the end.
-- **Reuse of the comparator store** (620,858 structures) for predicted peaks is not wired. The ranker's own stores are shared across sets since 2026-11-20 ([ranker fold-0 sets](../../../ongoing/ranker-fold0.md#design)).
+- **Reuse of the comparator store** (620,858 structures) for predicted peaks is not wired. The ranker's own stores are shared across sets since 2026-11-20 ([ranker fold-0 sets](fold0-sets.md#design)).
 - **Kernel path written** (`scripts/pipeline/predict_ranker.py`, 2026-11-18). It replaces predict.py's retrieval, scorer, GLACIER rerank and union. A CPU smoke check on 8 visible-test molecules with a random ranker wrote a valid submission in 3 min 10 s, with a peak RSS of 16.7 GB. The pseudo-hidden run, the GPU paths on T4 and the `--member-names` branch are not yet run. Debt: a pipeline script imports `scripts.adhoc.build_crossencoder_caches` (the stage classes) and, through it, `mine_coconut_class2`; these belong in `src` once the path is kept. **Milestone 2** is not started.
 - `inference/retrieval.py` and `pipeline.py` are untouched (the shipped kernel path); `BernoulliCut` plugs into
   `PoolIndex` in their place.

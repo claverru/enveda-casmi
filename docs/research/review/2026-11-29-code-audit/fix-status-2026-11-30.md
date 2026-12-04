@@ -2,7 +2,7 @@
 
 Which audit fixes are in the live tree, which are held as patches and what each class changes. Records of the fix loops:
 [audit 3 review](audit3-review.md), [bug list](audit4-bugs.md), [fix pass](audit4-fix-pass-1.md), [review](audit4-review-1.md).
-Moved from the [upstream rebuild](../../../ongoing/upstream-rebuild.md) plan.
+Moved from the [upstream rebuild](../../../validation/runs/upstream-rebuild-reads.md) plan.
 
 ## Batch of 2026-11-30 00:30 (audit 3)
 
@@ -34,7 +34,7 @@ retry at 2 workers on a crash) and the ranker chain once the running holdout dra
 Made in a scratch clone (deleted 2026-11-30; merged code in `logs/deferred-fixes/fixes4-merge.patch`), reviewed.
 15 fixes go into the live tree right after the step-7 code freeze (`logs/deferred-fixes/apply-fixes4-after-freeze.sh`,
 patch `fixes4-merge.patch`), so the definitive kernel keeps the pack's code; the GLACIER fixed retrain runs on its `merge`
-branch ([plan](../../../ongoing/upstream-rebuild.md#current-state)).
+branch ([plan](../../../validation/runs/upstream-rebuild-reads.md#fixed-glacier-and-folds-1-4-2026-11-30-to-12-01)).
 
 - **Change what GLACIER learns and reads:** #1 fragment loss on null-energy rows (197,593 of 1,389,823 fold-0 tree rows were
   left out, all of GNPS), #3 electron-mass correction on targets in both pipelines, #7 Multiplex as Orbitrap, and #14

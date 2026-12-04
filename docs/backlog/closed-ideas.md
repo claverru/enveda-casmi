@@ -18,9 +18,37 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
 - Formula: the autoregressive formula head.
 - Validation that needs retrained upstream models: natural-product retrieval from 5-fold joint models, a scaffold
   split, the MassSpecGym MCES benchmark, the fixed-noise ELBO screen.
+- A standalone spectrum-to-structure scorer (contrastive spectrum to Morgan fingerprint, hard same-formula negatives)
+  fused with the ranker ensemble by rank fusion, from a public-stack gap analysis: a new upstream model family against
+  the one-model-ranker rule.
 
 ## Retrieval and ranking
 
+- **Derivative candidates in the ranker's training packs** (closed 2026-12-04). S99: S94's recipe plus `--derivatives`
+  on pack `definitive-deriv`, with the training pool priors ported to the kernel's de novo and derivative rows (parity
+  on 40 fold-0 holdout molecules). Board .444, −.022 against S94 (.466), although the fold-0 read gained +1.1
+  board-like points ([ranker queue](../ongoing/ranker-queue.md), [submissions](../validation/submissions.yaml)). The
+  kernel ran clean (parity on 40 molecules, 10 of 10 visible rank 1 equal to S94). Paired autopsy on the 86,646 novel
+  non-MassSpecGym inner-fold-0 lists of the five packs, S99 against S94:
+  - derivative-only decoys took rank 1 on natural-product lists: world-1 COCONUT .738 → .713 (10.8% of undocumented
+    COCONUT lists won by one), world-0 COCONUT .828 → .820. Training taught an inverted prior signal: derivative-only
+    truths always had masked priors, while `pool_key_priors` gave real priors to derivative-only decoys found in the
+    pool, so a derivative-only candidate with no prior scored above one with a prior (pack 0, world-1 COCONUT median
+    logit −6.75 against −9.11);
+  - `derivatives_in` has no family dropout, unlike priors (`--prior-drop`), wide match and analogues; its input weight
+    norm grew to 8.19, about twice the other scalar inputs. Derivatives fired on 36% / 29% / 53% of world 0 / 1 / 2
+    non-`enveda-180` truths, with the parent guard dropped so `enveda-180` series served as parents;
+  - the local read's +1.1 came from `enveda-180` (world 0 +3.7, world 1 +1.2) and from S94's local pack having no
+    derivatives at all, while S94's kernel already runs the derivative channel zero-shot (+.006, sub 65).
+
+  A retrain would need derivative-only decoys out of the prior inversion and dropout on `derivatives_in`. The
+  full-pool derivative index with a plausibility prior and parent-spectrum similarity is closed with it; wider settings
+  zero-shot on the plain ranker and mass-shifted spectral-neighbour edits stay [untried](untried-ideas.md).
+- **Merging the 25 inner-fold rankers by probability, and sharper rank fusion** (closed 2026-12-04). One
+  softmax(logit / 0.5) average over all 25 members in place of rank fusion: S97 .465, −.005 against S95 (.470), as sub
+  87's probability merge lost at T 1 (.399 against .411). Softmax(logit / 0.5) averaging inside units: S96 .469, −.001.
+  Rank fusion with k 0 (1/rank): S98 .470, listed just above S95, a rounding-level gain. The merge stays rank fusion
+  over the plain logit mean; no further temperature or k sweeps.
 - **ICEBERG as isomer evidence beside GLACIER, and distilling it into GLACIER** (closed 2026-12-03). On S93's
   rankings, inner fold 0 of the five packs, matched-peak cosine (0.01 Da, 16 peaks at 20 and 40 eV) of truth against
   the rival (`outputs/training/logs/class2_iceberg_check.py`, outputs in
@@ -37,7 +65,7 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
   into GLACIER are not worth building.
 - **GLACIER sqrt targets and an enveda-180 instrument token** (closed 2026-12-02): fold 0 retrained, strict .588
   against the post-hoc sqrt read of the old model .588 (a tie), ext NP .589 against .615; no QTOF fix
-  ([result](../ongoing/glacier-sqrt.md#fold-0-result)). Its other half, the wider store (100 peaks at 20, 40 and 60 eV),
+  ([result](../validation/runs/glacier-finetune.md#fold-0-sqrt-retrain-2026-12-02-no-go)). Its other half, the wider store (100 peaks at 20, 40 and 60 eV),
   shipped as `--wide-match` in S93 (.445) and as wide tokens in the inner-fold rankers. A sqrt-trained GLACIER's outputs
   must be squared back before storing, since the ranker takes the square root of stored heights.
 - **GLACIER: keep the natural-product gain past pass 1** (closed 2026-12-02): novel COCONUT peaked at pass 1 and fell
@@ -60,7 +88,7 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
   - ±200 Da library analogues: sub 57 .405, zero-shot sub 78 .444 (−.011 against 69);
   - test-set molecular networking: sub 64 .450 (+.001 against 53), kept in sub 68 onwards;
   - 1-step derivatives: zero-shot in sub 65 (+.006, kept); training on them is open in
-    [untried ideas](untried-ideas.md#top-priority-class-3-recall-and-natural-product-ranking-2026-12-03), with the
+    [untried ideas](untried-ideas.md#ranker-retrains), with the
     natural-product priors.
 - **Depositor priors** (data fix C3, closed 2026-11-23): PubChem depositor classes and the adduct-pattern prior as
   `--extra-priors`; sub 53 .449 (+.007), in every ranker since ([depositor priors](../research/encoder/depositor-priors.md)).
@@ -76,7 +104,7 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
   against its parent. Submission 49 (the champion's ICEBERG step, .90 scope) −.011; 54 (GLACIER and ICEBERG peaks
   blended per block) −.022; 55 (L1 blend, open lists only, on sub 53) −.019. As trained tokens (46) it was fitted on
   leaked fold-0 truths. Distillation into GLACIER is closed above; an
-  ICEBERG store for training is too costly ([ranker queue](../ongoing/ranker-queue.md)).
+  ICEBERG store for training is too costly ([store cost](../validation/runs/one-model-ranker/fold0-sets.md#cost)).
 - **Known structures and library search** (closed 2026-11-11): built as the spectral and fingerprint lists of the
   inference (`src/enveda_casmi/inference/retrieval.py`): the kNN bank's structures by spectrum-embedding cosine, and
   the labelled set plus the 85.8M PubChem + COCONUT pool by predicted-fingerprint cosine, both within ±10 ppm.

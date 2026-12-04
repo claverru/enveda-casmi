@@ -1,12 +1,12 @@
 # Ranker and submission on the new joint (plan, 2026-11-24)
 
-Status: superseded plan, kept for its procedure, set-up commands and times. The joint it names was stopped ([joint with DCA](../joint-listfree-dca.md)); the live plan is the definitive-joint packs in the [upstream rebuild](../../../ongoing/upstream-rebuild.md). Quota figures and the control decision below are of 2026-11-24.
+Status: superseded plan, kept for its procedure, set-up commands and times. The joint it names was stopped ([joint with DCA](../joint-listfree-dca.md)); the live plan is the definitive-joint packs in the [upstream rebuild](../upstream-rebuild-reads.md). Quota figures and the control decision below are of 2026-11-24.
 
 What runs after the joint of [joint on the list-free encoder with DCA](../joint-listfree-dca.md) is picked, to train a
 one-model ranker on it and submit. Every step uses the code with today's fixes: the class-3 fingerprint ranks, the
 measured-mass ranker queries and adduct prior, the MassSpecGym-free fold-0 read
 ([fixes](implementation.md#class-3-fingerprint-ranks-2026-11-24)), and the ranker fixes made after.
-Commands follow [ranker fold-0 sets](../../../ongoing/ranker-fold0.md#commands); `P="nice -n 19 .venv/bin/python -m scripts.adhoc"`.
+Commands follow [ranker fold-0 sets](fold0-sets.md#commands); `P="nice -n 19 .venv/bin/python -m scripts.adhoc"`.
 
 ## Strategy (user, 2026-11-24)
 

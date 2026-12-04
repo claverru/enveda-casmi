@@ -123,7 +123,7 @@ Needs the rebuilt rule-2 MIST and joint annotations. About 300 steps with `TORCH
 - `docs/ongoing/overnight-48h-queue.md` (68, 151, 285-288, 322, 387, 426, 515, 837, 885, 892): mark `--blend`, `--mist-weight` and `fit_mist_calibration.py` as removed; cite the commit.
 - `docs/ongoing/encoder-mist-distill.md` (20, 30): `--mist-weight 0.5` in the recipe.
 - `docs/ongoing/INDEX.md` (16): "`--mist-weight 0` skips MIST".
-- `docs/ongoing/upstream-rebuild.md` (72-90): record what landed (BCE form, augmentation, the decision on defect 2).
+- `docs/ongoing/upstream-rebuild.md` (72-90; deleted 2026-12-03, durable parts in `docs/validation/runs/upstream-rebuild-reads.md`): record what landed (BCE form, augmentation, the decision on defect 2).
 - `docs/research/encoder/joint-pipeline-next.md` (148): the `--mist-weight 1` arm can no longer be run.
 - `docs/validation/runs/modular-pipeline/first-runs.md` (109) and `overnight-mist-arms.md` (118, 126, 127): run records; note the flag and `formula_only` are removed.
 - No edit: `docs/data/registry.md` (129, 134, 234, 236, 239) and `docs/validation/submissions.yaml` (107) describe existing datasets and submissions that do contain `blend.json`.

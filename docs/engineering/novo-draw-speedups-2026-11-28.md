@@ -112,7 +112,7 @@ top-4 formula lists the draw samples from (`crossencoder/stages.py:226-247`); re
 
 Step 2.4 draws on `joint-clean-fold0-e2e` once trained and exported, into the `clean-e2e` pack of
 `fold0-clean-e2e/holdout` (both worlds), `external/e180-replay-clean-e2e` and the benches
-([layout](../validation/runs/one-model-ranker/implementation.md#layout), [commands](../ongoing/ranker-fold0.md#commands)). The
+([layout](../validation/runs/one-model-ranker/implementation.md#layout), [commands](../validation/runs/one-model-ranker/fold0-sets.md#commands)). The
 profile uses `joint-clean-fold0`: same decoder architecture, so shard rates carry over; check the first e2e shard.
 
 **Found on the way.** The current sampling path has no [catalogue](optimization-reference.md#2-catalogue) row and no T4

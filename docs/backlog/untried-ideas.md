@@ -1,163 +1,123 @@
 # Untried ideas
 
-Ideas not yet run, with the evidence behind each. Built, measured or dropped ideas are in
-[Closed ideas](closed-ideas.md); active work is in [Ongoing work](../ongoing/INDEX.md). Board values are public
-leaderboard MRR@25; "board-like" is the [validation metric that tracks it](../research/evaluation/board-like-metric.md).
+Ideas not yet run, with the evidence behind each, ordered for the slots left: the merger deadline is 2026-12-07 and
+final submissions 2026-12-14 (five a day). Upstream models (encoder, MIST, joint, decoder, GLACIER weights) are frozen;
+ideas that retrain them are [closed](closed-ideas.md#dropped-2026-12-03-upstream-model-training). Each idea is a single
+change against the incumbent: the board decides, local reads only catch breakage. Built, measured or dropped ideas are
+in [Closed ideas](closed-ideas.md); active work is in [Ongoing work](../ongoing/INDEX.md). Board values are public
+leaderboard MRR@25.
 
-## Top priority: class-3 recall and natural-product ranking (2026-12-03)
+## Where the gap sits
 
-**Where the gap sits (S93 `clean-full-blind` reads, inner fold 0 of the five packs).** Truth listed / in the top 25 /
-MRR@25: class 1 .994 / .991 / ≈.81, class 2 .970 / .966 / ≈.76, class 3 .586 / .586 / ≈.43. Once listed, the truth is
-almost always in the top 25, so the loss is retrieval (class 3) and reordering the top 25 (all classes); weighted by
-the class prior 22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. The public board has about 130 molecules
+**Board.** S98 (five inner-fold rankers a unit, logits averaged, rank fusion with k 0) .470 is the best, just above
+S95 (k 1) .470; S94 (inner ranker 0 alone) .466. The public top is about .52. The board has about 130 molecules
 (`ishankarnick` .512 notebook: rank 1 alone .464, ranks 1-2 .500, all 25 .509), so one molecule moves it by about
 .004-.008 ([fundamental-ideas read](../research/public-notebooks.md#fundamental-ideas-for-our-setup-2026-12-02)).
 
-1. **Derivative candidates built into the training packs.** S93's recipe with the kernel's derivative channel
-   (`DERIV_TOP_K` 20 a list, `DERIV_MIN_COS` .55, `DERIV_MAX_PARENTS` 40) added to the five packs' candidates, not
-   replacing de novo (dropping de novo cost −.017, sub 83), as one change against S93.
-   - Class-3 retrieval by channel: every listed class-3 truth comes from de novo, .587 of non-COCONUT molecules
-     (n = 51,965) but only .055 of COCONUT ones (n = 12,637). The packs hold no derivative candidates (pack 1 class 3:
-     0 rows with `deriv_rank` ≥ 0 against 991,194 de novo rows), so S93-era rankers meet derivatives only zero-shot in
-     the kernel, where they gave +.006 (sub 65). Training with derivatives reached the board only in sub 60 (.426),
-     together with library match, energy bands, match statistics and GLACIER v14, so it was never isolated.
-   - Recall gate (2026-11-25, `fold0-priors-e4`): 41.6% of missing class-3 novel COCONUT truths are strict 1-step
-     biosynthetic derivatives (±Me, ±OH, ±O, ±Ac, ±sugar, ±H2) of a COCONUT, LOTUS or training structure (listed
-     recall upper bound 16.7% → 51.4%). Public: the 47.7M 1-step virtual natural-product pool (`casmi26-vt0`) gave
-     +.004 to +.008 paired, Engine-1 analogue derivation +.002 ([public top
-     notebooks](../research/review/2026-11-24-public-top-notebooks.md)).
-   - Follow-up if it lifts the board: a full-pool derivative index with a leave-one-out plausibility prior and
-     parent-spectrum similarity as ranker inputs, replacing `derivatives.py`, which searches 40 fingerprint-cosine
-     parents with no prior (public parent spectra +.001 to +.002, analogue channel +.005 in
-     `josepedrosolano/casmi26-v66ag` .517). First check: recall@25/@50 on the 329 missing fold-0 class-3 COCONUT
-     truths, current against full-pool. The decoder's analogue start (under [Sampling and
-     inference](#sampling-and-inference)) could refine rule edits it cannot reach.
-   - Second follow-up: wider derivative settings (`DERIV_MIN_COS` .55 → .45, `DERIV_MAX_PARENTS` 40 → 100,
-     `DERIV_TOP_K` 20 → 35); 40-64% of out-of-distribution molecules get no derivative today. Training and kernel
-     must use the same settings, so this is a retrain, not a kernel switch.
-2. **Natural-product recall before the ranker.** `preranker.json` cuts 85.8M PubChem and COCONUT structures to 100
-   with a linear formula using unsigned ppm error and no natural-product priors, blind to timsTOF's about −1.5 ppm
-   shift (median `|ppm|` 2.02 on `enveda-180` against 0.19 on MassBank). Change: a pre-ranker with signed ppm error and
-   COCONUT, LOTUS and NPAtlas membership, plus a learned natural-product likeness (`NPX`, LightGBM on NP registries
-   against `enveda-180` synthetics) as ranker prior columns beside `coconut`. Public: the 710k train ∪ COCONUT ∪ LOTUS
-   pool with `NPX` about +.004, `E180X` +.001. Anti-inversion: only 9.3% of class-2 and 2.7% of class-3 truths in
-   `fold0/holdout` are COCONUT and 66-79% are `enveda-180`, so a naive fit inverts `NPX`; pair it with NP-reweighted
-   training or a decoupled prior head. `npx_v2` and `e180_only_non_np` priors (`priors.py`) went to the board only
-   inside Clean Pack v3 (subs 66/67, .405 / .416) with other changes, trained on enveda-180-heavy folds. An earlier local read of NP-likeness and COCONUT fields gave no gain ([data
-   rules](../data/data-rules.md)). First check: truth recall in the top 100 on masked class-2 `enveda-np-examples`,
-   current against the new pre-ranker.
-3. **More timsTOF natural-product queries with other-instrument references in training.** `yuna5577`'s leak-free
-   benchmark: timsTOF natural products matched against other instruments' libraries get the answer first 86.8% of the
-   time, and with the answer removed the match still promotes a wrong structure for 32% (4% on enveda-180).
-   - Reference check (2026-12-02, `outputs/training/logs/class1_reference_check.py`): of 166,326 class-1 lists in the
-     five packs, 53% are enveda-180 and 97% of those have no reference outside enveda-180; the board's case, a timsTOF
-     query with only other-instrument references, is 2,948 lists (1.8%), 716 of them natural products. Reweighting
-     alone cannot teach it; it needs more such queries.
-   - Class-2 breakdown (clean ranker, `class2_np_breakdown.py`, n = 343 undocumented novel COCONUT): truth at rank 1
-     52%, ranks 2-5 19%, 6-25 12.5%, below 25 5%, not listed 11%. Wrong winners share the truth's formula in 90% but are
-     far from it (Tanimoto median .30); 31% come from the library spectral list, 24% from de novo.
-   - GLACIER on those isomers (`class2_glacier_check.py`): where the ranker is wrong it prefers the truth in 48%
-     (n = 126, fits .30 against .29), so for natural-product isomers the forward model is the bottleneck. Neither
-     ICEBERG adds isomer signal ([closed](closed-ideas.md#retrieval-and-ranking)).
-4. **MassSpecGym-train natural products back into classes 2 and 3** (about 10.7k more COCONUT structures; fold-0
-   candidate rebuild about 1.8 h). They are in GLACIER's training, so their lists need GLACIER inputs hidden or masked
-   (`--mask-seen-forward`).
-5. **Revisit the inference-only tools on S93's kernel (user, 2026-12-03).** Hand-coded overrides were ruled out to
-   keep the ranker from learning shortcuts; each is now worth a single-change board test on top of S93, since local reads
-   have mispredicted the board. Candidates, with their history:
-   - Demote labelled decoys in open lists (best spectral match below .90: every spectral structure except the best
-     match demoted): +.001 on the stack (sub 38), never on the board with the ranker. S93's five-pack reads: board-
-     weighted .6219 → .5985 (class-1 W0 .809 → .701, undocumented COCONUT .548 → .555); soft penalties also negative.
-   - Lock the spectral leader when the best match is at or above .90: +.004 on the stack (sub 10); the raw-peak shield
-     at ≥ .95 on the ranker gave ±.000 (sub 74 against 69). S93's reads: .6219 → .5991 at ≥ .90, .6210 at ≥ .98.
-   - Deeper pool lists: depths 150 / 250 / 500 gave −.001 / −.003 / ±.000 (subs 45 / 43 / 44) on S41's ranker, which
-     trained on hard lists of about 64 candidates; S93 trains on whole lists, so its answer may differ. Packs are built
-     at depth 100, so candidates 101 onwards stay unseen in training: train at the depth the kernel uses (packs and
-     GLACIER pairs at depth 200), riding on the next retrain. S94 scored in 213 of 540 minutes; profile depth 200 first.
-   - Explicit same-formula pool union (the top predicted formula's `FormulaPool` members): +.001 on the stack
-     (sub 11), never split from depth on the ranker.
-   - Own collision energy for the predicted peaks: +.001 on the stack (sub 36); the wide tokens add 60 eV, exact own
-     energy is not covered. Low value for the board: `enveda-180` is 100% at 20/40/60 eV and `enveda-np-examples` 76%
-     within ±5 eV of them (12% at 80 eV).
-   - Test-set networking after the five-unit merge instead of inside each unit, and the merge's RRF form (k, 1/rank
-     against 1/(1+rank)): untested; networking itself was +.001 (sub 64) and ±.000 later.
-   - ICEBERG, as a strictly same-formula, low-weight top-25 step (public `exp355` +.003). Local reads never showed
-     much: about +.015 [M+H]+ isomer RR within 1-2 SE for the blend
-     ([ICEBERG](../research/encoder/forward-models/iceberg.md)), and no isomer signal beyond GLACIER in the 2026-12-03
-     checks, yet it gained +.011 and +.007 on the stack's board (subs 29, 33). The four ranker ports lost on the board
-     (subs 48, 49, 54, 55: −.013 to −.022), but none was this narrow form
-     ([closed](closed-ideas.md#retrieval-and-ranking)).
-   Fold-ranker averaging per unit (S89 +.010) is already planned with the inner-fold rankers
-   ([ranker queue](../ongoing/ranker-queue.md)).
-6. **Temperature τ for the fold-ranker ensemble (user, 2026-12-03).** Sharpen each member's output before combining,
-   at the two combination steps of the five-ranker kernel (5 inner-fold rankers × 5 units):
-   - **Within a unit:** today the members' raw logits are averaged, which is linear, so a temperature changes nothing.
-     Averaging softmax(logit / T) over the members instead makes T a knob: large T gives back the logit mean's order,
-     small T tends to a vote over each member's top candidate. Choose T against the members' typical top-1 to top-2
-     logit gap. Two variations: within a unit only, keeping rank fusion across units; or within and between units, one
-     softmax(logit / T) average over all 25 members in place of rank fusion (sub 87's probability merge was this at
-     T = 1 with one ranker a unit).
-   - **Across units:** the merge is 1/(k + rank) with k = 1, and k acts as the temperature (smaller k weighs the top
-     ranks more). The board already favoured the sharper merge: rank fusion .411 against the probability merge's .399
-     (subs 88 and 87).
-   - **Next after S95-S97 (A: five-ranker mean, B: T 0.5 within units, C: one T 0.5 softmax average over 25):** if the
-     probability merge wins, T 0.35 and 0.7 around it; if rank fusion wins, k 0 and 0.5.
-   - **Also to try, inside the members:** one scalar on the attention logits (`crossencoder/model.py` `attend`, the
-     `scale` of `scaled_dot_product_attention`), on the cross-attention to the query spectrum, on the reader across
-     candidates, or on all; τ about 0.75-0.85 on the 25-member ensemble first.
-   - Evidence from the knee-abnormality competition (`../knee-abnormality`,
-     `docs/validation/results/pooling-and-attention/2026-10-22-attention-temperature.md`): on unseen data AUC fitted
-     a(τ) − v(τ)/N. Sharpening adds per-model variance that averaging removes. Single models gained from sharpening
-     only up to about the training attention width, while the 60-model ensemble kept gaining further: the board picked
-     τ 0.4-0.43 against 0.85 from local validation (S188 0.968, first of seven 0.968s). The ensemble part was never
-     explained locally.
-   - Board only: every inner-fold ranker trained on the other folds' packs, so no local read of the ensemble is
-     leak-free. Local reads only check for breakage.
+**Reads (S93 `clean-full-blind`, inner fold 0 of the five packs).** Truth listed / in the top 25 / MRR@25: class 1
+.994 / .991 / ≈.81, class 2 .970 / .966 / ≈.76, class 3 .586 / .586 / ≈.43. Once listed, the truth is almost always in
+the top 25, so the loss is retrieval (class 3) and reordering the top 25 (all classes); weighted by the class prior
+22 / 32.5 / 45.5 each is worth about .18-.20 of MRR. Every listed class-3 truth comes from de novo: .587 of
+non-COCONUT molecules (n = 51,965) but only .055 of COCONUT ones (n = 12,637).
 
-7. **Merged unique-peak GLACIER tokens (2026-12-03).** GLACIER's weights look capped (`glacier-fold0-sqrt` tied
-   `glacier-fold0-fixed` on strict out-of-distribution .5880 against .5882; [GLACIER sqrt](closed-ideas.md#retrieval-and-ranking)),
-   but the ranker's use of them is not. S94's tokens, the 16 strongest peaks at each of 20, 40 and 60 eV, repeat the
-   same m/z across energies: on fold 0's `predicted-wide` (5,000-50,000 rows) they cover a median of 28 unique peaks of
-   the store's 140, 55.3% of the merged sqrt mass (top 16 alone: 46.6% at 40 eV, 44.2% at 60 eV). Merging the three
-   energies by m/z (0.01 Da) into the 48 strongest unique peaks, each token carrying its three heights
-   (sqrt(h20), sqrt(h40), sqrt(h60)), gives 48 unique peaks and 72.4% of the mass at the same token count and speed
-   (64 tokens: 80.9%). Replaces S94's tokens; built from the `predicted-wide` stores on disk, no GLACIER rerun; the
-   kernel builds tokens the same way. Single change against the incumbent ranker recipe.
-8. **Wide match with linear power and energy bands (2026-12-03).** `crossencoder/wide_match.py` computes its
-   statistics at power 0.5 only, which flattens the spectral entropy (H 4.58; entropy weighting never active), and
-   matches each of 20/40/60 eV against the energy-merged query peaks (`match_mz`, `match_height`), not against the
-   query's low/mid/high-energy bands already stored per set (`match_band_mz.npy`, `match_band_height.npy`). Add
-   power-1 statistics and band-aligned matching (each predicted energy against its band). An addition, so tested
-   after item 7 and on its own.
-9. **Bank inflation on undocumented COCONUT queries (2026-12-03).** Since S93's `--drop-class1-libraries`, the
-   world-0 share among COCONUT training queries rose .311 → .399, and on world-1 undocumented COCONUT queries the
-   ranker's rank-1 pick comes from the bank in .230 of lists; MRR there .536 in S94 against .605 in S92. Prior-only MRR
-   also rose (world-1 documented .290 → .344, undocumented COCONUT .183 → .233) with 47% more training steps (21,786
-   against 14,845), without raising the prior's share on normal queries. Fix in what the model sees, not in class mix
-   or loss weights. After the merger deadline unless time remains.
+## Ensemble and merge
 
-## Retrieval
+Kernel only, no training. The kernel runs 5 inner-fold rankers in each of 5 upstream units and merges the units by
+rank fusion, 1/(k + rank) with k = 0 (S98). The probability merge and the merge sweeps are
+[closed](closed-ideas.md#retrieval-and-ranking).
 
-- **GLACIER predictions in fp32 (found 2026-12-03).** GLACIER runs under bf16 autocast, and some pairs are not
-  reproducible between computations. Fold 0's wide store (local 3090) disagrees with its narrow store on the shared
-  20/40 eV peaks by more than 0.05 for 7.1% of 20,000 sampled pairs (fold 4: 5.9%), against 2.2-2.6% on folds 1-3
-  (Vast, median difference 0). Recomputing 200 of fold 0's disagreeing pairs with the same checkpoint and code matched
-  neither copy (median worst-peak difference .29 against the narrow cache, .36 against the wide), and 100 agreeing
-  pairs moved by a median .006. So every training cache and every kernel run draws its own noise on a few percent of
-  pairs; the kernel's Kaggle GPU adds another. Not yet known: how much is batch-neighbour dependence and how much is
-  the hardware. First check: the same pairs at batch 1 and 128, then fp32 cost; fp32 in both the caches and the
-  kernel removes the mismatch.
-- **Own collision energy for the ranker's predicted peaks (held for later by the user, 2026-11-22).** Submission 36
-  gained +.001 on the stack by predicting GLACIER and ICEBERG at each spectrum's own mean energy, rounded to 1 eV, in
-  place of the nearer of 20 and 40 eV. On the fold-0 hold-out, 14% of spectra have no energy and 40% sit at 20 or 40 eV.
-  79% of molecules have a spectrum elsewhere: 60 eV (49.6k spectra), then 10-14 and 24-30 eV. Exact own energy adds
-  about 0.96× the current ICEBERG pairs, about 15 h [est.], because ICEBERG builds one tree per energy. A 60 eV pair for
-  molecules with a spectrum at 50 eV or more adds 0.32×, about 5 h. GLACIER at exact energy costs under an hour. The
-  stores key pairs by structure and condition class, so the energy has to join the key, and the kernel needs the same
-  rule. The wide store (S93's `--wide-match`) already adds GLACIER at 60 eV; exact own energy remains. Low value for the
-  board: `enveda-180` is 100% at 20/40/60 eV and `enveda-np-examples` 76% within ±5 eV of them.
+- **A3. Attention temperature inside the members.** One scalar on the attention logits (`crossencoder/model.py`
+  `attend`, the `scale` of `scaled_dot_product_attention`): on the cross-attention to the query spectrum, on the
+  reader across candidates, or on all; τ about 0.75-0.85 on the 25-member ensemble first. Evidence from the
+  knee-abnormality competition (`../knee-abnormality`,
+  `docs/validation/results/pooling-and-attention/2026-10-22-attention-temperature.md`): on unseen data AUC fitted
+  a(τ) − v(τ)/N; sharpening adds per-model variance that averaging removes. Single models gained only up to about the
+  training attention width, while the 60-model ensemble kept gaining: the board picked τ 0.4-0.43 against 0.85 from
+  local validation. Board only: every inner-fold ranker trained on the other folds' packs, so no local read of the
+  ensemble is leak-free.
+- **A4. Test-set networking after the five-unit merge** instead of inside each unit. Networking itself was +.001
+  (sub 64) and ±.000 later; check whether S95's kernel still runs it.
 
-## Sampling and inference
+## Ranker retrains
+
+One ranker model on the incumbent recipe with one change, then the five inner-fold rankers if it wins. Training and
+kernel must build the same inputs. Merged unique-peak GLACIER tokens, wide match with energy bands, the `npx_v2` prior
+column and a LambdaRank MRR@25 loss are trained or training in the [ranker queue](../ongoing/ranker-queue.md); derivative
+candidates in training lost on the board ([closed](closed-ideas.md#retrieval-and-ranking)). The NP-aware signed-ppm
+pre-ranker was dropped: its −1.5 ppm timsTOF shift predates the electron-mass fix
+([ranking audit](untried-ideas-ranking.md)).
+
+- **B5. Bank inflation on undocumented COCONUT queries.** Since S93's `--drop-class1-libraries`, the world-0 share
+  among COCONUT training queries rose .311 → .399, and on world-1 undocumented COCONUT queries the rank-1 pick comes from
+  the bank in .230 of lists; MRR there .536 in S94 against .605 in S92. Prior-only MRR also rose (world-1 documented
+  .290 → .344, undocumented COCONUT .183 → .233) with 47% more training steps (21,786 against 14,845). Fix in what the
+  model sees, not in class mix or loss weights.
+- **B6. Neutral-loss and bond-cleavage features (new, 2026-12-03).** No candidate feature says which labile bonds a
+  structure has. Per candidate, pure RDKit: its glycoside, ester, sulfate and phosphate losses and 1-2 bond cleavage
+  masses, matched against the query peaks at about 4 mDa. Public `NLC` and `FRNet` use this beside their scorers
+  ([public notebooks](../research/public-notebooks.md)).
+- **B7. Mass-shifted spectral-neighbour edits** (2026-12-03): match the query against library spectra outside
+  `enveda-180` by modified cosine at known 1-2 step biotransformation mass shifts, and apply the site-specific RDKit
+  edit to the neighbour's structure (public `josepedrosolano/casmi26-v66ag` analogue channel +.005, .517). The ±200 Da
+  library analogues without edits lost (sub 57 .405, zero-shot sub 78 −.011), and derivative candidates in training
+  lost (S99 .444). First check: recall@25/@50 on the 329 missing fold-0 class-3 COCONUT truths, current against it.
+- **B8. Deeper pool lists, trained at depth 200.** Depths 150 / 250 / 500 gave −.001 / −.003 / ±.000 at inference only
+  (subs 45 / 43 / 44) on a ranker trained on hard lists of about 64; S93 onwards train on whole lists at depth 100, so
+  candidates 101 onwards are unseen in training. Packs and GLACIER pairs at depth 200, riding on another retrain;
+  profile the kernel first (S95 scored in 220 of 540 minutes).
+- **B9. More timsTOF natural-product queries with other-instrument references.** `yuna5577`'s benchmark: timsTOF
+  natural products matched against other instruments' libraries get the answer first 86.8% of the time, and with the
+  answer removed the match still promotes a wrong structure for 32% (4% on enveda-180). Of 166,326 class-1 lists in the
+  five packs, the board's case (timsTOF query, only other-instrument references) is 2,948 (1.8%), 716 natural products
+  (`outputs/training/logs/class1_reference_check.py`); reweighting alone cannot teach it. On 343 undocumented novel
+  COCONUT class-2 queries the truth is at rank 1 for 52%, ranks 2-5 19%, 6-25 12.5%; wrong winners share the truth's
+  formula in 90% (Tanimoto median .30), and where the ranker is wrong GLACIER prefers the truth in 48%.
+- **B10. MassSpecGym-train natural products back into classes 2 and 3** (about 10.7k more COCONUT structures; fold-0
+  candidate rebuild about 1.8 h). They are in GLACIER's training, so their lists need GLACIER inputs masked
+  (`--mask-seen-forward`).
+
+## Inference-only tools
+
+Kernel only. Hand-coded overrides were ruled out to keep the ranker from learning shortcuts; since local reads have
+mispredicted the board, each is worth one single-change board test (user, 2026-12-03).
+
+- **C1. Raw-peak library matching in the .72-.95 band.** On the board four times, all on rankers trained with
+  `enveda-180`-heavy lists: sub 56 .426 (−.023), sub 60, subs 66/67 .405 / .416, and the shield at ≥ .95 sub 74
+  (±.000 against 69) ([closed](closed-ideas.md#retrieval-and-ranking)). The public form uses query-averaged entropy
+  and precursor-shifted entropy against train plus NIST-clean GNPS, Multiplex and MassBank spectra, promoting matches
+  at ≥ .80 with an exact-mass gate and placing .72-.80 at rank 2; its gain sits below .95, which sub 74 never tested.
+  One slot.
+- **C2. Lock the spectral leader at ≥ .90.** +.004 on the stack (sub 10). S93's five-pack reads: .6219 → .5991 at
+  ≥ .90, .6210 at ≥ .98.
+- **C3. Demote labelled decoys in open lists** (best spectral match below .90: every spectral structure except the best
+  match demoted). +.001 on the stack (sub 38). S93's reads: .6219 → .5985 (class-1 W0 .809 → .701, undocumented
+  COCONUT .548 → .555).
+- **C4. Same-formula pool union** (the top predicted formula's `FormulaPool` members): +.001 on the stack (sub 11),
+  never split from depth on the ranker.
+- **C5. Narrow ICEBERG: a strictly same-formula, low-weight top-25 step** (public `exp355` +.003). It gained +.011 and
+  +.007 on the stack's board (subs 29, 33); the four ranker ports lost (subs 48, 49, 54, 55: −.013 to −.022), none of
+  them this narrow form. Local checks showed no isomer signal beyond GLACIER. Last of the board slots.
+- **C6. GLACIER in fp32.** GLACIER runs under bf16 autocast and some pairs are not reproducible: fold 0's wide store
+  (local 3090) disagrees with its narrow store on the shared 20/40 eV peaks by more than 0.05 for 7.1% of 20,000
+  sampled pairs (fold 4: 5.9%; folds 1-3, built on Vast: 2.2-2.6%, median 0). Recomputing 200 disagreeing pairs
+  matched neither copy (median worst-peak difference .29 and .36), and 100 agreeing pairs moved by a median .006. Every
+  cache and kernel run draws its own noise on a few percent of pairs. First check: the same pairs at batch 1 and 128,
+  then fp32 cost; fp32 in both the caches and the kernel.
+- **C7. Own collision energy for the predicted peaks.** +.001 on the stack (sub 36, GLACIER and ICEBERG at each
+  spectrum's mean energy). Low value for the board: `enveda-180` is 100% at 20/40/60 eV and `enveda-np-examples` 76%
+  within ±5 eV of them (12% at 80 eV). GLACIER at exact energy costs under an hour; the stores would key pairs by
+  energy, and the kernel needs the same rule.
+- **C8. Wider derivative settings, zero-shot.** `DERIV_MIN_COS` .55 → .45, `DERIV_MAX_PARENTS` 40 → 100,
+  `DERIV_TOP_K` 20 → 35 on the incumbent ranker, which never trained on derivatives; 40-64% of out-of-distribution
+  molecules get no derivative today. The channel gave +.006 zero-shot (sub 65); training on it lost (S99,
+  [closed](closed-ideas.md#retrieval-and-ranking)). One slot, expected ±.000 to +.004; parked by the user (2026-12-04) as
+  a filler for when other ideas run out.
+
+## Later: de novo draws, formula and validation
+
+Not planned before the merger deadline: the de novo draws are built once, and these change them or need new reads.
+
+### Sampling and inference
 
 - **Speed up the de novo draw's large-molecule tail.** The fold-0 masked draw (`sample_crossencoder_novo.py --world
   masked`, 417 batches in molecule-size order, 2026-11-21) ran at 100% GPU and 333 W of 350 W, so it is compute-bound,
@@ -222,7 +182,7 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   reject natural products. A participant reports that GFN2 energies did not separate generated isomers from real
   ones.
 
-## Formula
+### Formula
 
 - **MIST formula judge in the joint step.** The judge re-weights the encoder's top-4 formulas by
   encoder log-probability plus the mean judge logit over the molecule's spectra, with no fitted weights:
@@ -256,7 +216,7 @@ found at best: the gains there come from training the decoder. Since retrieval, 
 - **Higher halogen limits.** `candidate_formulas` caps Br and I at 3 (`HETERO_LIMITS`), excluding 30 natural
   products; raising them to about 6 is a recall gain.
 
-## Validation
+### Validation
 
 - **Hidden natural products by distance.** Hide natural products from the reference library and every candidate pool,
   so only generation or editing can reach them, and report MRR@25 and found by the Tanimoto to the nearest remaining

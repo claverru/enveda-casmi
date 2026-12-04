@@ -1,6 +1,6 @@
 # Encoder roles screens: the overnight queue (2026-11-23 → 24)
 
-Status: finished 2026-11-24. The encoder picked here fed the stopped [joint with DCA](joint-listfree-dca.md); the encoder used today is `clean-encoder-fold0-v2` of the [upstream rebuild](../../ongoing/upstream-rebuild.md). Analysis behind the runs: [encoder fingerprint losses](../../research/review/2026-11-23-encoder-fingerprint-losses.md).
+Status: finished 2026-11-24. The encoder picked here fed the stopped [joint with DCA](joint-listfree-dca.md); the encoder used today is `clean-encoder-fold0-v2` of the [upstream rebuild](upstream-rebuild-reads.md). Analysis behind the runs: [encoder fingerprint losses](../../research/review/2026-11-23-encoder-fingerprint-losses.md).
 
 ## Where it stands (07:30)
 

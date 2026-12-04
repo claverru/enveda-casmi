@@ -1,6 +1,6 @@
 # Library match, analogue match and the sub 50-55 board reads (2026-11-23 to 25)
 
-Finished fold-0 ranker runs and board reads moved from the [ranker queue](../../../ongoing/ranker-queue.md). Sets and fixes: [fold-0 sets](../../../ongoing/ranker-fold0.md), [implementation](implementation.md#class-3-fingerprint-ranks-2026-11-24); earlier fold-0 arms: [role-table GLACIER runs](fold0-glacier-roles.md). Audit of these submissions: [libmatch submission audit](../../../research/review/2026-11-25-libmatch-submission-audit.md).
+Finished fold-0 ranker runs and board reads moved from the ranker queue. Sets and fixes: [fold-0 sets](fold0-sets.md), [implementation](implementation.md#class-3-fingerprint-ranks-2026-11-24); earlier fold-0 arms: [role-table GLACIER runs](fold0-glacier-roles.md). Audit of these submissions: [libmatch submission audit](../../../research/review/2026-11-25-libmatch-submission-audit.md).
 
 ## Where it stands (2026-11-23 evening, as written then)
 
@@ -9,7 +9,7 @@ Finished fold-0 ranker runs and board reads moved from the [ranker queue](../../
   ([runs](fold0-glacier-roles.md)).
 - Ranker B (`fold0-glacier-roles-bands-priors`, bands plus `--extra-priors`): best checkpoint constant epoch 8, in-loop
   board-like .6143 against A's .6141; its cooldown (e8, half an epoch) .6080. Paired read against A not run yet.
-- Submission 52 (sub 41 plus the [bank extra](../../../ongoing/bank-refresh.md)), public .442, is the board base for the next slots.
+- Submission 52 (sub 41 plus the [bank extra](../../../data/bank-refresh.md)), public .442, is the board base for the next slots.
 - Submission 53 is sub 52 with `fold0-priors-e4`: 41's recipe plus depositor and adduct priors, no reference peaks
   or ICEBERG. On clean fold 0 against 41 it read board-like +.5 ± .3 and class 2 novel undocumented +1.2 ± .7
   ([forward leak](fold0-forward-leak.md)). Board: visible .830 (52: .823), rank 1

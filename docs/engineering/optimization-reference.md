@@ -278,7 +278,7 @@ The 2026-11-22 store comparisons each timed their own batch-128 baseline of the 
 - **Store and kernel parity.** A precision or packing change in a forward model shared by the store and the kernel
   changes the ranker's inputs. Submission 49 shipped the live GLACIER edits (bf16 slot decoder, GPU packing) and moved
   14 of 400 visible rank 1s, so rankers trained on old-code stores ship with the committed GLACIER code
-  ([ranker queue](../ongoing/ranker-queue.md)).
+  ([GLACIER store and kernel](../validation/runs/glacier-finetune.md#store-and-kernel)).
 - **Batch size is not free.** In training it is a recipe change. At inference it can change outputs through padding
   and bf16 (GLACIER on the T4, ICEBERG's TF32 tiling).
 - **A second process on the GPU helps only a host-bound job.** GLACIER: +39% and +17%. ICEBERG, which is GPU-bound:

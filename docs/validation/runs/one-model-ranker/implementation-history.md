@@ -1,6 +1,6 @@
 # One-model ranker: implementation history (2026-11-18 → 19)
 
-**Set superseded (2026-11-20):** tier A (`held_out.parquet`, `probe-isomer-negatives-20k`) and the fold-0 validation draw are replaced by the hold-out of [data splits](../../../data/data-splits.md); the runs here used the old sets. The new sets, the fold-based fit and score, and the shared predicted-peak stores are in [ranker fold-0 sets](../../../ongoing/ranker-fold0.md); the `select`, `validation`, `pin`, `check` and `control` stages named below are gone.
+**Set superseded (2026-11-20):** tier A (`held_out.parquet`, `probe-isomer-negatives-20k`) and the fold-0 validation draw are replaced by the hold-out of [data splits](../../../data/data-splits.md); the runs here used the old sets. The new sets, the fold-based fit and score, and the shared predicted-peak stores are in [ranker fold-0 sets](fold0-sets.md); the `select`, `validation`, `pin`, `check` and `control` stages named below are gone.
 
 Sections moved from the [implementation notes](implementation.md), which keep the cache layout,
 settings, the 2026-11-24 fixes and the open items.

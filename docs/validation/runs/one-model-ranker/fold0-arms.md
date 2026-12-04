@@ -4,12 +4,12 @@ The first fold-0 fits and the arm queue after the fold-0 ICEBERG store, with the
 builds: [Multiplex and priors](fold0-multiplex-priors.md), [class-1 exact matches](fold0-class1-exact-matches.md);
 the forward-model leak: [fold-0 forward leak](fold0-forward-leak.md); kernel stages: [fold-0 kernel](fold0-kernel.md);
 the role-table GLACIER runs: [GLACIER-roles runs](fold0-glacier-roles.md). Sets and commands:
-[ranker fold-0 sets](../../../ongoing/ranker-fold0.md).
+[ranker fold-0 sets](fold0-sets.md).
 
 Queue text as written on 2026-11-23:
 
 The experiment queue once the fold-0 ICEBERG store finishes (about 04:40, 2026-11-23). Only the one-model ranker is
-iterated. Ideas come from the [backlog](../../../backlog/untried-ideas.md#retrieval); training the ranker inside the joint
+iterated. Ideas come from the [backlog](../../../backlog/untried-ideas.md); training the ranker inside the joint
 fine-tune is left out for now (user).
 
 **Predates the 2026-11-24 fixes.** These fold-0 reads were taken on packs, lists and adduct priors built before the
@@ -61,7 +61,7 @@ GLACIER store and references, pauses the ICEBERG build (it resumes from its chun
 | 29 → 33 | ICEBERG share .3 → .5 | .442 → .449 | ICEBERG is worth as much as GLACIER: give it a full peak view beside GLACIER |
 | 33 → 35 | lock on confident leaders removed | below .449 | read class 1 exact copies; ICEBERG must not move confident leaders |
 | 37 | forward models alone on unsure lists | .432 | ICEBERG adds to the priors, never replaces them; class 2 first |
-| 33 → 36 | own collision energy | +.001 | held for later (user, 2026-11-22): exact own energy costs about 15 h more ICEBERG ([backlog](../../../backlog/untried-ideas.md#retrieval)) |
+| 33 → 36 | own collision energy | +.001 | held for later (user, 2026-11-22): exact own energy costs about 15 h more ICEBERG ([backlog](../../../backlog/untried-ideas.md#inference-only-tools)) |
 
 ## GPU queue
 

@@ -1,14 +1,14 @@
 # Ranker fold-0 sets (2026-11-20)
 
-The one-model ranker's sets on the role table's hold-out ([data splits](../data/data-splits.md)), replacing tier A
+The one-model ranker's sets on the role table's hold-out ([data splits](../../../data/data-splits.md)), replacing tier A
 (`probe-isomer-negatives-20k`), the 990-molecule validation set, the tier B control and the natural-product, 332 and
-Multiplex external sets. **Status (2026-11-24):** built and used by every fold-0 fit
-([fold-0 arms](../validation/runs/one-model-ranker/fold0-arms.md)); after the
-[2026-11-24 fixes](../validation/runs/one-model-ranker/implementation.md#class-3-fingerprint-ranks-2026-11-24) the `candidates` stage, the
-lists and the adduct prior need rebuilding before the next fit. Code written 2026-11-20. At writing, `holdout`, the new `banned` report and `write_set`'s streamed join, sort and sink had
-not run (training kept free RAM at 8-10 GB); all three have since run (`fold0/holdout/banned.json` exists) and every
-fold-0 fit used them. The hold-out counts
-below come from the role table and the spectra metadata.
+Multiplex external sets. Code written 2026-11-20; built and used by every fold-0 fit
+([fold-0 arms](fold0-arms.md)). **Status (2026-12-03): reference only.** The design, flags and commands below still
+describe how `build_crossencoder_lists.py` and the fold packs work; the sets themselves were rebuilt per fold after the
+[2026-11-24 fixes](implementation.md#class-3-fingerprint-ranks-2026-11-24) as the `definitive` packs of the
+[upstream rebuild](../upstream-rebuild-reads.md) (`fold0-definitive-v2`, `fold{1..4}-definitive`,
+[data registry](../../../data/registry.md)), and `outputs/experiments/one-model-ranker/fold0/` was deleted on
+2026-12-03. The hold-out counts below come from the role table and the spectra metadata.
 
 ## Design
 
@@ -168,7 +168,7 @@ across molecules, so the real pair count is below the per-molecule scaling.
 
 ### ICEBERG store speed-ups (2026-11-22)
 
-From the [ICEBERG inference-speed review](../research/review/2026-11-22-iceberg-inference-speed.md), the user's
+From the [ICEBERG inference-speed review](../../../research/review/2026-11-22-iceberg-inference-speed.md), the user's
 order (via Research): faster with the store output unchanged up to rounding. Measured on the 3090 at batch 128 on
 2,000 evenly spaced pairs of the validation root (`scripts/adhoc/time_iceberg_store.py`, 06:20):
 
@@ -198,7 +198,7 @@ order (via Research): faster with the store output unchanged up to rounding. Mea
   device-side selection) is worth at most the 17% outside kernels; CUDA graphs need static shapes, which the
   expansion does not have. Not attempted for this build.
 
-The first fold-0 fits and their board scores are in [fold-0 arms](../validation/runs/one-model-ranker/fold0-arms.md#first-fold-0-fits-queued-2026-11-22).
+The first fold-0 fits and their board scores are in [fold-0 arms](fold0-arms.md#first-fold-0-fits-queued-2026-11-22).
 
 ## Not settled
 
@@ -207,13 +207,8 @@ The first fold-0 fits and their board scores are in [fold-0 arms](../validation/
   the deciding slice (`class2/novel_mrr25`, board-like) is not novel against everything the lists see. Tier A measured
   `nearest` against every other labelled structure. Not changed; the count of such molecules is not measured.
 
-## Still to do
+## Left open when the sets were replaced
 
-- **Before the next de novo draw (user, 2026-11-24): profile and speed up `sample_crossencoder_novo.py`** (roles pack:
-  10.5 h for 5.6M graphs, about 155 graphs/s, never profiled); details in
-  [ranker after the joint](../validation/runs/one-model-ranker/pack-after-joint.md#3-pack-from-the-new-joint-gpu-about-11-h-the-long-pole).
-- Rebuild what the [2026-11-24 fixes](../validation/runs/one-model-ranker/implementation.md#class-3-fingerprint-ranks-2026-11-24) name:
-  the `candidates` stage of every pack, `build_crossencoder_lists.py` and `fit_adduct_prior.py`.
-- From the 2026-11-20 build list, not seen run since: `references` on the Multiplex set (structure -1, no own blocks);
-  the old `external/multiplex` set lacks `reference/`, so its `--extra-root` arm could not have loaded either.
+- `references` on the Multiplex set (structure -1, no own blocks) was never run; the old `external/multiplex` set
+  lacked `reference/`, so its `--extra-root` arm could not have loaded either.
 - `iceberg-predicted` has no `--shard`; two processes on the one GPU fell to 54 spectra/s combined.

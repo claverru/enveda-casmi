@@ -1,8 +1,9 @@
 # One-model ranker runs
 
-Finished runs of the one-model ranker: the tier-A line of 2026-11-18 to 20 (old sets, superseded by the role table) and
-the fold-0 line of 2026-11-22 to 23. The design is in [one-model ranker design](../../../research/encoder/one-model-ranker-design.md);
-the open queue is in [ongoing work](../../../ongoing/INDEX.md).
+Finished runs of the one-model ranker: the tier-A line of 2026-11-18 to 20 (old sets, superseded by the role table),
+the fold-0 line of 2026-11-22 to 25 and the clean ranker line on the five fold packs (S90 to S97, 2026-12-02 to 03). The
+design is in [one-model ranker design](../../../research/encoder/one-model-ranker-design.md); running work is in
+[ongoing work](../../../ongoing/INDEX.md).
 
 | Read when | Document |
 |---|---|
@@ -24,4 +25,6 @@ the open queue is in [ongoing work](../../../ongoing/INDEX.md).
 | Checking what the milestone-1 code changed and how the tier-A stages ran: files changed, review fixes, the tier-A run order with costs, the analogues arm (D), the Multiplex truths, world head and own-reference arms, guesses at the design's intent | [Implementation history](implementation-history.md) ([run order](implementation-history.md#run-order-and-cost)) |
 | Running or changing the code of the one-model ranker: set / pack / predicted-peak cache layout, settings and defaults, the 2026-11-24 class-3 rank, adduct and fold-0 read fixes with what must be rebuilt, open items, training speed-ups | [Ranker implementation](implementation.md) ([layout](implementation.md#layout), [fixes](implementation.md#class-3-fingerprint-ranks-2026-11-24), [open items](implementation.md#open-items)) |
 | Reading the sub 50-55 board reads (ranker B, priors sub 53 .449, GLACIER+ICEBERG blends 54/55 lost), the 2026-11-25 raw-peak library match and cross-mass analogue match runs with unbiased and truly clean paired reads, and the lever-3 derivative recall gate | [Library match, analogue match and sub 50-55](libmatch-analogue.md) |
+| Building or reading the ranker's sets on the role table's hold-out: the hold-out and Multiplex sets, train and read by inner fold, MassSpecGym molecules in class 1 only, shared predicted-peak stores keyed by structure key, counts per fold, the CPU and GPU commands, the fold-0 read and cost, ICEBERG store speed-ups (superseded by the per-fold `definitive` packs) | [Ranker fold-0 sets](fold0-sets.md) ([design](fold0-sets.md#design), [counts](fold0-sets.md#counts), [commands](fold0-sets.md#commands)) |
+| Reading the ranker runs on the five fold packs (2026-12-02/03): the clean ranker (S90), the two-stage ranker (S91), blind instrument (S92), the wide GLACIER store and `--wide-match` statistics, clean full (S93), wide peak tokens (S94), leave-one-pack-out and inner-fold rankers, and the A/B/C ensemble slots (S95-S97) | [Clean ranker line](clean-ranker-line.md) ([wide match](clean-ranker-line.md#wide-glacier-store-and-wide-match-statistics), [inner-fold rankers](clean-ranker-line.md#fold-and-inner-fold-rankers-s95s97)) |
 | Looking up the superseded plan for packing a new joint into the ranker (export, fold0-v2 sets, pack commands and times, draw rules, kernel port check) | [Pack after a joint](pack-after-joint.md) |

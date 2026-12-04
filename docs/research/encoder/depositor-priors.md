@@ -1,6 +1,6 @@
 # Depositor priors
 
-Arm 4 of the [ranker queue](../../ongoing/ranker-queue.md), 2026-11-22, CPU only. The question: do PubChem depositor
+Arm 4 of the [fold-0 ranker queue](../../validation/runs/one-model-ranker/fold0-arms.md#gpu-queue), 2026-11-22, CPU only. The question: do PubChem depositor
 classes separate truths from same-formula decoys beyond the priors the one-model ranker already has? Those priors
 are SID count, PMIDs, lowest CID, and the COCONUT, ChEBI and PubChemLite flags.
 

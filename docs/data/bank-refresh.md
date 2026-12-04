@@ -8,8 +8,9 @@ the structure set the ranker's lists draw from. It cannot be read on fold 0.
 **Status (2026-11-30): shipped and finished as an idea.** The bank extra has been in every ranker kernel since sub 52
 (below). `data/prepared/bank-extra-v1` and `outputs/kaggle/bank-extra-roles` were deleted on 2026-11-29 and 2026-11-27;
 the current builds are `bank-extra-v2` (`outputs/kaggle/bank-extra-v2-roles`) and the one exported for each joint by
-`export_bank_extra.py` ([data registry](../data/registry.md)). This page stays as the reference for how the extra rows
-are built and consumed (counts below are those of v1); no work on it is open.
+`export_bank_extra.py` ([data registry](registry.md)). This page stays as the reference for how the extra rows
+are built and consumed (counts below are those of v1); no work on it is open. Moved from `docs/ongoing/` on
+2026-12-03.
 
 Status at the first build (2026-11-23):
 - CPU build done.
@@ -148,7 +149,7 @@ nice -n 19 uv run --locked python -m scripts.pipeline.export_bank_extra \
 ```
 Register the folder in the same change; check-data fails on an unregistered `outputs/kaggle` directory:
 ```
-| `outputs/kaggle/bank-extra-roles` | `dataset/` of `scripts/pipeline/export_bank_extra.py` for `joint-novo-roles` and `data/prepared/bank-extra-v1` (extra-row embeddings and owners, hard links of the new structures and the extended `reference/`), read by `predict_ranker.py --bank-extra` ([bank refresh](../ongoing/bank-refresh.md)) | current |
+| `outputs/kaggle/bank-extra-roles` | `dataset/` of `scripts/pipeline/export_bank_extra.py` for `joint-novo-roles` and `data/prepared/bank-extra-v1` (extra-row embeddings and owners, hard links of the new structures and the extended `reference/`), read by `predict_ranker.py --bank-extra` ([bank refresh](bank-refresh.md)) | current |
 ```
 Then upload it as a dataset (for example `casmi-bank-extra-roles`). In the ranker notebook add
 `--bank-extra <mount> --references <mount>`, and ship code that contains `crossencoder/extra.py`.

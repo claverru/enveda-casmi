@@ -61,7 +61,7 @@ loads beside `predicted/`.
   ([public pass](../../../research/review/2026-11-22-public-pass.md)). Our shipped bank is labelled-only (2,490,309 spectra).
   Sources: all of Multiplex (the host allows it as an inference-time reference, D/757307), MassBank 2026.03 (about 2,900
   test-adduct spectra) and the GNPS delta.
-  Built on CPU, kernel option written, GPU embed pending: [bank refresh](../../../ongoing/bank-refresh.md). It cannot be read on fold 0.
+  Built on CPU, kernel option written, GPU embed pending: [bank refresh](../../../data/bank-refresh.md). It cannot be read on fold 0.
 - Later: the MIST formula judge. It changes the joint's inputs, so it needs the whole fold-0 set chain rebuilt (about a
   day) before a refit.
 
