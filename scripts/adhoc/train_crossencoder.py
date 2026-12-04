@@ -486,7 +486,7 @@ class Fit(BaseModel):
     )
 
     def cli_cmd(self) -> None:
-        L.seed_everything(self.seed, workers=True)
+        L.seed_everything(self.seed + self.read_fold, workers=True)
         torch.set_float32_matmul_precision("high")
         if torch.cuda.is_available():
             torch._C._accelerator_setAllocatorSettings(
