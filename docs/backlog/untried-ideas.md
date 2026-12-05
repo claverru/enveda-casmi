@@ -119,33 +119,17 @@ mispredicted the board, each is worth one single-change board test (user, 2026-1
   [closed](closed-ideas.md#retrieval-and-ranking)). One slot, expected ±.000 to +.004; parked by the user (2026-12-04) as
   a filler for when other ideas run out.
 
-## Later: de novo draws, formula and validation
+## Later: de novo draws and formula
 
 Not planned before the merger deadline: the de novo draws are built once, and these change them or need new reads.
 
 ### Sampling and inference
 
-- **Speed up the de novo draw's large-molecule tail.** The fold-0 masked draw (`sample_crossencoder_novo.py --world
-  masked`, 417 batches in molecule-size order, 2026-11-21) ran at 100% GPU and 333 W of 350 W, so it is compute-bound,
-  and its batch time grew from about 19 s to about 150 s at the largest molecules (about 5.5 h in all), consistent with
-  the denoiser's atom-pair attention growing with the square of the atom count. Profile the tail batches, then try the
-  output-identical levers first: fused attention (SDPA or flash) in the denoiser, bf16 through the sampling loop,
-  batches cut by an atom budget. Fewer diffusion steps or samples change the draws and need a paired read.
-- **Speed up the ranker pack's `candidates` stage.** On the `w24` hold-out (2026-11-28) about 23 of 25 min went to
-  RDKit work (decoding 521k new pool names, 5.5M cached, and parsing de novo draws) on 8 workers of 32 cores: the cap
-  is RAM, because the parent holds 23 GB before it forks. `world_frame` (about 100 s per world) and `finished` are
-  single-threaded Python loops (`crossencoder/candidates.py`), and the pool-name cache is per set, so benches do not
-  share decoded rows. Levers: fork before loading the big tables (or load them in the workers) to lift the worker
-  cap, one shared name cache across sets, vectorised `finished`. Profile first; py-spy needs ptrace permission here.
-
-Evidence for the next four items is the [generation audit](../research/evaluation/generation-audit.md) of 2026-11-04
+Evidence for the next three items is the [generation audit](../research/evaluation/generation-audit.md) of 2026-11-04
 on `unfold-e5` (CPU probes on the 256 validation molecules under 30 heavy atoms, 64 samples for small and 32 for
 medium molecules). For molecules of about 25 heavy atoms, the bulk of the hidden test, inference changes give 1-2%
 found at best: the gains there come from training the decoder. Since retrieval, de novo matters mostly for class 3.
 
-- **Validate at the Kaggle setting.** Validation uses 16 samples and Kaggle 64, and the better ranking flips between
-  them (count ranking hurts at 16, helps at 64). Score at least the final epoch with 64 samples and the submitted
-  ranking.
 - **Fewer steps, more samples.** 25 steps with the exact two-step posterior (the noise kernels compose): found from
   noise 23.4% at both 50 and 25 steps. Found on small molecules 24.8%, 30.0% and 34.7% at 16, 32 and 64 samples;
   medium 1.3% to 1.8% from 16 to 32. Spend the saved steps on samples (up to about 500), weighted toward small
@@ -221,10 +205,3 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   now about .90 and formula gains have not raised found. MS2 isotope pairs are no help.
 - **Higher halogen limits.** `candidate_formulas` caps Br and I at 3 (`HETERO_LIMITS`), excluding 30 natural
   products; raising them to about 6 is a recall gain.
-
-### Validation
-
-- **Hidden natural products by distance.** Hide natural products from the reference library and every candidate pool,
-  so only generation or editing can reach them, and report MRR@25 and found by the Tanimoto to the nearest remaining
-  pool structure (under .5, .5-.7, over .7). The far bins test de novo generation, the near ones retrieval plus
-  editing. Our validation has only about 59 natural products per fold.

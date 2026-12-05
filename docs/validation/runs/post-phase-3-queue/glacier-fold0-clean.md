@@ -129,8 +129,7 @@ Status (2026-11-30): history of the post-Phase-3 48-hour queue of 2026-11-28/29.
   - 16:20: the chain is launched, PID in `logs/glacier-frag-chain.pid`. It waits for 2.5b's chain to exit with
     `chain done`.
 - **18:33: the `w24` pack is done** (draws to 17:14, CPU stages 17:14–18:33), with no failures. 2.5b's chain started at
-  18:34 with the reference reads. ETA: 2.5b ends about 23:00–23:30, 2.5b′ about 03:30–04:30, then 2.5c. Speed-ups for
-  the `candidates` stage are in the backlog (Sampling and inference).
+  18:34 with the reference reads. ETA: 2.5b ends about 23:00–23:30, 2.5b′ about 03:30–04:30, then 2.5c.
 - **20:15, user decision: 2.5c takes the GLACIER winner even if its bench-ead strict gate fails against roles**
   ("we have seen in many submissions that roles wasn't doing great"). The strict verdict is reported, not blocking;
   2.5c's matched-ranker gate against D1-1 decides. Reads so far: 1.5 + 0.5 cooldown .633 score / .609 strict
