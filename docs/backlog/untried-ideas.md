@@ -118,6 +118,16 @@ mispredicted the board, each is worth one single-change board test (user, 2026-1
   molecules get no derivative today. The channel gave +.006 zero-shot (sub 65); training on it lost (S99,
   [closed](closed-ideas.md#retrieval-and-ranking)). One slot, expected ±.000 to +.004; parked by the user (2026-12-04) as
   a filler for when other ideas run out.
+- **C9. Hybrid derivative parent pool, zero-shot** (2026-12-05). The kernel's parent index puts all labelled
+  structures, including the 182,941 enveda-180 synthetics, into one `DERIV_MAX_PARENTS = 40` predicted-fingerprint
+  cosine cap, and never checks parents' measured spectra. Two changes in `write_derivatives`: drop enveda-180-only
+  synthetics from the fingerprint parent index (or reserve slots for COCONUT and non-enveda-180 parents), and add a
+  sub-budget of library parents chosen by modified cosine against their measured non-enveda-180 spectra (B7's
+  signal). Evidence: class-3 COCONUT truth listed is .14 and Base ranks a listed class-3 truth at MRR .864
+  ([class-3 candidates](../ongoing/class3-candidates.md)); public stacks gained from parent-spectrum checks and
+  mass-shifted library-neighbour edits. First check: truth listed with the CPU funnel
+  (`check_class3_derivative_recall.py`, about 5 min); then an inference slot like S65, after the derivative-relabel
+  check settles how derivative rows are labelled.
 
 ## Later: de novo draws and formula
 
