@@ -162,19 +162,19 @@ Queue: unit `native-v2`, `outputs/training/logs/native-v2/` (`queue.sh` runs the
 Molecule-weighted fold-0 reads over the five packs (`outputs/training/logs/native-v2/agg.py`), gate tables in
 `reads/native-v2/compare/<run>-gate.md`, counterfactuals in `<run>-steal.json` (clean → perturbed MRR@25, steal):
 
-| Row | S94 | Fixed | Base | Pretrain | Pairgraph | K96-step | Scale 6×6 | Combo |
-|---|---|---|---|---|---|---|---|---|
-| Board-like MRR@25 ↑ | .622 | .641 | .641 | .651 | .650 | .647 | .643 | .645 |
-| Class 1 novel MRR@25 ↑ | .808 | .832 | .842 | .856 | .861 | .843 | .844 | .841 |
-| Class 2 novel undocumented MRR@25 ↑ | .758 | .796 | .784 | .798 | .796 | .799 | .791 | .781 |
-| Class 3 novel MRR@25 ↑ | .435 | .439 | .441 | .447 | .444 | .443 | .440 | .452 |
-| timsTOF board-like MRR@25 ↑ | .637 | .655 | .655 | .669 | .667 | .662 | .657 | .662 |
-| Pack 0 class 2 undocumented, 102 shortcut truths only ↑ | .693 | .995 | .770 | .725 | .764 | .771 | .775 | .767 |
-| Pack 0 class 2 undocumented, shortcut truths out ↑ | .759 | .790 | .781 | .792 | .791 | .794 | .786 | .774 |
-| Class 2 undocumented COCONUT truths (307) ↑ | .602 | .750 | .739 | .700 | .723 | .733 | .752 | .692 |
-| Counterfactual class 1: clean → perturbed, steal | — | .710 → .118, 99.5% | .861 → .853, 5.6% | .850 → .850, 5.6% | .875 → .874, 5.1% | .859 → .837, 6.6% | .839 → .817, 6.6% | .847 → .855, 5.6% |
-| Counterfactual class 2 undocumented ↓ steal | 4.0% | 96.0% | .768 → .792, 4.7% | .789 → .799, 6.8% | .785 → .830, 4.2% | .789 → .781, 7.9% | .790 → .785, 5.8% | .775 → .796, 7.9% |
-| Counterfactual class 3 | — | .552 → .291, 78.5% | .751 → .746, 5.4% | .779 → .768, 6.3% | .778 → .769, 5.4% | .775 → .761, 7.2% | .755 → .746, 6.3% | .785 → .785, 4.5% |
+| Row | S94 | Fixed | Base | Pretrain | Pairgraph | K96-step | Scale 6×6 | Combo | 6×6 + pair edges |
+|---|---|---|---|---|---|---|---|---|---|
+| Board-like MRR@25 ↑ | .622 | .641 | .641 | .651 | .650 | .647 | .643 | .645 | .644 |
+| Class 1 novel MRR@25 ↑ | .808 | .832 | .842 | .856 | .861 | .843 | .844 | .841 | .851 |
+| Class 2 novel undocumented MRR@25 ↑ | .758 | .796 | .784 | .798 | .796 | .799 | .791 | .781 | .789 |
+| Class 3 novel MRR@25 ↑ | .435 | .439 | .441 | .447 | .444 | .443 | .440 | .452 | .440 |
+| timsTOF board-like MRR@25 ↑ | .637 | .655 | .655 | .669 | .667 | .662 | .657 | .662 | .658 |
+| Pack 0 class 2 undocumented, 102 shortcut truths only ↑ | .693 | .995 | .770 | .725 | .764 | .771 | .775 | .767 | .784 |
+| Pack 0 class 2 undocumented, shortcut truths out ↑ | .759 | .790 | .781 | .792 | .791 | .794 | .786 | .774 | .785 |
+| Class 2 undocumented COCONUT truths (307) ↑ | .602 | .750 | .739 | .700 | .723 | .733 | .752 | .692 | .739 |
+| Counterfactual class 1: clean → perturbed, steal | — | .710 → .118, 99.5% | .861 → .853, 5.6% | .850 → .850, 5.6% | .875 → .874, 5.1% | .859 → .837, 6.6% | .839 → .817, 6.6% | .847 → .855, 5.6% | .874 → .859, 4.5% |
+| Counterfactual class 2 undocumented ↓ steal | 4.0% | 96.0% | .768 → .792, 4.7% | .789 → .799, 6.8% | .785 → .830, 4.2% | .789 → .781, 7.9% | .790 → .785, 5.8% | .775 → .796, 7.9% | .802 → .801, 5.2% |
+| Counterfactual class 3 | — | .552 → .291, 78.5% | .751 → .746, 5.4% | .779 → .768, 6.3% | .778 → .769, 5.4% | .775 → .761, 7.2% | .755 → .746, 6.3% | .785 → .785, 4.5% | .754 → .743, 6.3% |
 
 Base passes the gate: absent priors no longer lift a candidate (steal counts lists whose rank 1 was already a perturbed
 top-physics decoy, so a few percent is the floor). The fixed-run counterfactual figures are the research pass's.
@@ -209,4 +209,7 @@ held.
    0f74ae7, job `outputs/training/logs/native-v2/pairedge.sh`): Scale 6×6 plus Pairgraph's candidate-set pair edges
    and `z_fn_ll`, without reader edges (they spread bank priors onto Tanimoto neighbours) and without physics
    pretraining; base recipe, six cosine epochs.
+   Result (2026-12-05 13:34): the two did not stack. Board-like .644 (6×6 .643, Pairgraph .650), class 3 .440 (no
+   Pairgraph gain), COCONUT truths .739 with bank share .166 (6×6 alone .752 and .137); class 1 .851 and class-2
+   counterfactual .802 → .801, steal 5.2%.
 3. Folds 1–4 only once the recipe is locked.
