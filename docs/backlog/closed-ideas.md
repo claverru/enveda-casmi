@@ -24,6 +24,11 @@ evidence of each in `git show 8ad2bc7:docs/backlog/untried-ideas.md`:
 
 ## Retrieval and ranking
 
+- **LambdaRank loss on MRR@25** (closed 2026-12-05). S102: S94's recipe plus `--lambdarank`, pairwise RankNet
+  truth-vs-candidate terms weighted by the reciprocal-rank change at cutoff 25 (worktree commit 1531155). Fold-0 read
+  −0.5 board-like (.617 against .622, every pack −0.2 to −0.6, mostly class 1); board .455, −.011 against S94 (.466)
+  ([ranker queue](../ongoing/ranker-queue.md), [submissions](../validation/submissions.yaml)). The worktree was removed;
+  the branch `idea/lambdarank-mrr` keeps the code.
 - **Band-aligned wide match** (B3, closed 2026-12-04). S101: S94's recipe plus `--band-match`, the wide GLACIER match
   computed per collision-energy band (30 and 50 eV edges, 38 features in `wide-match-bands.parquet`; worktree commit
   a24b04b). Fold-0 read +0.5 board-like (.627 against .622, every pack +0.4 to +0.7); board .460, −.006 against S94
