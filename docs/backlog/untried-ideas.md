@@ -125,9 +125,12 @@ mispredicted the board, each is worth one single-change board test (user, 2026-1
   sub-budget of library parents chosen by modified cosine against their measured non-enveda-180 spectra (B7's
   signal). Evidence: class-3 COCONUT truth listed is .14 and Base ranks a listed class-3 truth at MRR .864
   ([class-3 candidates](../ongoing/class3-candidates.md)); public stacks gained from parent-spectrum checks and
-  mass-shifted library-neighbour edits. First check: truth listed with the CPU funnel
-  (`check_class3_derivative_recall.py`, about 5 min); then an inference slot like S65, after the derivative-relabel
-  check settles how derivative rows are labelled.
+  mass-shifted library-neighbour edits. Funnel on pack 0 (2026-12-05, `check_c9_parent_pool.py` on branch
+  `idea/c9-parent-pool`, `reads/class3-candidates/c9-parent-pool-pack0.parquet`, 20 rows a list): dropping
+  enveda-180-only parents or reserving 15 of 40 slots for COCONUT parents changes nothing (COCONUT novel truth listed
+  .375, channel MRR .207; enveda-180-only parents never yield a truth no other parent yields); only a .45 cosine floor
+  moves it (.419, MRR .221, 17.5 rows against 13.9). The parent-pool half is closed; what remains is B7's
+  parent-spectrum sub-budget.
 
 ## Later: de novo draws and formula
 
