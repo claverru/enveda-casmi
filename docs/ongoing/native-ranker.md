@@ -202,7 +202,11 @@ held.
 
 ## Next
 
-1. Morning: the best native-v2 job against S94 and the fixed run; package it for the kernel with two snapshot fixes:
-   `np.nan_to_num(frame["mass_error"].to_numpy(), nan=np.inf)` in the kernel `store.py`, and `attach_inputs` on
-   `checkpoints[1:]` in the kernel `predict_ranker.py` (multi-fold native ensembles). No submit without the user's OK.
-2. Folds 1–4 only once the recipe is locked.
+1. Submit Base (S104), then Scale 6×6 if its T4 time fits: both are with the Submission session, with the two
+   snapshot fixes (`mass_error` `nan_to_num` in the kernel `store.py`, `attach_inputs` on `checkpoints[1:]` in the
+   kernel `predict_ranker.py`). No submit without the user's OK; no blends of native runs.
+2. Prepared single retrain `native-v2-scale6x6-pairedge-inner0` (worktree `enveda-CASMI-native-v2-scale6x6-pairedge`
+   0f74ae7, job `outputs/training/logs/native-v2/pairedge.sh`): Scale 6×6 plus Pairgraph's candidate-set pair edges
+   and `z_fn_ll`, without reader edges (they spread bank priors onto Tanimoto neighbours) and without physics
+   pretraining; base recipe, six cosine epochs.
+3. Folds 1–4 only once the recipe is locked.
