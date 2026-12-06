@@ -26,32 +26,17 @@ Kernel only, no training. The kernel runs 5 inner-fold rankers in each of 5 upst
 rank fusion, 1/(k + rank) with k = 0 (S98). The probability merge and the merge sweeps are
 [closed](closed-ideas.md#retrieval-and-ranking).
 
-- **A3. Attention temperature inside the members.** One scalar on the attention logits (`crossencoder/model.py`
-  `attend`, the `scale` of `scaled_dot_product_attention`): on the cross-attention to the query spectrum, on the
-  reader across candidates, or on all; τ about 0.75-0.85 on the 25-member ensemble first. Evidence from the
-  knee-abnormality competition (`../knee-abnormality`,
-  `docs/validation/results/pooling-and-attention/2026-10-22-attention-temperature.md`): on unseen data AUC fitted
-  a(τ) − v(τ)/N; sharpening adds per-model variance that averaging removes. Single models gained only up to about the
-  training attention width, while the 60-model ensemble kept gaining: the board picked τ 0.4-0.43 against 0.85 from
-  local validation. Board only: every inner-fold ranker trained on the other folds' packs, so no local read of the
-  ensemble is leak-free.
 - **A4. Test-set networking after the five-unit merge** instead of inside each unit. Networking itself was +.001
   (sub 64) and ±.000 later; check whether S95's kernel still runs it.
 
 ## Ranker retrains
 
 One ranker model on the incumbent recipe with one change, then the five inner-fold rankers if it wins. Training and
-kernel must build the same inputs. Merged unique-peak GLACIER tokens, wide match with energy bands and a LambdaRank
-MRR@25 loss are trained or training in the [ranker queue](../ongoing/ranker-queue.md); derivative candidates in training
-lost on the board ([closed](closed-ideas.md#retrieval-and-ranking)).
-
-- **B4. Natural-product likeness as a prior column (`npx_v2`).** Built, not trained: worktree
-  `enveda-CASMI-b4-npx-prior` (`PRIORS_DIR = "priors-npx"`), priors per set from source folders that link `priors-v4*`
-  plus `priors-v3`'s `npx_v2/`, trained with `--prior-width 17` (keeps `npx_v2`, drops `e180_only_non_np`). Public:
-  the train ∪ COCONUT ∪ LOTUS pool with `NPX` about +.004. `npx_v2` reached the board only bundled in Clean Pack v3
-  (subs 66/67, .405 / .416). The kernel needs the `npx_v2` model staged on Kaggle. Taken out of the queue by the user
-  on 2026-12-04 for deep-learning-native ranker work. The NP-aware signed-ppm pre-ranker was dropped: its −1.5 ppm
-  timsTOF shift predates the electron-mass fix ([ranking audit](untried-ideas-ranking.md)).
+kernel must build the same inputs. Merged unique-peak GLACIER tokens (`B2`, `S100` `.460`), wide match with energy
+bands (`B3`, `S101` `.460`), LambdaRank MRR@25 (`S102` `.455`), derivative candidates in training (`S99` `.444`), and
+the bundled `S94++` upgrades (`S110` `.451`, `S111` `.453`) are all finished and closed
+([closed](closed-ideas.md#retrieval-and-ranking)); `B4` (`npx_v2` prior column via `--prior-width 17`) is trained,
+Gate-2 verified, and shipping as `S113`.
 
 - **B5. Bank inflation on undocumented COCONUT queries.** Since S93's `--drop-class1-libraries`, the world-0 share
   among COCONUT training queries rose .311 → .399, and on world-1 undocumented COCONUT queries the rank-1 pick comes from
@@ -60,13 +45,9 @@ lost on the board ([closed](closed-ideas.md#retrieval-and-ranking)).
   model sees, not in class mix or loss weights.
 - **B6. Neutral-loss and bond-cleavage features (new, 2026-12-03).** No candidate feature says which labile bonds a
   structure has. Per candidate, pure RDKit: its glycoside, ester, sulfate and phosphate losses and 1-2 bond cleavage
-  masses, matched against the query peaks at about 4 mDa. Public `NLC` and `FRNet` use this beside their scorers
+  masses, matched against the query peaks at about 4 mDa. Tested only bundled inside closed `S110`/`S111`; solo on
+  exact `S94` remains untested. Public `NLC` and `FRNet` use this beside their scorers
   ([public notebooks](../research/public-notebooks.md)).
-- **B7. Mass-shifted spectral-neighbour edits** (2026-12-03): match the query against library spectra outside
-  `enveda-180` by modified cosine at known 1-2 step biotransformation mass shifts, and apply the site-specific RDKit
-  edit to the neighbour's structure (public `josepedrosolano/casmi26-v66ag` analogue channel +.005, .517). The ±200 Da
-  library analogues without edits lost (sub 57 .405, zero-shot sub 78 −.011), and derivative candidates in training
-  lost (S99 .444). First check: recall@25/@50 on the 329 missing fold-0 class-3 COCONUT truths, current against it.
 - **B8. Deeper pool lists, trained at depth 200.** Depths 150 / 250 / 500 gave −.001 / −.003 / ±.000 at inference only
   (subs 45 / 43 / 44) on a ranker trained on hard lists of about 64; S93 onwards train on whole lists at depth 100, so
   candidates 101 onwards are unseen in training. Packs and GLACIER pairs at depth 200, riding on another retrain;
@@ -87,12 +68,6 @@ lost on the board ([closed](closed-ideas.md#retrieval-and-ranking)).
 Kernel only. Hand-coded overrides were ruled out to keep the ranker from learning shortcuts; since local reads have
 mispredicted the board, each is worth one single-change board test (user, 2026-12-03).
 
-- **C1. Raw-peak library matching in the .72-.95 band.** On the board four times, all on rankers trained with
-  `enveda-180`-heavy lists: sub 56 .426 (−.023), sub 60, subs 66/67 .405 / .416, and the shield at ≥ .95 sub 74
-  (±.000 against 69) ([closed](closed-ideas.md#retrieval-and-ranking)). The public form uses query-averaged entropy
-  and precursor-shifted entropy against train plus NIST-clean GNPS, Multiplex and MassBank spectra, promoting matches
-  at ≥ .80 with an exact-mass gate and placing .72-.80 at rank 2; its gain sits below .95, which sub 74 never tested.
-  One slot.
 - **C2. Lock the spectral leader at ≥ .90.** +.004 on the stack (sub 10). S93's five-pack reads: .6219 → .5991 at
   ≥ .90, .6210 at ≥ .98.
 - **C3. Demote labelled decoys in open lists** (best spectral match below .90: every spectral structure except the best
@@ -114,23 +89,9 @@ mispredicted the board, each is worth one single-change board test (user, 2026-1
   within ±5 eV of them (12% at 80 eV). GLACIER at exact energy costs under an hour; the stores would key pairs by
   energy, and the kernel needs the same rule.
 - **C8. Wider derivative settings, zero-shot.** `DERIV_MIN_COS` .55 → .45, `DERIV_MAX_PARENTS` 40 → 100,
-  `DERIV_TOP_K` 20 → 35 on the incumbent ranker, which never trained on derivatives; 40-64% of out-of-distribution
-  molecules get no derivative today. The channel gave +.006 zero-shot (sub 65); training on it lost (S99,
-  [closed](closed-ideas.md#retrieval-and-ranking)). One slot, expected ±.000 to +.004; parked by the user (2026-12-04) as
-  a filler for when other ideas run out.
-- **C9. Hybrid derivative parent pool, zero-shot** (2026-12-05). The kernel's parent index puts all labelled
-  structures, including the 182,941 enveda-180 synthetics, into one `DERIV_MAX_PARENTS = 40` predicted-fingerprint
-  cosine cap, and never checks parents' measured spectra. Two changes in `write_derivatives`: drop enveda-180-only
-  synthetics from the fingerprint parent index (or reserve slots for COCONUT and non-enveda-180 parents), and add a
-  sub-budget of library parents chosen by modified cosine against their measured non-enveda-180 spectra (B7's
-  signal). Evidence: class-3 COCONUT truth listed is .14 and Base ranks a listed class-3 truth at MRR .864
-  ([class-3 candidates](../ongoing/class3-candidates.md)); public stacks gained from parent-spectrum checks and
-  mass-shifted library-neighbour edits. Funnel on pack 0 (2026-12-05, `check_c9_parent_pool.py` on branch
-  `idea/c9-parent-pool`, `reads/class3-candidates/c9-parent-pool-pack0.parquet`, 20 rows a list): dropping
-  enveda-180-only parents or reserving 15 of 40 slots for COCONUT parents changes nothing (COCONUT novel truth listed
-  .375, channel MRR .207; enveda-180-only parents never yield a truth no other parent yields); only a .45 cosine floor
-  moves it (.419, MRR .221, 17.5 rows against 13.9). The parent-pool half is closed; what remains is B7's
-  parent-spectrum sub-budget.
+  `DERIV_TOP_K` 20 → 35 on the incumbent ranker, which never trained on derivatives; `min_cos=0.45 + relabel` was
+  tested & closed in `S108` (`.465`), while wider `MAX_PARENTS = 100` / `TOP_K = 35` without relabelling remains
+  untested. Expected ±.000 to +.004; parked by the user (2026-12-04) as a filler for when other ideas run out.
 
 ## Later: de novo draws and formula
 
