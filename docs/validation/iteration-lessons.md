@@ -82,4 +82,12 @@ sub 79 (new GLACIER store and a ranker retrained on it) .425, sub 80 (the mask-s
     joint, so 81 vs 79 isolates the joint.
 15. **Local gates did not track these swaps.** Only list recall (reframe Hit@100) followed the board; the GLACIER score,
     decoder p̂ and ranker 3P_ME / 4P_ME did not, and sub 81 lost despite a local board-like MRR@25 of .648 (79's ranker:
-    .606). Every data filter added in 2026-11 (clean hold-outs, bench exclusions, dropped rows) also lost on the board.
+    `clean hold-outs`, `bench exclusions`, `dropped rows` also lost on the board.
+
+## From S110 (S94++ v2) board drop (2026-12-06)
+
+**The episode.** `S110` (`s94pp-v2-inner0`, `c985aa7`, single `inner0` ranker/unit, `rrf_k=0`) beat `S94` on 11/12 `native-gate` slices and Pack-0 Board-like (`+0.0069` over 5 packs), yet scored `.451` public LB (`-0.015` vs `S94 .466`, `-0.019` vs `S98 .470`). Forensic audit ruled out packaging/inference bugs (`unit{0..4}` bit tables, `POOL_KEYS=False`, feature builders, `40/40` parity, and `10/10` visible predictions match training cleanly).
+
+16. **`enveda-180`-heavy Pack-0 gains hide out-of-distribution collapse.** Pack-0 novel lists are `70%` `enveda-180`; `S110` went `+135` net Rank-1 on `e180` while going `-23` on `non-e180` and losing `-.0141` Board-like (`-.0262` W1) across 5 packs on `riken/mb/mona/msdial`. Never override `W0_tnoec_non_e180_5p` (`.8703 -> .8250`) or `W0_coc_p0` (`.8576 -> .8356`) failures with `e180`-skewed Board-like aggregates; `81.2%` (`39/48`) of `S110`'s Pack-0 `W0 non-e180` regressions discarded a bank truth (`100%` spectral hit) for a non-bank same-formula isomer.
+17. **Measure the zero-shot derivative path and bank stealing on the actual Kaggle distribution.** Training with `ABSENT_PRIOR_SHARE=0.10` (`gate4_c2u_shift_mean = -0.0762`) penalized zero-shot `fp_055` derivatives invisible to Pack-0, cutting `Class 3 novel COCONUT` MRR@25 by `-.0109` (`-.0465` on derivative truths), while `S110` also collapsed `rolled` priors (`W1 2d .443 -> .277`), regressed on single-energy (`-26` net R1) / 1-scan (`-22`) spectra, and raised `C2-3 timsTOF r1_bank` steal (`.067 -> .076`). Require **`non-e180` 5-pack Board-like**, **`riken/mb/mona/msdial`**, **`C2-3 timsTOF r1_bank`**, and **zero-shot `fp_055` Class-3 novel COCONUT** as hard Go/No-Go gates.
+18. **Final 5-fold decision rule on `S111` (`S94++ v3`):** `S111` fixed `56.8%` of `S110`'s `non-e180` regressions and surged `+.0509` on `riken/mb/mona/msdial`, but flags `W0_e180 = .8322`, `r1_bank = .083`, `shift_mean = +.1547`, and `non-e180 timsTOF -.0010` vs `S94`. Go on `v3` 5-fold only if `S111 >= .468` (plus clean `fp_055` Gate A2/A3); at `.465-.467` hold/hybrid only; at `<= .464` hard rollback to `S98 (.470)`.
