@@ -42,7 +42,7 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - Before running any expected long process (training, probe, simulation, cache build, etc.), profile and accelerate it first.
 - Always give an ETA when running anything.
 - Before proposing experiments or changes, check [docs/validation/submissions.yaml](docs/validation/submissions.yaml), [docs/backlog/closed-ideas.md](docs/backlog/closed-ideas.md), [docs/ongoing/](docs/ongoing/INDEX.md) and the latest runs in `outputs/`, and answer with the top 1-3 focused, highest-impact options.
-- Prefer ideas that replace or remove components over ones that stack new heads, losses or inputs.
+- Never add a component that overlaps one already in the model; replace it, or find one idea that does both jobs.
 
 ## Work tracking
 
