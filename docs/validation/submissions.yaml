@@ -1,3 +1,11 @@
+- number: 112
+  submitted: 2026-12-06 18:20:29
+  run_minutes: 49
+  kind: main
+  parent: 94
+  title: "S112 · S94 + post-rank Angle B (delta_m=0, gate=not_top1_bank, beta=-1.0), inner0, 5 units, rrf k=0"
+  adds: "S94's kernel, mounts and five inner-0 wide-token rankers (ranker-wt-full-blind-inner0 r0/unit{0..4}.ckpt) with post_rank_edits.py (predict_ranker --angle-b --angle-b-beta -1.0, branch idea/post-rank-angle-b e75b18b): on lists whose Pass-1 rank-1 candidate is not in bank, generates single-step same-formula regioisomer / functional-group shift edits around top-5 Pass-1 seeds (up to 20 candidates/list), scores Pass-2 with incremental wide_predicted + wide_match caches, and applies an additive logit offset beta=-1.0 to Angle-B-only rows; Gate 2 on S94 812 funnel molecules gains +4.08 pts Class-3 MRR@25 (0.2316 -> 0.2724, +4.58 pts novel COCONUT, 13 wins / 0 losses Rank-1 across all 1,594 lists), 40-molecule GPU E2E parity check clean (max_diff 0.00e+00 on non-updated molecules), code review 0 P0/P1, dataset claverru/casmi-ranker-wt-angle-b-inner0 v1, kernel claverru/casmi-inference-ranker-wt-angle-b-inner0-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 305.8/184.7/181.7/189.0/196.4 s and predict_ranker 372.1/318.1/292.2/468.1/360.1 s, RAM peaks 17.68-17.76 GiB, merge 12.0 s at 2.33 GiB; angle_b_triggered 1/2/4/2/1 of 20 (20/40/80/40/20 edits) across units 0..4, 0 non-finite across all scored lists, visible MRR .042017 (exact match to S94). Submitted 2026-12-06 18:20:29 CET (Slot 4); public LB scoring pending (~2.5-3.5h)."
 - number: 111
   submitted: 2026-12-06 14:20:34
   run_minutes: 36
