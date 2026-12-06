@@ -1,3 +1,11 @@
+- number: 113
+  submitted: 2026-12-06 20:22:07
+  run_minutes: 42
+  kind: main
+  parent: 94
+  title: "S113 · S94 + B4 npx_v2 prior (prior_width=17), inner0, 5 units, rrf k=0"
+  adds: "S94's kernel, mounts and pipeline with five inner-0 units trained cleanly from scratch adding the single B4 npx_v2 prior column (prior_width=17, worktree enveda-CASMI-b4-npx-prior e693a0b, zero-padded checkpoint not swapped; npx_v2 + e180_only_non_np built on priors-npx with 0.00e+00 max abs diff parity); Gate 2 non-e180 5-pack W1 undoc +0.73 pts (0.7180 -> 0.7254; COCONUT +2.15 pts to 0.5579), W2 +0.16 pts (0.3162 -> 0.3178), W0 -0.14 pts (0.8883 -> 0.8869), zero-shot fp_055 C3 +1.07 pts (0.2316 -> 0.2423; +1.60 pts novel COCONUT) and C2u +0.81 pts (0.4179 -> 0.4260), competition-weighted proxy +0.71 pts overall (+1.47 pts COCONUT); 40-mol GPU E2E parity 0.0 max abs diff across 1,103 shared keys; code review 0 P0/P1; dataset claverru/casmi-ranker-wt-b4-npx-inner0 v1, kernel claverru/casmi-inference-ranker-wt-b4-npx-inner0-rrf v1"
+  detail: "Commit run on the 20-molecule visible slice: per unit joint 285.4/193.2/187.1/197.6/177.0 s and predict_ranker 250.1/296.1/242.1/258.1/352.1 s (priors 9.9/6.5/4.6/6.7 s logged), RAM peaks 16.80-17.19 GiB, merge 12.0 s at 2.37 GiB; 0 error/traceback lines in kernel log, 0 non-finite across scored-0..4.parquet (2,938-2,976 pairs each), submission.csv 400 rows / 0 nulls, visible MRR .042017 (exact match to S94/S112), 380/400 rank-1 agreement with S112. Submitted 2026-12-06 20:22:07 CET (Slot 5); public LB scoring pending (~2.5-3.5h)."
 - number: 112
   submitted: 2026-12-06 18:20:29
   run_minutes: 49
