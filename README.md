@@ -4,6 +4,16 @@ Workspace for the [Enveda CASMI 2026 competition](https://www.kaggle.com/competi
 identify a molecule's 2D structure from its MS/MS spectra, as up to 25 ranked SMILES per
 molecule, scored by MRR@25. The final submission deadline is 2026-12-14.
 
+## Current Best System (`S98`, `0.470` public LB)
+
+- **Upstream retrieval & de novo (`5` fold units):** Peak Transformer encoder + fine-tuned MIST (`0.5 / 0.5` fingerprint probability blend), kNN bank memory (`train` + `bank-extra-v2`), formula-constrained DiGress graph decoder (64 samples/unit = 320 draws across 5 units).
+- **Forward model (`5` folds):** Fine-tuned 10-adduct, 20/40/60 eV `ConditionedGlacier` producing wide predicted-peak tokens across positive and negative modes.
+- **Ranker (`25` models = `5` units × `5` inner folds):** Instrument-blind wide-token cross-encoder (`S94` recipe) fused across units with reciprocal-rank fusion (`rrf k = 0`, `S98`).
+- **Active branches:**
+  - `main`: training, caches, data registry, validation logs, and competition docs.
+  - `idea/fast-inference`: 5-unit `S95`/`S98` fast Kaggle T4 inference pipeline (`fast_code/`, ~50 min on 2×T4; see [s95-fast-pipeline.md](docs/engineering/kaggle-inference-speed/s95-fast-pipeline.md) on that branch).
+  - `idea/team-merge`: leak-free merge benchmarks, standalone 5-fold `ConditionedGlacier` drop-in (`M3b`), bit-exact `M6` kernel deduplication, and `S98` fusion (`Safe RRF` / `Triple-Lock`); see [Team merge](docs/ongoing/team-merge.md).
+
 ## Development
 
 From the repository root:
@@ -17,32 +27,19 @@ uv run --locked just export --checkpoint CHECKPOINT --output OUTPUT
 uv run --locked just infer OUTPUT data/raw outputs/submission/submission.csv
 ```
 
-Shared Python code lives in `src/enveda_casmi/` (`data/`, `modeling/`,
-`representations/`, `training/`, `evaluation/` and `inference/` subpackages). `uv sync` installs it in editable mode, so
-scripts and notebooks can import `enveda_casmi` while source edits take effect immediately.
+Shared Python code lives in `src/enveda_casmi/` (`data/`, `modeling/`, `mist/`, `glacier/`, `iceberg/`, `crossencoder/`, `modular/`, `training/`, `evaluation/`, and `inference/`). `uv sync` installs it in editable mode so scripts and notebooks import `enveda_casmi` directly.
 
-The model encodes a molecule's spectra with a peak transformer, predicts its formula and
-structural fingerprint bits, helped by a live table of nearest training spectra, then generates
-structures by denoising bonds and hydrogen counts between that formula's atoms with a Graph
-Transformer, optionally adding FRIGID drafts repaired by the same denoiser. Candidates are checked
-with RDKit, deduplicated on the metric key and ranked by a learned spectrum-to-fingerprint score.
+`prepare` builds structure and spectrum caches under `data/prepared/`, keyed on settings and `RULE_VERSIONS`. Each `just` recipe passes arguments straight to its module (`just RECIPE --help`), and `just data-check` verifies `docs/data/registry.md` against local `outputs/` and `data/`.
 
-`src/enveda_casmi/representations/safe.py`, the SAFE encoding and decoding FRIGID needs, is adapted
-from [SAFE](https://github.com/datamol-io/safe) under the Apache-2.0 licence in `SAFE_LICENSE`.
+## Navigation
 
-`prepare` builds a structure cache (graphs, formulas, fingerprints, metric keys) and a spectrum
-cache (peak arrays and metadata) under `data/prepared/`. Each is keyed on its own settings, so
-changing one does not rebuild the other. `train` runs the YAML's folds into a fresh named run. `export` packages a
-checkpoint into a self-contained bundle, and `infer` runs that bundle exactly as the Kaggle
-notebook does.
-Each recipe passes its arguments to the module it names, so `just RECIPE --help` documents
-it. A dotted flag overrides any YAML field, such as `--trainer.epochs 5`, and
-`just config configs/baseline.yaml` prints the effective configuration.
+- [Documentation index](docs/INDEX.md): evidence, procedures, and decisions.
+- [Team merge](docs/ongoing/team-merge.md): leak-free merge validation, Gate 4 `EAD` confirmation, and ranked submission candidates.
+- [Teammate solution: CentralyDS](docs/research/teammate-centralyds.md): architecture audit of `0.534` `arch_ec_ka7` and complementarity notes.
+- [Submissions log](docs/validation/submissions.yaml): full public LB history (`S1`–`S113`).
+- [Data & Kaggle dataset registry](docs/data/registry.md): local caches, Kaggle dataset slugs, and provenance.
+- [Competition facts](docs/metadata/competition.md): rules, data, metric, and limits.
+- [Script index](scripts/INDEX.md): runnable pipeline, tool, and adhoc scripts.
+- [Ongoing work](docs/ongoing/INDEX.md) and [Backlog](docs/backlog/INDEX.md).
 
-- [Documentation index](docs/INDEX.md): evidence, procedures and decisions.
-- [Competition facts](docs/metadata/competition.md): rules, data, metric and limits.
-- [Script index](scripts/INDEX.md): find existing commands and place new scripts.
-- [Ongoing work](docs/ongoing/INDEX.md): work in progress, empty when nothing is.
-- [Backlog](docs/backlog/INDEX.md): ideas not started, with their evidence.
-
-Data, credentials, weights and generated run artifacts stay outside version control.
+Data, credentials, weights, and generated run artifacts stay outside version control.

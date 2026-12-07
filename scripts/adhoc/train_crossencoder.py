@@ -74,7 +74,6 @@ class EpochReads(Callback):
         step = self.start + trainer.global_step
         epoch = round(step / self.per_epoch)
         value = float(trainer.callback_metrics[BOARD])
-        trainer.save_checkpoint(self.folder / "checkpoints" / f"epoch-{epoch}.ckpt")
         self.history.append(value)
         line = {"epoch": epoch, "step": step, BOARD: value}
         with (self.folder / "reads.jsonl").open("a") as handle:
@@ -90,32 +89,14 @@ class EpochReads(Callback):
             trainer.should_stop = True
 
 
-class EpochSave(Callback):
-    def __init__(self, folder: Path, per_epoch: int, start: int):
-        self.folder = folder
-        self.per_epoch = max(per_epoch, 1)
-        self.start = start
-        self.saved = set()
-
-    def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx) -> None:
-        step = self.start + trainer.global_step
-        if step > 0 and step % self.per_epoch == 0:
-            epoch = step // self.per_epoch
-            if epoch not in self.saved:
-                self.saved.add(epoch)
-                trainer.save_checkpoint(
-                    self.folder / "checkpoints" / f"epoch-{epoch}.ckpt"
-                )
-
-
 class Fit(BaseModel):
     model_config = describe(
         "Trains the one-model ranker listwise (Lightning, bf16, fused AdamW, a linear "
         "warm-up over 3% of an epoch, then the constant rate; validation, the board-like "
-        "read (board_like_mrr25) and a full checkpoint checkpoints/epoch-<n>.ckpt every "
-        "epoch, stopping once four reads in a row fall below the best (not before --min-epochs); --cooldown-from "
-        "branches a linear decay to zero over --cooldown-epochs from a saved epoch "
-        "checkpoint on the same batch plan). Every list draws its world first (class 1 : 2 : 3 = .17 : .45 : "
+        "read (board_like_mrr25) every epoch, stopping once four reads in a row fall below the best "
+        "(not before --min-epochs); saving only checkpoints/last.ckpt at the end of training; --cooldown-from "
+        "branches a linear decay to zero over --cooldown-epochs from a saved checkpoint on the same batch plan). "
+        "Every list draws its world first (class 1 : 2 : 3 = .17 : .45 : "
         ".38) and then a molecule that can train in it, with the realised shares "
         "logged each epoch; the list is the truth, its 31 nearest candidates by base "
         "score, every spectral and de novo candidate and a random fill to 64 (the "
@@ -876,11 +857,9 @@ class Fit(BaseModel):
         no_val = self.skip_val or (validation is None and read_fold < 0)
         (self.output / "checkpoints").mkdir(exist_ok=True)
         callbacks = [checkpoints, LearningRateMonitor("step")]
-        if not cooldown:
+        if not cooldown and not no_val:
             callbacks.append(
-                EpochSave(self.output, per_epoch, start)
-                if no_val
-                else EpochReads(
+                EpochReads(
                     self.output,
                     per_epoch,
                     self.min_epochs,
