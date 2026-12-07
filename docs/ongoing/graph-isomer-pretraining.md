@@ -2,7 +2,9 @@
 
 Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
 reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
-`scripts/pipeline/pretrain_graph_encoder.py`; status: full run `outputs/training/graph-isomer-infonce` launched 2026-12-07.
+`scripts/pipeline/pretrain_graph_encoder.py`; status: width-384 run `outputs/training/graph-isomer-infonce-w384` training since 2026-12-07 23:57 Spain time. The
+width-256 run `graph-isomer-infonce` was stopped at step 30,430 (best val/loss .725 at 26k, top-1 .857, hard .676) to
+make room for it; its checkpoints are kept.
 
 ## Task
 
@@ -46,8 +48,8 @@ node and edge summaries (mean and max). Projection head 256 -> 256 ->
 ## Schedule
 
 AdamW 4e-4, weight decay .01 on matrices, betas (.9, .95), bf16, clip 1.0, compiled encoder (static widths). Warmup
-1,000 steps, constant to early stopping on `val/loss` (every 2,000 steps, patience 10, min delta .001, cap 200k
-steps), then a linear cooldown from `constant-best.ckpt` with its AdamW state over 15% of the best step (4k-20k,
+1,000 steps, constant until early stopping on `val/loss` alone (no step cap; min delta .001; the width-384 run
+validates every 4,000 steps with patience 4), then a linear cooldown from `constant-best.ckpt` with its AdamW state over 15% of the best step (4k-20k,
 rounded up to a validation multiple). The export takes the better of the two best checkpoints.
 
 ## Profile
@@ -63,11 +65,12 @@ RTX 3090, 2026-12-07 (scratch runs `smoke`, `speed`, `verify`):
   first minute, none in the cooldown (it reuses the phase-1 module); recompile limit raised to 64.
 - **Learning (verify run, all parameters receive gradients):** val/loss 1.99 -> 1.66 over 400 constant steps (top-1
   .389 -> .529, hard .193 -> .282; random 1/16 = .0625), then 1.43 after a 200-step cooldown (top-1 .587, hard .301).
-- **ETA:** at most 200k constant steps (about 6.3 h plus 13 min of validation) and a 20k-step cooldown (about 40 min),
-  so 7 h at the cap; less if early stopping fires.
+- **Width 384 (20.4M parameters), compiled, peak allocated:** 128 molecules at width 32 97 ms / 6.0 GB, 48 205 ms /
+  13.7 GB, 56 258 ms / 18.7 GB, 64 296 ms / 21.8 GB (too tight with the run's overhead, so `--wide-from 64`); 64
+  molecules at 64 158 ms / 11.1 GB, 72 199 ms / 14.2 GB, 80 244 ms / 17.7 GB. About 1.25-1.3x the width-256 step time.
 
 ## Launch
 
 ```bash
-cd ../enveda-CASMI-graph-isomer && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.pretrain_graph_encoder --run-id graph-isomer-infonce > outputs/training/logs/graph-isomer-infonce.log 2>&1 &
+cd ../enveda-CASMI-graph-isomer && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.pretrain_graph_encoder --run-id graph-isomer-infonce-w384 --encoder.dim 384 --val-interval 4000 --patience 4 --wide-from 64 > outputs/training/logs/graph-isomer-infonce-w384.log 2>&1 &
 ```
