@@ -1,4 +1,6 @@
-# Definitive Deep-Learning-Native Ranker Architecture Blueprint
+# Native ranker design (2026-12-04)
+
+Historical: the design behind the closed [native ranker line](native-ranker-line.md) (S103–S109); every native ranker lost to the token ranker on the board. Code paths below point at the tree of 2026-12-04.
 
 > [!IMPORTANT]
 > **Status:** Swarm-verified against the live codebase, all 5 `fold{0..4}-definitive` caches, `data/raw/test.parquet`, and CPU PyTorch autograd/shape/FLOP/VRAM checks with **zero open defects**.

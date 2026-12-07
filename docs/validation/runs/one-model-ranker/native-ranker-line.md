@@ -1,11 +1,25 @@
-# Native ranker (deep-learning-native cross-encoder)
+# Native ranker line (S103–S109, closed 2026-12-06)
 
-A ranker rebuilt around the physics of matching rather than S94's token stream; the full design, as agreed on
-2026-12-04, is in [native-ranker-design.md](native-ranker-design.md). All v1 parts are kept (masked-peak `L_peak`, fp32
-EMA, stripped checkpoints). Decision: the paired fold-0 read against S94 inner-0, then the board; must-pass checks are
-train/kernel parity on 40 molecules and a T4 fp32 NaN smoke test. The design's §6.4 gates are diagnostics only.
+A ranker rebuilt around the physics of matching rather than S94's token stream; the design agreed on 2026-12-04 is in
+[native ranker design](native-ranker-design.md).
 
-## Status
+**Outcome:** every native ranker lost to the token ranker on the board, although each read above S94 inner-0 on fold 0:
+
+| Sub | Ranker | Fold-0 board-like ↑ | Public ↑ |
+|---|---|---|---|
+| S94 | token ranker, inner 0 (reference) | .622 | .466 |
+| S98 | 25 inner-fold token rankers (board best) | — | .470 |
+| S103 | native, fixed (`a6fd20b`) | .641 | .157 (derivative-row break, [below](#s103-board-collapse-157-against-s94s-466-diagnosis-of-2026-12-05)) |
+| S104 | native-v2 Base (absent-prior masking) | .641 | .427 |
+| S105 | native-v2 six blocks, six epochs | .643 | .421 |
+| S107 | native v3 max (fixed) | — | .432 |
+| S109 | native v4 GraphSpec | — | .435 |
+
+The fold-0 gains came mostly from `enveda-180` and did not reach the hidden set; the line's closing entry is in
+[closed ideas](../../../backlog/closed-ideas.md). Branches and worktrees were removed on 2026-12-06; the kernels are
+recorded in [submissions](../../submissions.yaml).
+
+## v1 and fixed runs
 
 - **Worktree:** `../enveda-CASMI-native-ranker`, branch `idea/native-ranker` from main f9c45d8, with B2's
   merged-token loader cherry-picked (cda57ac). Merged to main only after a board score.
@@ -200,16 +214,43 @@ stack: board-like .645, class 2 undocumented .781 (below Base), COCONUT truths .
 only lead is class 3 (.452). Queue finished 11:12 CET; Base and Scale 6×6 went to Submission for packaging, submits
 held.
 
-## Next
+Base (S104) and Scale 6×6 (S105) were submitted with two kernel snapshot fixes (`mass_error` `nan_to_num` in
+`store.py`, `attach_inputs` on `checkpoints[1:]` in `predict_ranker.py`); board .427 and .421.
+`native-v2-scale6x6-pairedge-inner0` (Scale 6×6 plus Pairgraph's candidate-set pair edges and `z_fn_ll`, no reader
+edges, no pretraining) did not stack: board-like .644, COCONUT truths .739 with bank share .166 (6×6 alone .752 and
+.137), class-2 counterfactual .802 → .801, steal 5.2%. Not submitted.
 
-1. Submit Base (S104), then Scale 6×6 if its T4 time fits: both are with the Submission session, with the two
-   snapshot fixes (`mass_error` `nan_to_num` in the kernel `store.py`, `attach_inputs` on `checkpoints[1:]` in the
-   kernel `predict_ranker.py`). No submit without the user's OK; no blends of native runs.
-2. Prepared single retrain `native-v2-scale6x6-pairedge-inner0` (worktree `enveda-CASMI-native-v2-scale6x6-pairedge`
-   0f74ae7, job `outputs/training/logs/native-v2/pairedge.sh`): Scale 6×6 plus Pairgraph's candidate-set pair edges
-   and `z_fn_ll`, without reader edges (they spread bank priors onto Tanimoto neighbours) and without physics
-   pretraining; base recipe, six cosine epochs.
-   Result (2026-12-05 13:34): the two did not stack. Board-like .644 (6×6 .643, Pairgraph .650), class 3 .440 (no
-   Pairgraph gain), COCONUT truths .739 with bank share .166 (6×6 alone .752 and .137); class 1 .851 and class-2
-   counterfactual .802 → .801, steal 5.2%.
-3. Folds 1–4 only once the recipe is locked.
+## v3 max and v4 GraphSpec (2026-12-05/06)
+
+Built from the plan `native_ranker_v3_max.md` on the native-v2 Base backbone, inner fold 0, S94's recipe with
+`--native` (v3 also `--wide-tokens --wide-match`), `--prior-drop 0.65 --forward-drop 0.08`, four cosine epochs at peak
+3e-4, EMA 0.999, trained without derivative rows; the kernels add zero-shot derivatives at cosine .45 on staged parent
+keys. Training needs jemalloc's purge (`_RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0`):
+without it Polars kept about 8 GB of freed memory per fold and the run swapped.
+
+- **v3 max:** energy-stratified 128-peak queries, RDKit chemistry and `npx_v2` per structure, dual-polarity mass,
+  1-bond cleavage matches, `wide_match_v2`, top-4 formula lists, ±H/±2H shift kernels, provenance 18, a bounded
+  prior-reader delta. The first run was not submitted: a review found the forward drop overwrote GLACIER drops, an
+  infinite physics margin, a derivative relabel in training and a delta penalty over all rows; the fixed run
+  (`77365ce`) is S107.
+- **v4 GraphSpec:** candidate bond graphs, 288-peak scans, native mass, 300-peak wide GLACIER pairs for every
+  candidate, formula lists. The first training was killed by an out-of-memory at 23:34 (a CPU probe loaded the fold-0
+  cache beside it); it resumed from epoch 1 into `native-v4-graphspec-inner0-resume` (about 1.5 it/s, 28,970 steps,
+  GPU-bound). S109.
+- **Gradient clipping:** the clip (1.0) fired on every step in both runs; the scalar `beta_bern` carried most of the
+  norm (v4 7.8 of 9.2, v3 4.6 of 7.5), so the rest of the model trained at about a ninth of the nominal rate. Not
+  fixed before the line closed.
+- **Gates** (`scripts/adhoc/native_v3_gates.py` on the branch, pack 0, novel non-MassSpecGym inner-fold-0 molecules
+  outside `enveda-180`, class-2 truth-listed MRR@25 with GLACIER or database priors dropped; counterfactual on 200
+  molecules a class; recorded, not used as bars):
+
+  | Row | v3 first | v3 fixed (S107) | v4 (S109) |
+  |---|---|---|---|
+  | full ↑ | .828 | .813 | .824 |
+  | no GLACIER ↑ | .767 | .737 | .764 |
+  | no database priors ↑ | .709 | .712 | .707 |
+  | full − no priors ↓ | .119 | .101 | .118 |
+  | COCONUT undocumented, full ↑ | .687 | .643 | .608 |
+  | timsTOF, no priors ↑ | .738 | .749 | .764 |
+  | counterfactual steal, class 2 undocumented ↓ | 7.3% | 8.4% | 10.7% |
+  | counterfactual steal, class 3 ↓ | 7.2% | 4.5% | 2.9% |

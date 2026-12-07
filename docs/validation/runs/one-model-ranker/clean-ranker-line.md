@@ -194,3 +194,31 @@ counts the wider stream.
   median 1.68, top-1 softmax median .76 at T = 1). Patch `outputs/kaggle/member-temperature.patch` for the kernel
   snapshot's `predict_ranker.py`. Board: S95 .470, S96 .469, S97 .465
   ([ensemble ideas](../../../backlog/untried-ideas.md#ensemble-and-merge)).
+
+## Single-change retrains on S94 (S99–S102)
+
+Night of 2026-12-03/04: one change each on S94's inner-fold-0 recipe (`runs/wt-full-blind-inner0/options.json`), one
+worktree an idea, run strictly serial (systemd units `deriv-ranker` then `overnight-queue`), unit checkpoints in
+`outputs/kaggle/ranker-<run>-units`, reads in `one-model-ranker/reads/{deriv-ranker,overnight-queue}/compare/`. Fold-0
+reads are `read_ranker_fold0.py` per pack, molecule-weighted over the five packs, against S94 inner-0's 2026-12-03 reads.
+Every one lost on the board; the reasons are in [closed ideas](../../../backlog/closed-ideas.md).
+
+| Row | S94 inner-0 | B1 derivatives (S99) | B2 merged tokens (S100) | B3 band match (S101) | LambdaRank (S102) |
+|---|---|---|---|---|---|
+| Board-like MRR@25 ↑ | .622 | .633 | .618 | .627 | .617 |
+| Class 1 novel MRR@25 ↑ | .808 | .835 | .796 | .815 | .795 |
+| Class 2 novel undocumented MRR@25 ↑ | .758 | .770 | .753 | .768 | .752 |
+| Class 3 novel MRR@25 ↑ | .435 | .438 | .435 | .436 | .436 |
+| timsTOF board-like MRR@25 ↑ | .637 | .648 | .632 | .644 | .633 |
+| Public ↑ (S94 .466, S98 .470) | .466 | .444 | .460 | .460 | .455 |
+
+- **B1** (`wt-deriv-full-blind`): `--derivatives` on pack `definitive-deriv` (the kernel's derivative candidates built
+  into the packs beside de novo), training parents kept to the pack's non-COCONUT molecules as in the kernel, parent
+  search on the GPU; 21,700 steps, final train loss about 1.28 against S94's 1.0. It listed 1.9 points more class-3
+  truths but ranked them low (+0.3).
+- **B2** (`--merged-tokens`): 20/40/60 eV GLACIER peaks merged within 0.01 Da, top 48 by summed sqrt height; every pack
+  −0.2 to −0.7.
+- **B3** (`--band-match`): wide match per query energy band (30 and 50 eV edges), power-1 statistics; every pack +0.4
+  to +0.7.
+- **LambdaRank** (`--lambdarank`): pairwise truth-against-candidate RankNet terms weighted by the reciprocal-rank change
+  at cutoff 25, in place of the listwise loss; every pack −0.2 to −0.6, mostly class 1.
