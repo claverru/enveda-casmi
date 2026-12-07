@@ -2,7 +2,7 @@
 
 Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
 reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
-`scripts/pipeline/pretrain_graph_encoder.py`; status: built and profiled, full run not launched.
+`scripts/pipeline/pretrain_graph_encoder.py`; status: full run `outputs/training/graph-isomer-infonce` launched 2026-12-07.
 
 ## Task
 
@@ -38,7 +38,8 @@ Broken bond orders become hydrogens on the kept endpoints, so the fragment is a 
 
 Depth 6, width 256, pair width 64, 8 heads, FFN x2, 8 RRWP steps: 9.37M parameters (the brief estimated 6.5M).
 Layers reuse `GraphLayer.attend` without the spectrum cross-attention or time conditioning; training uses the dense
-path, validation the fused Triton kernel (max difference .02 on outputs of scale .8). Projection head 256 -> 256 ->
+path, validation the fused Triton kernel (max difference .02 on outputs of scale .8). The molecule vector reads the final global state and the
+node and edge summaries (mean and max). Projection head 256 -> 256 ->
 256 with a learned temperature (initial .07, scale capped at 100), dropped on export. `graph-encoder.pt` holds
 `{"config", "state_dict"}`; `load_graph_encoder` reads it.
 
@@ -51,4 +52,22 @@ rounded up to a validation multiple). The export takes the better of the two bes
 
 ## Profile
 
-To be filled from the smoke run.
+RTX 3090, 2026-12-07 (scratch runs `smoke`, `speed`, `verify`):
+
+- **Load:** formula index 16.3 s, 4.2 GB anonymous RAM peak (bench-key exclusion in a spawned Polars process
+  overlapped with the NumPy counts and sketches; unique and sort on the GPU).
+- **Cleaved views:** on 60 real batches every view is connected, within 45-75% and below the H cap; 82% single cut,
+  16% bond pair, 2% ball. 0.86 ms GPU and 2.8-3.2 ms wall per batch (launch-bound, about 3% of a step).
+- **Speed:** 113 ms per step after warm-up (8.8 steps/s, about 1,130 molecules/s with both views), median GPU use
+  82%, nvidia-smi peak 18.4 GB; validation (265 batches, 32,768 molecules) about 8 s. 22 compiled shapes, all in the
+  first minute, none in the cooldown (it reuses the phase-1 module); recompile limit raised to 64.
+- **Learning (verify run, all parameters receive gradients):** val/loss 1.99 -> 1.66 over 400 constant steps (top-1
+  .389 -> .529, hard .193 -> .282; random 1/16 = .0625), then 1.43 after a 200-step cooldown (top-1 .587, hard .301).
+- **ETA:** at most 200k constant steps (about 6.3 h plus 13 min of validation) and a 20k-step cooldown (about 40 min),
+  so 7 h at the cap; less if early stopping fires.
+
+## Launch
+
+```bash
+cd ../enveda-CASMI-graph-isomer && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.pretrain_graph_encoder --run-id graph-isomer-infonce > outputs/training/logs/graph-isomer-infonce.log 2>&1 &
+```

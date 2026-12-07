@@ -269,7 +269,7 @@ class GraphIsomerPretraining(ClippedModule):
         losses, _, valid, _ = self.views(batch)
         loss = (losses * valid).sum() / valid.sum()
         self.log("train/loss", loss, prog_bar=True)
-        self.log("train/scale", self.logit_scale.detach().exp())
+        self.log("train/scale", self.scale().detach())
         return loss
 
     def on_validation_epoch_start(self) -> None:

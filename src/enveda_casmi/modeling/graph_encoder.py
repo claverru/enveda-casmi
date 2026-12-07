@@ -143,7 +143,7 @@ class GraphEncoder(nn.Module):
             )
             for _ in range(config.depth)
         )
-        self.readout = nn.Linear(3 * dim, dim)
+        self.readout = nn.Linear(3 * dim + 2 * edge_dim, dim)
         self.readout_norm = nn.LayerNorm(dim)
         self.register_buffer(
             "masses",
@@ -200,7 +200,12 @@ class GraphEncoder(nn.Module):
         for layer in self.layers:
             nodes, edges, globals_ = layer(nodes, edges, globals_, mask)
         molecule = self.readout_norm(
-            self.readout(torch.cat([globals_, summarise(nodes, node_mask)], dim=-1))
+            self.readout(
+                torch.cat(
+                    [globals_, summarise(nodes, node_mask), summarise(edges, pairs)],
+                    dim=-1,
+                )
+            )
         )
         return molecule, nodes, edges
 

@@ -37,6 +37,8 @@ COOLDOWN_RANGE = (4_000, 20_000)
 SMALLEST_VALIDATION = 8
 VALIDATION_SAMPLING_SEED = 7
 PREFETCH = 4
+VALIDATION_WORKERS = 2
+RECOMPILE_LIMIT = 64
 THREADS = 4
 
 
@@ -45,7 +47,7 @@ class PretrainGraphEncoderCLI(CLISettings):
         "Pretrain the compact pair-aware GraphEncoder by within-formula isomer "
         "InfoNCE: a GPU bond-cleaved, H-saturated subgraph (45-75% of heavy atoms) "
         "must find its parent among 16 same-formula isomers (COCONUT first, half a "
-        "MinHash-sorted slice, half uniform), formulas of the bench keys held out "
+        "MinHash-sorted slice, half uniform), structures of the bench keys excluded "
         "and 2,048 formulas reserved for validation; constant rate to early "
         "stopping on val/loss, then a linear cooldown from the best checkpoint; "
         "writes graph-encoder.pt"
@@ -112,15 +114,16 @@ class PretrainGraphEncoderCLI(CLISettings):
         dataset = FormulaBatches(self.structures, self.bits())
         common = {
             "batch_size": None,
-            "num_workers": self.workers,
             "pin_memory": True,
             "persistent_workers": True,
             "prefetch_factor": PREFETCH,
         }
         sampler = FormulaBatchSampler(train, self.formulas, self.isomers, steps, seed)
         return (
-            DataLoader(dataset, sampler=sampler, **common),
-            DataLoader(dataset, sampler=validation, **common),
+            DataLoader(dataset, sampler=sampler, num_workers=self.workers, **common),
+            DataLoader(
+                dataset, sampler=validation, num_workers=VALIDATION_WORKERS, **common
+            ),
         )
 
     def trainer(self, run_dir: Path, steps: int, callbacks: list) -> L.Trainer:
@@ -218,6 +221,7 @@ class PretrainGraphEncoderCLI(CLISettings):
     def cli_cmd(self) -> None:
         configure_process(THREADS)
         configure_compiler()
+        torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
         L.seed_everything(self.seed, workers=True)
         run_dir = self.output_root / self.run_id
         run_dir.mkdir(parents=True, exist_ok=False)
