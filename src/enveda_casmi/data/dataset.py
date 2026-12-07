@@ -177,10 +177,12 @@ class CompactGraphs(BitGaps):
     def atom_counts(self) -> np.ndarray:
         return self.counts
 
-    def tensors(self, structures: np.ndarray) -> dict:
+    def arrays(
+        self, structures: np.ndarray, width: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         count = len(structures)
         sizes = self.counts[structures].astype(np.int64)
-        width = int(sizes.max())
+        width = int(sizes.max()) if width is None else width
         owners, places = run_places(sizes)
         codes = self.codes[run_positions(self.atom_offsets[structures], sizes)]
         codes = codes.astype(np.int64)
@@ -207,6 +209,13 @@ class CompactGraphs(BitGaps):
         kinds = extras >> (2 * INDEX_BITS)
         bonds[rows, low, high] = kinds
         bonds[rows, high, low] = kinds
+        return atoms, mask, bonds
+
+    def tensors(self, structures: np.ndarray) -> dict:
+        count = len(structures)
+        atoms, mask, bonds = self.arrays(structures)
+        owners = np.nonzero(mask)[0]
+        elements = atoms[mask]
         formulas = np.zeros((count, len(FORMULA_ELEMENTS)), dtype=np.float32)
         formulas[:, 0] = self.hydrogens[structures]
         formulas[:, 1:] = np.bincount(

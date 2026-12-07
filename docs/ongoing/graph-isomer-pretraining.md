@@ -1,0 +1,54 @@
+# Graph encoder isomer pretraining
+
+Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
+reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
+`scripts/pipeline/pretrain_graph_encoder.py`; status: built and profiled, full run not launched.
+
+## Task
+
+A bond-cleaved subgraph of each molecule must find its parent among 16 isomers of the same formula (symmetric
+InfoNCE, label smoothing 0.05, padded slots masked). The view is cut on the GPU:
+
+- one random bond (`bond > 0`) whose removal leaves a component with 45-75% of the heavy atoms;
+- otherwise a pair of the sampled bonds of the same kind (two ring bonds, or two bridges);
+- otherwise a connected ball around a random atom (exact radius by binary lifting over reach powers, then a random
+  part of the next shell).
+
+Broken bond orders become hydrogens on the kept endpoints, so the fragment is a closed-shell neutral; every feature
+(`graph_features`, 8-step RRWP, per-atom CH_k mass) is recomputed on it.
+
+## Data and split
+
+- **Store:** `data/prepared/pretraining-v1.1-da70167cce11`, read only; COCONUT flags from
+  `retrieval-v1-62af54aa18f0/pool/coconut.npy`; no new cache.
+- **Formula index (load time):** exact heavy-element counts packed 7 bits per element into one `uint64`, with the
+  total H; molecules under 6 heavy atoms and the 280 rows matching `bench-ood-keys` (1,499 ik14) dropped.
+- **Size:** 1,486,846 formulas with at least 2 isomers (84.6M molecules); 70,783 contain COCONUT, 309,206 PubChem-only
+  formulas have at least 16.
+- **Order inside a formula:** COCONUT first, then a bottom-4 MinHash of the Morgan bits. Neighbours in this order have
+  mean Tanimoto .342 against .196 for random pairs (400 validation formulas).
+- **Validation:** 1,024 COCONUT-bearing and 1,024 PubChem-only formulas (all with at least 16 isomers, picked by a
+  hash of the formula), absent from training. Batches are frozen (seed 7): half a contiguous sorted slice, half
+  uniform, with Tanimoto difficulty buckets by each query's nearest isomer (< .4, .4-.7, >= .7).
+- **Training batches:** 8 formulas x 16 isomers from one heavy-atom width bucket (16, 24, ..., 80); 4 formulas for
+  widths 72 and 80, which need about 26 GB at 8 (measured 16.3 GB at width 64). Half COCONUT-bearing, half PubChem-only,
+  weighted by `min(size, 256) ** 0.5`.
+
+## Model
+
+Depth 6, width 256, pair width 64, 8 heads, FFN x2, 8 RRWP steps: 9.37M parameters (the brief estimated 6.5M).
+Layers reuse `GraphLayer.attend` without the spectrum cross-attention or time conditioning; training uses the dense
+path, validation the fused Triton kernel (max difference .02 on outputs of scale .8). Projection head 256 -> 256 ->
+256 with a learned temperature (initial .07, scale capped at 100), dropped on export. `graph-encoder.pt` holds
+`{"config", "state_dict"}`; `load_graph_encoder` reads it.
+
+## Schedule
+
+AdamW 4e-4, weight decay .01 on matrices, betas (.9, .95), bf16, clip 1.0, compiled encoder (static widths). Warmup
+1,000 steps, constant to early stopping on `val/loss` (every 2,000 steps, patience 10, min delta .001, cap 200k
+steps), then a linear cooldown from `constant-best.ckpt` with its AdamW state over 15% of the best step (4k-20k,
+rounded up to a validation multiple). The export takes the better of the two best checkpoints.
+
+## Profile
+
+To be filled from the smoke run.
