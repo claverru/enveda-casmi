@@ -9,10 +9,9 @@ molecule, scored by MRR@25. The final submission deadline is 2026-12-14.
 - **Upstream retrieval & de novo (`5` fold units):** Peak Transformer encoder + fine-tuned MIST (`0.5 / 0.5` fingerprint probability blend), kNN bank memory (`train` + `bank-extra-v2`), formula-constrained DiGress graph decoder (64 samples/unit = 320 draws across 5 units).
 - **Forward model (`5` folds):** Fine-tuned 10-adduct, 20/40/60 eV `ConditionedGlacier` producing wide predicted-peak tokens across positive and negative modes.
 - **Ranker (`25` models = `5` units × `5` inner folds):** Instrument-blind wide-token cross-encoder (`S94` recipe) fused across units with reciprocal-rank fusion (`rrf k = 0`, `S98`).
-- **Active branches:**
-  - `main`: training, caches, data registry, validation logs, and competition docs.
-  - `idea/fast-inference`: 5-unit `S95`/`S98` fast Kaggle T4 inference pipeline (`fast_code/`, ~50 min on 2×T4; documented in `docs/engineering/kaggle-inference-speed/s95-fast-pipeline.md` on that branch).
-  - `idea/team-merge`: leak-free merge benchmarks, standalone 5-fold `ConditionedGlacier` drop-in (`M3b`), bit-exact `M6` kernel deduplication, and `S98` fusion (`Safe RRF` / `Triple-Lock`); see [Team merge](docs/merge/INDEX.md).
+- **Fast Kaggle inference & team merge (all on `main`):**
+  - 5-unit `S95`/`S98` fast Kaggle `2 × T4` inference pipeline (`scripts/pipeline/fast_{joint,prep,glacier,score}.py`, ~47–59 min; see [s95-fast-pipeline.md](docs/engineering/kaggle-inference-speed/s95-fast-pipeline.md)).
+  - Leak-free merge benchmarks, standalone 5-fold `ConditionedGlacier` scorer (`scripts/pipeline/glacier5_rerank.py`), and `S98` fusion harness (`scripts/adhoc/merge_engine.py`, `eval_merge.py`); see [Team merge](docs/merge/INDEX.md).
 
 ## Development
 
