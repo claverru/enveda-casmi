@@ -2,7 +2,7 @@
 
 Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
 reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
-`scripts/pipeline/pretrain_graph_encoder.py`; status: width-384 run `outputs/training/graph-isomer-infonce-w384` training since 2026-12-07 23:57 Spain time. The
+`scripts/pipeline/pretrain_graph_encoder.py`; status: width-384 run `outputs/training/graph-isomer-infonce-w384` training since 2026-12-07 23:42 Spain time. The
 width-256 run `graph-isomer-infonce` was stopped at step 30,430 (best val/loss .725 at 26k, top-1 .857, hard .676) to
 make room for it; its checkpoints are kept.
 
