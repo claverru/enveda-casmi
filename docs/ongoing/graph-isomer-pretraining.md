@@ -2,7 +2,11 @@
 
 Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
 reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
-`scripts/pipeline/pretrain_graph_encoder.py`; status: width-384 run `outputs/training/graph-isomer-infonce-w384` training since 2026-12-07 23:42 Spain time. The
+`scripts/pipeline/pretrain_graph_encoder.py`; status: width-384 run at learning rate 2.7e-4 (`outputs/training/graph-isomer-infonce-w384-lr27`) training since
+2026-12-08 00:22 Spain time. The width-384 run at 4e-4 (`graph-isomer-infonce-w384`) was stopped at step 11,260: it
+was stable but trailed width 256 at every step (val/loss .938 against .801 at 8k, top-1 .794 against .835, hard .575
+against .630, training loss .12-.14 higher), consistent with too large an Adam step for the wider layers; 2.7e-4 is
+4e-4 x 256/384. The
 width-256 run `graph-isomer-infonce` was stopped at step 30,430 (best val/loss .725 at 26k, top-1 .857, hard .676) to
 make room for it; its checkpoints are kept.
 
@@ -72,5 +76,5 @@ RTX 3090, 2026-12-07 (scratch runs `smoke`, `speed`, `verify`):
 ## Launch
 
 ```bash
-cd ../enveda-CASMI-graph-isomer && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.pretrain_graph_encoder --run-id graph-isomer-infonce-w384 --encoder.dim 384 --val-interval 4000 --patience 4 --wide-from 64 > outputs/training/logs/graph-isomer-infonce-w384.log 2>&1 &
+cd ../enveda-CASMI-graph-isomer && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.pretrain_graph_encoder --run-id graph-isomer-infonce-w384-lr27 --learning-rate 0.00027 --encoder.dim 384 --val-interval 4000 --patience 4 --wide-from 64 > outputs/training/logs/graph-isomer-infonce-w384-lr27.log 2>&1 &
 ```
