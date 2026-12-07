@@ -11,8 +11,8 @@ molecule, scored by MRR@25. The final submission deadline is 2026-12-14.
 - **Ranker (`25` models = `5` units × `5` inner folds):** Instrument-blind wide-token cross-encoder (`S94` recipe) fused across units with reciprocal-rank fusion (`rrf k = 0`, `S98`).
 - **Active branches:**
   - `main`: training, caches, data registry, validation logs, and competition docs.
-  - `idea/fast-inference`: 5-unit `S95`/`S98` fast Kaggle T4 inference pipeline (`fast_code/`, ~50 min on 2×T4; see [s95-fast-pipeline.md](docs/engineering/kaggle-inference-speed/s95-fast-pipeline.md) on that branch).
-  - `idea/team-merge`: leak-free merge benchmarks, standalone 5-fold `ConditionedGlacier` drop-in (`M3b`), bit-exact `M6` kernel deduplication, and `S98` fusion (`Safe RRF` / `Triple-Lock`); see [Team merge](docs/ongoing/team-merge.md).
+  - `idea/fast-inference`: 5-unit `S95`/`S98` fast Kaggle T4 inference pipeline (`fast_code/`, ~50 min on 2×T4; documented in `docs/engineering/kaggle-inference-speed/s95-fast-pipeline.md` on that branch).
+  - `idea/team-merge`: leak-free merge benchmarks, standalone 5-fold `ConditionedGlacier` drop-in (`M3b`), bit-exact `M6` kernel deduplication, and `S98` fusion (`Safe RRF` / `Triple-Lock`); see [Team merge](docs/merge/INDEX.md).
 
 ## Development
 
@@ -34,8 +34,7 @@ Shared Python code lives in `src/enveda_casmi/` (`data/`, `modeling/`, `mist/`, 
 ## Navigation
 
 - [Documentation index](docs/INDEX.md): evidence, procedures, and decisions.
-- [Team merge](docs/ongoing/team-merge.md): leak-free merge validation, Gate 4 `EAD` confirmation, and ranked submission candidates.
-- [Teammate solution: CentralyDS](docs/research/teammate-centralyds.md): architecture audit of `0.534` `arch_ec_ka7` and complementarity notes.
+- [Team merge](docs/merge/INDEX.md): teammate solution audits ([CentralyDS](docs/merge/teammate-centralyds.md), [BarryZhou](docs/merge/teammate-barryzhou.md)), leak-free merge validation ([team-merge.md](docs/merge/team-merge.md)), and merge slot proposals ([merge-proposal.md](docs/merge/merge-proposal.md)).
 - [Submissions log](docs/validation/submissions.yaml): full public LB history (`S1`–`S113`).
 - [Data & Kaggle dataset registry](docs/data/registry.md): local caches, Kaggle dataset slugs, and provenance.
 - [Competition facts](docs/metadata/competition.md): rules, data, metric, and limits.

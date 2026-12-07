@@ -213,6 +213,38 @@ and vendor libraries (commercial); LSM-MS2 (not released); MassIVE-KB (peptides)
 2.23 GB (est. 1.0M spectra, export 2026-03-29) against our 220,849 `gnps` spectra; most of the gap is MSnLib,
 MassBank, MoNA and RIKEN duplicates and the Multiplex library.
 
+## Additional external spectra notes
+
+Two public Kaggle datasets by other teams, read as data only. Their value is as local validation that may track the
+board, which none of our own sets has done; that is untested.
+
+- **`<removed>`** (CC0; its author's team reads .550 on the board): a mock hidden set in the
+  competition's `test.parquet` format, 100 molecules and 218 timsTOF spectra, with `truth.parquet` and
+  `class_manifest.json` (18 class 1, 44 class 2, 38 class 3; 87 reference keys to hide from the library and, per class-3
+  molecule, the keys to drop from candidate pools).
+  - Class 2 and 3 are mostly `enveda-np-examples` molecules with their references masked; 88 of the 100 truths are in
+    `train.parquet`, so all-data models have seen them and the masks act on the library and pools only. In our
+    five-unit kernels one unit a molecule is clean (its fold's joint).
+  - The 12 truths outside `train.parquet` come from two timsTOF sources not surveyed above: MassIVE `MSV000101494`
+    (MetaSci; 9 class 2, 2 class 3) and Zenodo `20772997` (an Enveda labdane set; 1 class 2). Neither record has been
+    opened.
+  - **Test of whether it tracks the board:** score kernels that already have board scores on it, with its masks, and
+    compare the order: ours from S103 (.157) through S104 (.427), S99 (.444) and S94 (.466) to S98 (.470), and
+    CentralyDS's public base (.465), chain A (.522), chain B (.521) and fusion (.534). One molecule at rank 1 is .01
+    here, so only gaps of about .02 or more can show. Not run.
+- **`<removed>`** (titled "private" but public): another team's out-of-fold
+  top-25 lists for 7,951 training questions (1,536 / 4,007 / 2,408 by class; 3,238 from `enveda-180`, 245 from
+  `enveda-np-examples`), fold-honest, each candidate with a base position, a light forward-model score and a second
+  model score, fused by reciprocal rank with constant 10, no gates; class-3 rows are BRICS products of library
+  analogs. Their local read is .602.
+  - The question ids are the team's own: they match neither row, structure nor sorted-key order of `train.parquet`,
+    and there is no truth column.
+  - Partial recovery: in 3,480 questions exactly one listed key has as many spectra in the question's library as the
+    question has queries (59% of class 1, 48% of class 2, 27% of class 3). That ties those questions to a training
+    structure, biased to questions whose truth is listed.
+  - Use: their class design (which training molecules a strong team treats as class 2 and 3, and in what mix) and a
+    third team's lists to compare ours against on the recovered questions. It gives no board link of its own.
+
 ## Unlabelled corpora
 
 | Source | Size | Polarity and instruments | Licence | Use for us |
