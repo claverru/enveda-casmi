@@ -37,6 +37,7 @@ COOLDOWN_RANGE = (4_000, 20_000)
 SMALLEST_VALIDATION = 8
 VALIDATION_SAMPLING_SEED = 7
 PREFETCH = 4
+UNBOUNDED = 10**12
 VALIDATION_WORKERS = 2
 RECOMPILE_LIMIT = 64
 THREADS = 4
@@ -49,7 +50,7 @@ class PretrainGraphEncoderCLI(CLISettings):
         "must find its parent among 16 same-formula isomers (COCONUT first, half a "
         "MinHash-sorted slice, half uniform), structures of the bench keys excluded "
         "and 2,048 formulas reserved for validation; constant rate to early "
-        "stopping on val/loss, then a linear cooldown from the best checkpoint; "
+        "stopping on val/loss (no step cap), then a linear cooldown from the best checkpoint; "
         "writes graph-encoder.pt"
     )
 
@@ -74,6 +75,11 @@ class PretrainGraphEncoderCLI(CLISettings):
     )
     formulas: int = Field(default=8, gt=0, description="Formulas per batch")
     isomers: int = Field(default=16, gt=1, description="Isomers per formula")
+    wide_from: int = Field(
+        default=72,
+        gt=0,
+        description="Heavy-atom width from which a batch holds 4 formulas",
+    )
     validation_formulas: int = Field(
         default=1024, gt=0, description="Held-out formulas per kind (COCONUT, PubChem)"
     )
@@ -88,9 +94,6 @@ class PretrainGraphEncoderCLI(CLISettings):
         default=10, gt=0, description="Validations without improvement"
     )
     min_delta: float = Field(default=0.001, ge=0, description="Early-stopping margin")
-    max_constant_steps: int = Field(
-        default=200_000, gt=0, description="Safety cap of the constant phase"
-    )
     cooldown_steps: int | None = Field(
         default=None,
         gt=0,
@@ -118,7 +121,9 @@ class PretrainGraphEncoderCLI(CLISettings):
             "persistent_workers": True,
             "prefetch_factor": PREFETCH,
         }
-        sampler = FormulaBatchSampler(train, self.formulas, self.isomers, steps, seed)
+        sampler = FormulaBatchSampler(
+            train, self.formulas, self.isomers, steps, seed, self.wide_from
+        )
         return (
             DataLoader(dataset, sampler=sampler, num_workers=self.workers, **common),
             DataLoader(
@@ -133,7 +138,9 @@ class PretrainGraphEncoderCLI(CLISettings):
             1,
             callbacks,
             max_steps=steps,
-            val_check_interval=min(self.val_interval, steps),
+            val_check_interval=self.val_interval
+            if steps < 0
+            else min(self.val_interval, steps),
             check_val_every_n_epoch=None,
             num_sanity_val_steps=0,
         )
@@ -156,9 +163,7 @@ class PretrainGraphEncoderCLI(CLISettings):
         return module
 
     def constant(self, run_dir: Path, module, train, validation) -> Path:
-        train_loader, val_loader = self.loaders(
-            train, validation, self.max_constant_steps, self.seed
-        )
+        train_loader, val_loader = self.loaders(train, validation, UNBOUNDED, self.seed)
         stop = EarlyStopping(
             monitor="val/loss",
             mode="min",
@@ -168,7 +173,7 @@ class PretrainGraphEncoderCLI(CLISettings):
         )
         trainer = self.trainer(
             run_dir,
-            self.max_constant_steps,
+            -1,
             [self.checkpoint(run_dir, "constant-best"), stop],
         )
         trainer.fit(module, train_loader, val_loader)
@@ -251,6 +256,7 @@ class PretrainGraphEncoderCLI(CLISettings):
             self.formulas,
             self.isomers,
             VALIDATION_SAMPLING_SEED,
+            self.wide_from,
         )
         (run_dir / "split.json").write_text(
             json.dumps(

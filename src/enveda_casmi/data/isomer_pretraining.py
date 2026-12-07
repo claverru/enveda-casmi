@@ -30,7 +30,6 @@ SKETCH_BITS = 4
 BIT_WIDTH = 12
 WIDTH_STEP = 8
 MIN_WIDTH = 16
-WIDE_FROM = 72
 WIDE_FORMULAS = 4
 WEIGHT_CAP = 256
 HASH_SALT = 0x9E3779B97F4A7C15
@@ -245,8 +244,8 @@ def formula_members(
     return index.members[places]
 
 
-def formulas_per_batch(width: int, formulas: int) -> int:
-    return WIDE_FORMULAS if width >= WIDE_FROM else formulas
+def formulas_per_batch(width: int, formulas: int, wide_from: int) -> int:
+    return WIDE_FORMULAS if width >= wide_from else formulas
 
 
 @dataclass
@@ -287,9 +286,11 @@ class FormulaBatchSampler(Sampler):
         isomers: int,
         steps: int,
         seed: int,
+        wide_from: int,
     ):
         self.index = index
         self.formulas = formulas
+        self.wide_from = wide_from
         self.isomers = isomers
         self.steps = steps
         self.seed = seed
@@ -319,7 +320,7 @@ class FormulaBatchSampler(Sampler):
             groups, cumulative, _ = self.kinds[int(random.random() < 0.5)]
             first = self.draw(groups, cumulative, random)
             width = int(bucket_width(int(self.index.atoms[first])))
-            count = formulas_per_batch(width, self.formulas)
+            count = formulas_per_batch(width, self.formulas, self.wide_from)
             available = sum(len(k[2][width][0]) for k in self.kinds if width in k[2])
             chosen = [first]
             while len(chosen) < min(count, available):
@@ -352,13 +353,14 @@ def validation_specs(
     formulas: int,
     isomers: int,
     seed: int,
+    wide_from: int,
 ) -> list[BatchSpec]:
     random = np.random.default_rng(seed)
     widths = bucket_width(index.atoms.astype(np.int64))
     specs = []
     for width in np.unique(widths):
         groups = np.flatnonzero(widths == width)
-        count = formulas_per_batch(int(width), formulas)
+        count = formulas_per_batch(int(width), formulas, wide_from)
         for start in range(0, len(groups), count):
             chosen = groups[start : start + count].tolist()
             spec = batch_spec(index, chosen, count, isomers, random)
