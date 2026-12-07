@@ -62,6 +62,18 @@ Gate-2 verified, and shipping as `S113`.
 - **B10. MassSpecGym-train natural products back into classes 2 and 3** (about 10.7k more COCONUT structures; fold-0
   candidate rebuild about 1.8 h). They are in GLACIER's training, so their lists need GLACIER inputs masked
   (`--mask-seen-forward`).
+- **B11. Decoder denoising loss as a candidate input (read 2026-12-07).** The fold-0 joint's decoder (pretrained on the
+  85.8M structure pool, fine-tuned on spectra) scores each candidate by its bond and hydrogen denoising loss at fixed
+  noise steps, conditioned on the molecule's stored class-2 masked fingerprint; no training. Read on 1,296 class-2
+  undocumented novel non-MassSpecGym, non-`enveda-180` truth-listed lists of pack 0, inner fold 0 (174,560 candidates,
+  8 truths unscorable; `scripts/adhoc/decoder_elbo_read.py` on branch `idea/decoder-elbo-scorer`, outputs in
+  `reads/decoder-elbo/`), MRR@25 against S94 inner-0 on the same lists: whole list .282 (steps 5-35 averaged; best
+  single step 5, .379) against .749; without de novo rows .553 against .890 (de novo rows are the decoder's own samples,
+  its hardest decoys); COCONUT (60 lists) .084 against .538. Conditioning works (the truth scores better under its own
+  fingerprint than under another molecule's in 91.8% of lists; MRR .060 rolled) and the own-minus-rolled score reads
+  .235. Rank 1 where S94 misses: 40 lists (own) and 29 (own minus rolled) of 1,296, against 653 and 691 the other way.
+  Far weaker than S94 alone; as an input it could only add on those few lists, and the ranker's `novo_share` already
+  carries the decoder's likelihood for de novo rows. About 0.6 s a molecule on the RTX 3090 per joint.
 
 ## Inference-only tools
 
