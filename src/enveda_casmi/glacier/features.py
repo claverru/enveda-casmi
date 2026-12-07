@@ -294,6 +294,60 @@ def graphormer_input(molecule, walk_steps: int, max_hops: int) -> dict:
     }
 
 
+def featurize_safe(smiles: str, walk_steps: int, max_hops: int) -> dict | None:
+    try:
+        parsed = Chem.MolFromSmiles(smiles)
+        if parsed is None:
+            return None
+        molecule = Chem.RemoveHs(parsed)
+        if not MIN_ATOMS <= molecule.GetNumAtoms() <= MAX_ATOMS:
+            return None
+        if len(Chem.GetMolFrags(molecule)) > 1 or any(
+            atom.GetSymbol() not in MASSES for atom in molecule.GetAtoms()
+        ):
+            return None
+        kekule = Chem.Mol(parsed)
+        Chem.Kekulize(kekule, clearAromaticFlags=True)
+        symbols = [atom.GetSymbol() for atom in kekule.GetAtoms()]
+        hydrogens = np.array(
+            [
+                atom.GetNumImplicitHs() + atom.GetNumExplicitHs()
+                for atom in kekule.GetAtoms()
+            ]
+        )
+        weights = np.array(
+            [
+                MASSES[symbol]
+                if atom.GetIsotope() == 0
+                else TABLE.GetMassForIsotope(symbol, atom.GetIsotope())
+                for symbol, atom in zip(symbols, kekule.GetAtoms(), strict=True)
+            ]
+        )
+        formula = re.findall(r"^([^\+,^\-]*)", CalcMolFormula(parsed))[0]
+        return {
+            "masses": torch.tensor(hydrogens * MASSES["H"] + weights, dtype=torch.float32),
+            "root_form_vec": torch.from_numpy(dense_formula(formula)),
+            "atom_form_vecs": torch.from_numpy(
+                np.stack(
+                    [
+                        dense_formula(f"{symbol}H{count}")
+                        for symbol, count in zip(symbols, hydrogens, strict=True)
+                    ]
+                )
+            ),
+            "adj_matrix": torch.from_numpy(
+                Chem.GetAdjacencyMatrix(molecule, useBO=True)
+            ).float(),
+            "atom_hs": torch.tensor(hydrogens, dtype=torch.long),
+            "total_hs": int(hydrogens.sum()),
+            "graphormer_input": graphormer_input(
+                Chem.RemoveHs(molecule), walk_steps, max_hops
+            ),
+        }
+    except (ValueError, RuntimeError, KeyError, IndexError):
+        return None
+
+
 def featurize(smiles: str, walk_steps: int, max_hops: int) -> dict:
     parsed = Chem.MolFromSmiles(smiles)
     kekule = Chem.Mol(parsed)

@@ -71,11 +71,16 @@ def mist_weights(path: Path) -> Mist:
 
 
 def load_memory(
-    joint: "JointModel", folder: Path, checkpoint: Path, device: torch.device
+    joint: "JointModel",
+    folder: Path,
+    checkpoint: Path,
+    device: torch.device,
+    verify_sha: bool = True,
 ) -> None:
-    built_from = json.loads((folder / MANIFEST).read_text())["checkpoint_sha256"]
-    if sha256_file(checkpoint) != built_from:
-        raise ValueError(f"{folder} holds the bank memory of another checkpoint")
+    if verify_sha:
+        built_from = json.loads((folder / MANIFEST).read_text())["checkpoint_sha256"]
+        if sha256_file(checkpoint) != built_from:
+            raise ValueError(f"{folder} holds the bank memory of another checkpoint")
     memory = joint.model.encoder.memory
     memory.embeddings = torch.from_numpy(np.load(folder / MEMORY_EMBEDDINGS)).to(device)
     memory.owners.copy_(torch.from_numpy(np.load(folder / MEMORY_OWNERS)))
@@ -260,18 +265,31 @@ class JointModel(nn.Module):
         joint.model.encoder.memory.load_structures(config.structures_dir)
         return joint
 
-    def formula(self, batch: dict) -> EncoderOutputs:
+    def formula(
+        self, batch: dict, return_queries: bool = False
+    ) -> EncoderOutputs | tuple[EncoderOutputs, torch.Tensor]:
         encoder = self.model.encoder
-        spectrum, own_logits, logits, votes, retrieval = encoder.encode_molecule(
-            batch,
-            prior_only=self.prior_only,
-        )
+        if return_queries:
+            spectrum, own_logits, logits, votes, retrieval, queries = (
+                encoder.encode_molecule(
+                    batch,
+                    prior_only=self.prior_only,
+                    return_queries=True,
+                )
+            )
+        else:
+            spectrum, own_logits, logits, votes, retrieval = encoder.encode_molecule(
+                batch,
+                prior_only=self.prior_only,
+            )
         state = formula_state(self.model, spectrum, self.tolerance_ppm)
         if self.prior_only:
-            return EncoderOutputs(state, retrieval, votes, None, logits)
-        return EncoderOutputs(
-            state, retrieval, votes, logits, logits.float().sigmoid(), own_logits
-        )
+            out = EncoderOutputs(state, retrieval, votes, None, logits)
+        else:
+            out = EncoderOutputs(
+                state, retrieval, votes, logits, logits.float().sigmoid(), own_logits
+            )
+        return (out, queries.float()) if return_queries else out
 
     def candidate_fingerprints(
         self, tokens: torch.Tensor, intensities: torch.Tensor, adducts: torch.Tensor

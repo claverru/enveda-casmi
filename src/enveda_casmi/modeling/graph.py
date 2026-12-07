@@ -75,10 +75,10 @@ def graph_features(
     cube = square @ adjacency
     fourth = cube @ adjacency
     fifth = fourth @ adjacency
-    sixth = fifth @ adjacency
     closed_three = cube.diagonal(dim1=1, dim2=2)
     closed_four = fourth.diagonal(dim1=1, dim2=2)
     closed_five = fifth.diagonal(dim1=1, dim2=2)
+    closed_six = (cube * cube).sum(dim=-1)
     neighbour_degree = (adjacency @ degree.unsqueeze(-1)).squeeze(-1)
     neighbour_three = (adjacency @ closed_three.unsqueeze(-1)).squeeze(-1)
     three = closed_three / 2
@@ -87,7 +87,7 @@ def graph_features(
         closed_five - 2 * closed_three * degree - neighbour_three + closed_three
     ) / 2
     counts = torch.stack([three, four, five], dim=-1).clamp(min=0)
-    walks = sixth.diagonal(dim1=1, dim2=2).log1p() * CYCLE_SCALE / WALK_SCALE
+    walks = closed_six.log1p() * CYCLE_SCALE / WALK_SCALE
     counts = torch.cat([counts, walks.unsqueeze(-1)], dim=-1) * mask.unsqueeze(-1)
     sums = counts.sum(dim=1)
     totals = torch.cat(
@@ -109,11 +109,23 @@ def graph_features(
     )
     binary_dtype = torch.float16 if bonds.is_cuda else torch.float32
     adj_bin = adjacency.to(binary_dtype)
-    reached = torch.eye(size, device=bonds.device, dtype=binary_dtype).expand_as(
-        adj_bin
+    r0 = torch.eye(size, device=bonds.device, dtype=torch.bool).unsqueeze(0).expand_as(
+        bonds
     )
-    bins = []
-    for _ in range(MAX_DISTANCE):
+    r1 = r0 | (adjacency > 0)
+    r2 = r1 | (square > 0)
+    r3 = r2 | (cube > 0)
+    r4 = r3 | (fourth > 0)
+    r5 = r4 | (fifth > 0)
+    bins = [
+        (r1 & ~r0).to(binary_dtype),
+        (r2 & ~r1).to(binary_dtype),
+        (r3 & ~r2).to(binary_dtype),
+        (r4 & ~r3).to(binary_dtype),
+        (r5 & ~r4).to(binary_dtype),
+    ]
+    reached = r5.to(binary_dtype)
+    for _ in range(MAX_DISTANCE - 5):
         grown = (reached + reached @ adj_bin).clamp(max=1)
         bins.append(grown - reached)
         reached = grown
@@ -121,7 +133,7 @@ def graph_features(
     distances = torch.stack(bins, dim=-1).float()
     pairs = torch.cat([pairs, strain.float(), distances], dim=-1)
     reach = reached
-    for _ in range(max(0, (size - 1) // MAX_DISTANCE).bit_length()):
+    for _ in range(4):
         reach = (reach @ reach).clamp(max=1)
     sizes = reach.float().sum(dim=-1)
     atom_totals = mask.sum(dim=1, keepdim=True)

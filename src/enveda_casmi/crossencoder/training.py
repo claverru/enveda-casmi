@@ -217,6 +217,7 @@ class RankerModule(ClippedModule):
                 self.options.get("wide_match", False),
                 self.options.get("blind_instrument", False),
                 self.options.get("wide_tokens", False),
+                tuple(self.options.get("worlds", tuple(range(len(WORLDS))))),
             )
         if (
             stage == "fit"

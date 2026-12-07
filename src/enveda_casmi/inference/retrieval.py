@@ -15,7 +15,6 @@ from enveda_casmi.data.dataset import (
     BIT_GAPS,
     FORMULAS,
     GRAPH_CODES,
-    GRAPH_EXTRAS,
     HYDROGENS,
     PARENT_CODES,
     STRUCTURES,
@@ -69,7 +68,7 @@ def formula_masses(formulas: torch.Tensor) -> torch.Tensor:
 
 @torch.inference_mode()
 def pool_masses(directory: Path, device: torch.device) -> np.ndarray:
-    codes = resident(directory / GRAPH_CODES)
+    codes = np.load(directory / GRAPH_CODES, mmap_mode="r")
     counts = np.load(directory / ATOM_COUNTS)
     hydrogens = np.load(directory / HYDROGENS)
     offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
@@ -77,7 +76,9 @@ def pool_masses(directory: Path, device: torch.device) -> np.ndarray:
     found = []
     for start in range(0, len(counts), STRUCTURE_CHUNK):
         end = min(start + STRUCTURE_CHUNK, len(counts))
-        piece = torch.from_numpy(np.asarray(codes[offsets[start] : offsets[end]]))
+        piece = torch.from_numpy(
+            np.array(codes[offsets[start] : offsets[end]], copy=True)
+        )
         elements = piece.to(device).long() // PARENT_CODES
         sizes = torch.from_numpy(counts[start:end].astype(np.int64)).to(device)
         owners = torch.repeat_interleave(
@@ -175,9 +176,9 @@ def prior_columns(directory: Path, ids: np.ndarray) -> np.ndarray:
 
 
 def pool_formulas(directory: Path, ids: np.ndarray) -> np.ndarray:
-    codes = resident(directory / GRAPH_CODES)
+    codes = np.load(directory / GRAPH_CODES, mmap_mode="r")
     counts = np.load(directory / ATOM_COUNTS)
-    hydrogens = resident(directory / HYDROGENS)
+    hydrogens = np.load(directory / HYDROGENS, mmap_mode="r")
     starts = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
     heavy = len(EXACT_MASSES) - 1
     sizes = counts[ids].astype(np.int64)
@@ -202,8 +203,6 @@ class RetrievalPool:
         self.pool_priors = retrieval / POOL_PRIORS
         self.graphs = CompactGraphs(directory, bits)
         self.graphs.gaps = resident(directory / BIT_GAPS)
-        self.graphs.codes = resident(directory / GRAPH_CODES)
-        self.graphs.extras = resident(directory / GRAPH_EXTRAS)
         self.extra_bits = BitGaps(self.extension, bits)
         self.extra_bits.gaps = resident(self.extension / BIT_GAPS)
         self.extra_formulas = np.load(self.extension / FORMULAS)
@@ -226,6 +225,11 @@ class RetrievalPool:
 
     def fingerprints(self, ids: np.ndarray) -> np.ndarray:
         return self.joined(ids, self.graphs.fingerprints, self.extra_bits.fingerprints)
+
+    def fingerprints_uint8(self, ids: np.ndarray) -> np.ndarray:
+        return self.joined(
+            ids, self.graphs.fingerprints_uint8, self.extra_bits.fingerprints_uint8
+        )
 
     def formulas(self, ids: np.ndarray) -> np.ndarray:
         return self.joined(

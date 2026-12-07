@@ -56,12 +56,14 @@ class Generation:
 
 
 def describe(
-    smiles: str, fingerprint: FingerprintConfig
-) -> tuple[str, np.ndarray] | None:
+    smiles: str, fingerprint: FingerprintConfig, need_fingerprints: bool = True
+) -> tuple[str, np.ndarray | None] | None:
     canonical = canonical_molecule(smiles)
     key = None if canonical is None else molecule_key(canonical)
     if key is None:
         return None
+    if not need_fingerprints:
+        return key, None
     bits = np.unpackbits(packed_fingerprint(canonical, fingerprint))
     return key, bits[: fingerprint.bits].astype(np.float32)
 
@@ -74,8 +76,10 @@ def read_graph(graph: tuple[np.ndarray, np.ndarray]) -> tuple | None:
 
 
 @cache
-def graph_pool() -> Pool:
-    return multiprocessing.get_context("spawn").Pool(WORKERS)
+def graph_pool(workers: int | None = None, context: str = "spawn") -> Pool:
+    return multiprocessing.get_context(context).Pool(
+        max(1, WORKERS if workers is None else workers)
+    )
 
 
 class Collector:
@@ -153,10 +157,18 @@ class Recorder:
 
 
 class GraphReader:
-    def __init__(self, collectors: list[Collector], fingerprint: FingerprintConfig):
+    def __init__(
+        self,
+        collectors: list[Collector],
+        fingerprint: FingerprintConfig,
+        need_fingerprints: bool = True,
+        workers: int | None = None,
+    ):
         self.collectors = collectors
-        self.describer = partial(describe, fingerprint=fingerprint)
-        self.pool = graph_pool()
+        self.describer = partial(
+            describe, fingerprint=fingerprint, need_fingerprints=need_fingerprints
+        )
+        self.pool = graph_pool(workers)
         self.graphs = []
         self.recorders = [
             Recorder(owner, self.graphs) for owner in range(len(collectors))
@@ -348,7 +360,9 @@ def sample_graphs(
     collect_graphs(collectors, owners, formulas, atoms, mask, bonds, "graph")
 
 
-def sample_chunks(sizes: np.ndarray, batch: int) -> list[slice]:
+def sample_chunks(
+    sizes: np.ndarray, batch: int, tight: bool = False, max_pad: int = 8
+) -> list[slice]:
     budget = batch * FULL_BATCH_ATOMS**2
     chunks = []
     start = 0
@@ -356,6 +370,10 @@ def sample_chunks(sizes: np.ndarray, batch: int) -> list[slice]:
         count = min(batch, len(sizes) - start)
         while count > 1 and count * int(sizes[start + count - 1]) ** 2 > budget:
             count = max(1, budget // int(sizes[start + count - 1]) ** 2)
+        if tight:
+            limit = int(sizes[start]) + max_pad
+            while count > 1 and int(sizes[start + count - 1]) > limit:
+                count -= 1
         chunks.append(slice(start, start + count))
         start += count
     return chunks

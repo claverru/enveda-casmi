@@ -19,6 +19,9 @@ def draw_structures(
     samples: int,
     config: ExperimentConfig,
     random: np.random.Generator,
+    need_fingerprints: bool = True,
+    tight_chunks: bool = False,
+    workers: int | None = None,
 ) -> GraphReader:
     collectors = [Collector(item.formulas, config) for item in lists]
     drawn = [
@@ -26,13 +29,20 @@ def draw_structures(
         for index, item in enumerate(lists)
         if len(item.formulas)
     ]
-    reader = GraphReader(collectors, config.fingerprint)
+    reader = GraphReader(
+        collectors,
+        config.fingerprint,
+        need_fingerprints=need_fingerprints,
+        workers=workers,
+    )
     if drawn:
         formulas = np.concatenate([part for _, part in drawn])
         owners = np.concatenate([np.full(len(part), index) for index, part in drawn])
         sizes = formulas[:, 1:].sum(axis=1)
         order = np.argsort(sizes, kind="stable")
-        for chosen in sample_chunks(sizes[order], config.generation.sample_batch):
+        for chosen in sample_chunks(
+            sizes[order], config.generation.sample_batch, tight=tight_chunks
+        ):
             chosen = order[chosen]
             sample_graphs(
                 model, tokens, reader.recorders, owners[chosen], formulas[chosen]
@@ -48,5 +58,18 @@ def sample_structures(
     samples: int,
     config: ExperimentConfig,
     random: np.random.Generator,
+    need_fingerprints: bool = True,
+    tight_chunks: bool = False,
+    workers: int | None = None,
 ) -> list[Generation]:
-    return draw_structures(model, tokens, lists, samples, config, random).results()
+    return draw_structures(
+        model,
+        tokens,
+        lists,
+        samples,
+        config,
+        random,
+        need_fingerprints=need_fingerprints,
+        tight_chunks=tight_chunks,
+        workers=workers,
+    ).results()

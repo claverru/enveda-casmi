@@ -485,6 +485,7 @@ class Cache:
         wide_match: bool = False,
         blind_instrument: bool = False,
         wide_tokens: bool = False,
+        worlds: tuple[int, ...] = tuple(range(len(WORLDS))),
     ):
         exclude = validate_exclude(exclude)
         if wide_match and "predicted" in exclude:
@@ -604,6 +605,8 @@ class Cache:
                 library_table,
                 wide_table,
             )
+            if world in worlds
+            else None
             for world in range(len(WORLDS))
         ]
         self.opened = False

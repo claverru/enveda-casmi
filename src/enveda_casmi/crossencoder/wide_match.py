@@ -144,6 +144,7 @@ def candidate_pairs(pack: Path) -> pl.DataFrame:
                     pl.col("molecule").cast(pl.Int64), pl.col("sid").cast(pl.Int64)
                 )
                 for world in range(len(WORLDS))
+                if (pack / candidate_file(world)).exists()
             ]
         )
         .unique()

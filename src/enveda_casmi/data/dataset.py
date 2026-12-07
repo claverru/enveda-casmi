@@ -102,7 +102,7 @@ class BitGaps:
         self.gap_offsets = count_offsets(np.load(directory / BIT_GAP_COUNTS))
         self.bits = bits
 
-    def fingerprints(self, structures: np.ndarray) -> np.ndarray:
+    def _fingerprints_dense(self, structures: np.ndarray, dtype) -> np.ndarray:
         starts = self.gap_offsets[structures]
         sizes = self.gap_offsets[structures + 1] - starts
         gaps = self.gaps[run_positions(starts, sizes)].astype(np.int64)
@@ -110,10 +110,55 @@ class BitGaps:
         before = np.concatenate(([0], totals))[np.cumsum(sizes) - sizes]
         rows = np.repeat(np.arange(len(structures)), sizes)
         positions = totals - np.repeat(before, sizes) - 1
-        dense = np.zeros((len(structures), self.bits), dtype=np.float32)
+        dense = np.zeros((len(structures), self.bits), dtype=dtype)
         kept = gaps > 0
         dense[rows[kept], positions[kept]] = 1
         return dense
+
+    def gap_slices(self, structures: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if len(structures) == 0:
+            return np.zeros(0, dtype=np.uint8), np.zeros(0, dtype=np.int64)
+        starts = self.gap_offsets[structures]
+        sizes = self.gap_offsets[structures + 1] - starts
+        gaps = np.array(
+            self.gaps[run_positions(starts, sizes)], dtype=np.uint8, copy=True
+        )
+        return gaps, sizes.astype(np.int64, copy=False)
+
+    def fingerprints(self, structures: np.ndarray) -> np.ndarray:
+        return self._fingerprints_dense(structures, np.float32)
+
+    def fingerprints_uint8(self, structures: np.ndarray) -> np.ndarray:
+        return self._fingerprints_dense(structures, np.uint8)
+
+
+def decode_gaps_gpu(
+    gaps_u8: np.ndarray,
+    sizes_i64: np.ndarray,
+    bits: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    n = len(sizes_i64)
+    dense = torch.zeros((n, bits), device=device, dtype=dtype)
+    total_len = len(gaps_u8)
+    if n == 0 or total_len == 0:
+        return dense
+    gaps = torch.from_numpy(np.ascontiguousarray(gaps_u8)).to(device)
+    sizes = torch.from_numpy(np.ascontiguousarray(sizes_i64)).to(device)
+    steps = torch.where(gaps == 0, GAP_STEP, gaps.to(torch.int64))
+    totals = torch.cumsum(steps, dim=0)
+    starts = torch.cumsum(sizes, dim=0) - sizes
+    before = torch.cat([totals.new_zeros(1), totals])[starts]
+    rows = torch.repeat_interleave(
+        torch.arange(n, device=device), sizes, output_size=total_len
+    )
+    positions = (
+        totals - torch.repeat_interleave(before, sizes, output_size=total_len) - 1
+    )
+    kept = gaps > 0
+    dense[rows[kept], positions[kept]] = 1
+    return dense
 
 
 class CompactGraphs(BitGaps):

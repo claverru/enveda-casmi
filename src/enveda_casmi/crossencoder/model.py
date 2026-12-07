@@ -125,6 +125,7 @@ class Attention(nn.Module):
         self.query = nn.Linear(WIDTH, WIDTH)
         self.keys = nn.Linear(WIDTH, 2 * WIDTH)
         self.out = nn.Linear(WIDTH, WIDTH)
+        self.temperature = 1.0
 
     def split(self, found: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         size, length = found.shape[:2]
@@ -158,12 +159,18 @@ class Attention(nn.Module):
     def attend(self, stream, keys, values, mask) -> torch.Tensor:
         size, length = stream.shape[:2]
         queries = self.query(stream).view(size, length, HEADS, -1).transpose(1, 2)
+        scale = (
+            None
+            if self.temperature == 1.0
+            else (queries.shape[-1] ** -0.5) / self.temperature
+        )
         out = F.scaled_dot_product_attention(
             queries,
             keys,
             values,
             attn_mask=mask,
             dropout_p=DROPOUT if self.training else 0.0,
+            scale=scale,
         )
         return self.out(out.transpose(1, 2).reshape(size, length, WIDTH))
 
@@ -837,6 +844,13 @@ class Ranker(nn.Module):
         self, batch: dict, peak_drop: float = 0.0, rolled: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.world_parts(batch, peak_drop, rolled)[:2]
+
+    def set_attention_temperature(self, temperature: float) -> None:
+        if temperature <= 0:
+            raise ValueError("attention_temperature must be positive")
+        for module in self.modules():
+            if isinstance(module, Attention):
+                module.temperature = temperature
 
     def forward(
         self, batch: dict, peak_drop: float = 0.0, rolled: bool = False

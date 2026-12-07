@@ -354,7 +354,9 @@ class ListBatches(Dataset):
         truth = np.full(size, -1, np.int64)
         novo = np.zeros((size, count), bool)
         bank = np.zeros((size, count), bool)
-        scalars = np.zeros((size, count, cache.lists[0].scalars.shape[1]), np.float32)
+        scalars = np.zeros(
+            (size, count, cache.lists[worlds[0]].scalars.shape[1]), np.float32
+        )
         priors = np.zeros((size, count, cache.prior_width), np.float32)
         use_library_match = channel_enabled(
             cache.library_match, "library_match", cache.exclude

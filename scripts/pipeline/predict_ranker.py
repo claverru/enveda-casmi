@@ -1,5 +1,6 @@
 import gc
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -49,6 +50,11 @@ from enveda_casmi.crossencoder.store import (
     REFERENCE_MZ,
     STRUCTURES,
     STRUCTURES_DIR,
+    WIDE_DIR,
+    WIDE_EACH,
+    WIDE_ENERGIES,
+    WIDE_PEAKS,
+    WIDE_TOKENS_DIR,
     WORLDS,
     candidate_file,
     channel_enabled,
@@ -58,6 +64,7 @@ from enveda_casmi.crossencoder.store import (
     validate_prior_width,
 )
 from enveda_casmi.crossencoder.training import RankerModule, excluded, loader
+from enveda_casmi.crossencoder.wide_match import write_wide_match, write_wide_tokens
 from enveda_casmi.crossencoder.worlds import BANNED, query_frame
 from enveda_casmi.data.dataset import KEYS
 from enveda_casmi.data.spectra import (
@@ -71,6 +78,7 @@ from enveda_casmi.iceberg.model import Iceberg
 from enveda_casmi.inference.generation import FALLBACK_SMILES
 from enveda_casmi.inference.library_shield import apply_library_shield
 from enveda_casmi.inference.ranker_iceberg import RankedList, RankerIceberg
+from enveda_casmi.inference.test_network import network_lists
 from enveda_casmi.kaggle import discover_data_root
 from enveda_casmi.modular.joint import strip_removed_config
 
@@ -102,7 +110,19 @@ class PredictRankerCLI(CLISettings):
     )
 
     joint: Path = Field(description="Folder of scripts.pipeline.export_joint")
-    checkpoint: Path = Field(description="Ranker Lightning checkpoint")
+    checkpoints: tuple[Path, ...] = Field(
+        description="Ranker Lightning checkpoints, JSON list; their raw logits are "
+        "averaged per candidate before ranking and the network step"
+    )
+    member_temperature: float | None = Field(
+        default=None,
+        description="Combine the checkpoints by the log of the mean over members of "
+        "each list's softmax(logit / T) instead of the mean logit",
+    )
+    attention_temperature: float = Field(
+        default=1.0,
+        description="Divide attention logits in Attention.attend by this temperature",
+    )
     novo: tuple[Path, ...] = Field(
         description="joint_novo.py outputs (--samples 64), one per GPU share, as a "
         "JSON list"
@@ -188,6 +208,19 @@ class PredictRankerCLI(CLISettings):
         description="Folder holding bank_peaks/ from build_crossencoder_caches.py "
         "bank-peaks, required when the checkpoint uses direct raw-peak library matching",
     )
+    scored: Path | None = Field(
+        default=None,
+        description="Parquet of every molecule's whole scored list (keys, SMILES, "
+        "ranker scores and log-sum-exp), after the network step when --network: its "
+        "updated top-25 scores in its order (capped at the locked rank 1), then the "
+        "rest in score order",
+    )
+    network: bool = Field(
+        default=False,
+        description="Rerank positions 2-25 with test-set molecular networking: "
+        "spectral cousins among the test molecules lend Tanimoto support from their "
+        "top candidates",
+    )
     library_shield: bool = Field(
         default=False,
         description="Inference-only raw-peak library matching and Class-1 rank-1 shield "
@@ -195,8 +228,23 @@ class PredictRankerCLI(CLISettings):
     )
 
     def validate_inputs(self) -> tuple[dict, int, list[str]]:
-        options = checkpoint_options(self.checkpoint)
+        if self.attention_temperature <= 0:
+            raise ValueError("attention_temperature must be positive")
+        options = checkpoint_options(self.checkpoints[0])
         validate_checkpoint_options(options, self.priors)
+        for path in self.checkpoints[1:]:
+            other = checkpoint_options(path)
+            differing = sorted(
+                key
+                for key in set(options) | set(other)
+                if key not in TRAINING_ONLY and options.get(key) != other.get(key)
+            )
+            if differing:
+                raise ValueError(
+                    f"{path} differs from {self.checkpoints[0]} in {differing}"
+                )
+        if self.rerank and len(self.checkpoints) > 1:
+            raise ValueError("the ICEBERG rerank takes a single checkpoint")
         depth = self.depth or options.get("depth", DEPTH_LISTED)
         forward = (
             []
@@ -205,6 +253,12 @@ class PredictRankerCLI(CLISettings):
         )
         if "glacier" in forward and self.glacier is None:
             raise ValueError("the ranker reads GLACIER peaks: pass --glacier")
+        if (options.get("wide_match", False) or options.get("wide_tokens", False)) and (
+            "glacier" not in forward or self.glacier is None
+        ):
+            raise ValueError(
+                "wide_match and wide_tokens need GLACIER peaks: pass --glacier"
+            )
         if "iceberg" in forward and self.iceberg is None:
             raise ValueError("the ranker reads ICEBERG peaks: pass --iceberg")
         if self.rerank and self.iceberg is None:
@@ -344,11 +398,42 @@ class PredictRankerCLI(CLISettings):
             ),
         }
         weights = {"glacier": self.glacier, "iceberg": self.iceberg}
-        for name in forward:
+        made = {}
+
+        def predictor(name: str):
+            if name not in made:
+                made[name] = predictors[name]()
+            return made[name]
+
+        wide_tokens = options.get("wide_tokens", False)
+        for name in [] if wide_tokens else forward:
             timed(
                 "predicted" if name == "glacier" else name,
                 lambda name=name: predicted_peaks(
-                    self.work, name, predictors[name](), weights[name]
+                    self.work, name, predictor(name), weights[name]
+                ),
+            )
+        if options.get("wide_match", False) or wide_tokens:
+            timed(
+                "wide_predicted",
+                lambda: wide_peaks(self.work, predictor("glacier"), self.glacier),
+            )
+            made.clear()
+            gc.collect()
+        if wide_tokens:
+            shutil.rmtree(self.work / WIDE_TOKENS_DIR, ignore_errors=True)
+            timed(
+                "wide_tokens",
+                lambda: print(write_wide_tokens(self.work), flush=True),
+            )
+        if options.get("wide_match", False):
+            timed(
+                "wide_match",
+                lambda: print(
+                    write_wide_match(
+                        self.work, pack_directory(self.work, PACK), self.workers
+                    ),
+                    flush=True,
                 ),
             )
 
@@ -362,17 +447,21 @@ class PredictRankerCLI(CLISettings):
         timed,
     ) -> dict[str, list[str]]:
         ranked: dict[str, RankedList] = {}
+        whole: dict[str, tuple[list, list, np.ndarray, float]] = {}
         timed(
             "score",
             lambda: ranked.update(
                 ranker_lists(
                     self.work,
-                    self.checkpoint,
+                    self.checkpoints,
                     options,
                     depth,
                     self.tokens,
                     device,
                     self.rerank,
+                    whole,
+                    self.member_temperature,
+                    self.attention_temperature,
                 )
             ),
         )
@@ -391,7 +480,18 @@ class PredictRankerCLI(CLISettings):
                 ),
             )
         if not self.rerank:
-            return {name: item.smiles for name, item in ranked.items()}
+            found = {name: item.smiles for name, item in ranked.items()}
+            updated: dict = {}
+            if self.network:
+                timed(
+                    "network",
+                    lambda: found.update(
+                        network_lists(self.work, ranked, device, updated)
+                    ),
+                )
+            if self.scored is not None:
+                write_scored(self.work, networked(whole, updated), self.scored)
+            return found
         reranked: dict[str, list[str]] = {}
         timed(
             "rerank",
@@ -445,6 +545,56 @@ class PredictRankerCLI(CLISettings):
         found = self.score_molecules(data_root, config, options, depth, device, timed)
         self.write_submission(data_root, found)
         print(json.dumps({"timings": timings}), flush=True)
+
+
+def networked(
+    whole: dict[str, tuple[list, list, np.ndarray, float]], updated: dict
+) -> dict[str, tuple[list, list, np.ndarray, float]]:
+    found = {}
+    for name, (keys, smiles, scores, total) in whole.items():
+        if name not in updated:
+            found[name] = (keys, smiles, scores, total)
+            continue
+        order, changed = updated[name]
+        values = scores.astype(np.float64)
+        changed = np.minimum(changed, values[0])
+        changed[0] = values[0]
+        values[: len(changed)] = changed
+        order = np.concatenate([order, np.arange(len(changed), len(values))])
+        values = values[order]
+        top = values.max()
+        found[name] = (
+            [keys[index] for index in order],
+            [smiles[index] for index in order],
+            values,
+            float(top + np.log(np.exp(values - top).sum())),
+        )
+    return found
+
+
+def write_scored(
+    work: Path, whole: dict[str, tuple[list, list, np.ndarray, float]], path: Path
+) -> None:
+    names = pl.read_parquet(work / MOLECULES)["molecule_id"].to_list()
+    empty = ([], [], np.zeros(0, np.float32), 0.0)
+    rows = [(name, *whole.get(name, empty)) for name in names]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "molecule_id": [row[0] for row in rows],
+            "keys": [row[1] for row in rows],
+            "smiles": [row[2] for row in rows],
+            "scores": [row[3].astype(np.float64).tolist() for row in rows],
+            "logsumexp": [row[4] for row in rows],
+        },
+        schema={
+            "molecule_id": pl.String,
+            "keys": pl.List(pl.String),
+            "smiles": pl.List(pl.String),
+            "scores": pl.List(pl.Float64),
+            "logsumexp": pl.Float64,
+        },
+    ).write_parquet(path)
 
 
 def written_config(joint: Path, work: Path) -> Path:
@@ -563,11 +713,6 @@ def validate_checkpoint_options(options: dict, priors: Path) -> None:
             "predict_ranker.py does not support checkpoints with analogues or "
             "own_reference enabled"
         )
-    if options.get("wide_match") or options.get("wide_tokens"):
-        raise ValueError(
-            "predict_ranker.py does not build the wide GLACIER inputs that wide_match "
-            "and wide_tokens checkpoints read"
-        )
     if "priors" not in options["exclude"]:
         validate_prior_width(
             prior_width_of(priors),
@@ -591,6 +736,7 @@ def predicted_peaks(
             columns=["molecule", "sid"],
         )
         for world in range(len(WORLDS))
+        if (pack_directory(work, PACK) / candidate_file(world)).exists()
     ]
     pairs = wanted_pairs(candidates, np.load(work / CONDITION_SLOTS))
     folder = predicted_folder(work, forward)
@@ -601,31 +747,109 @@ def predicted_peaks(
     print(f"{len(pairs)} pairs wanted, {added} predicted", flush=True)
 
 
+def wide_peaks(work: Path, predictor, weights: Path) -> None:
+    table = pl.read_parquet(work / STRUCTURES, columns=["key", "smiles"])
+    candidates = [
+        pl.read_parquet(
+            pack_directory(work, PACK) / candidate_file(world),
+            columns=["molecule", "sid"],
+        )
+        for world in range(len(WORLDS))
+        if (pack_directory(work, PACK) / candidate_file(world)).exists()
+    ]
+    pairs = wanted_pairs(candidates, np.load(work / CONDITION_SLOTS))
+    folder = work / WIDE_DIR
+    check_store(
+        folder,
+        {
+            "model": "glacier",
+            "weights": str(weights.resolve()),
+            "energies": list(WIDE_ENERGIES),
+            "peaks": WIDE_EACH,
+        },
+    )
+    added = predict_missing(
+        folder, table, pairs, predictor, "glacier-wide", 0, 1, WIDE_ENERGIES, WIDE_EACH
+    )
+    kept = assemble(folder, folder, table["key"], WIDE_PEAKS)
+    print(f"{len(pairs)} pairs wanted, {added} predicted, {kept} wide", flush=True)
+
+
+TRAINING_ONLY = {
+    "add_roots",
+    "compile",
+    "pack",
+    "read_fold",
+    "root",
+    "second_weight",
+    "shares",
+    "steps",
+    "steps_per_epoch",
+    "val_root",
+}
+
+
+def member_log_mean(logits: np.ndarray, temperature: float) -> np.ndarray:
+    scaled = logits.astype(np.float64) / temperature
+    scaled -= scaled.max(axis=1, keepdims=True)
+    logs = scaled - np.log(np.exp(scaled).sum(axis=1, keepdims=True))
+    top = logs.max(axis=0)
+    return (top + np.log(np.exp(logs - top).mean(axis=0))).astype(np.float32)
+
+
 def ranker_lists(
     work: Path,
-    checkpoint: Path,
+    checkpoints: Path | tuple[Path, ...],
     options: dict,
     depth: int,
     tokens: int,
     device: torch.device,
     vote: bool = False,
+    whole: dict | None = None,
+    temperature: float | None = None,
+    attention_temperature: float = 1.0,
+    amp_dtype: str = "auto",
 ) -> dict[str, RankedList]:
+    if isinstance(checkpoints, Path):
+        checkpoints = (checkpoints,)
     options = options | {
         "root": str(work),
         "pack": str(pack_directory(work, PACK)),
         "compile": False,
         "depth": depth,
+        "worlds": (CLASS_TWO,),
     }
     module = RankerModule.load_from_checkpoint(
-        checkpoint, map_location="cpu", options=options
+        checkpoints[0], map_location="cpu", options=options
     )
     module.setup("test")
     module.to(device).eval()
+    models = [module.model]
+    for path in checkpoints[1:]:
+        other = RankerModule.load_from_checkpoint(
+            path, map_location="cpu", options=options
+        ).model
+        if not torch.equal(other.bit_table, module.model.bit_table.cpu()):
+            raise ValueError(f"{path} carries another bit table")
+        models.append(other.to(device).eval())
+    if attention_temperature != 1.0:
+        for model in models:
+            model.set_attention_temperature(attention_temperature)
+    print(
+        json.dumps(
+            {
+                "rankers": [str(path) for path in checkpoints],
+                "attention_temperature": attention_temperature,
+            }
+        ),
+        flush=True,
+    )
     cache = module.cache
     lists = cache.lists[CLASS_TWO]
     split_indices = cache.split(SPLIT)
     present = cache.eligible(CLASS_TWO, split_indices)
     smiles = cache.structures["smiles"].to_list()
+    keys = cache.structures["key"].to_list()
     names = cache.molecules["molecule_id"].to_list()
     found = {
         names[int(index)]: RankedList(
@@ -641,14 +865,38 @@ def ranker_lists(
         return found
     plan, worlds = evaluation_plan(cache, present, CLASS_TWO, tokens)
     dataset = ListBatches(cache, plan, worlds, 0, False, False, False, 0.0, 0.0, 0.0)
-    half = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+    if amp_dtype == "auto":
+        if device.type == "cuda":
+            cast_dtype = (
+                torch.bfloat16
+                if torch.cuda.get_device_capability(device)[0] >= 8
+                else torch.float16
+            )
+            half = True
+        else:
+            cast_dtype = torch.bfloat16
+            half = False
+    elif amp_dtype == "bf16":
+        cast_dtype = torch.bfloat16
+        half = device.type == "cuda"
+    elif amp_dtype == "fp16":
+        cast_dtype = torch.float16
+        half = device.type == "cuda"
+    elif amp_dtype == "fp32":
+        cast_dtype = torch.bfloat16
+        half = False
+    else:
+        raise ValueError(f"Unsupported amp_dtype: {amp_dtype}")
     for batch in tqdm(loader(dataset, 0), desc="ranker"):
         batch = {name: value.to(device) for name, value in batch.items()}
         with (
             torch.inference_mode(),
-            torch.autocast(device.type, dtype=torch.bfloat16, enabled=half),
+            torch.autocast(device.type, dtype=cast_dtype, enabled=half),
         ):
-            scores = module.model(batch).float().cpu().numpy()
+            members = (
+                torch.stack([model(batch).float() for model in models]).cpu().numpy()
+            )
+            scores = members.mean(axis=0)
             if vote:
                 blind = excluded(
                     batch | {"drops": batch["drops"].clone()}, ["predicted"]
@@ -658,14 +906,28 @@ def ranker_lists(
         for place, item in enumerate(batch["molecules"].cpu().numpy()):
             span = lists.span(int(item))
             size = span.stop - span.start
-            row = scores[place, :size]
-            order = np.argsort(-row, kind="stable")[:GUESSES]
+            row = (
+                scores[place, :size]
+                if temperature is None
+                else member_log_mean(members[:, place, :size], temperature)
+            )
+            ranking = np.argsort(-row, kind="stable")
+            order = ranking[:GUESSES]
             spectral = scalars[place, :size, 0] > 0
+            total = float(row.max() + np.log(np.exp(row - row.max()).sum()))
+            if whole is not None:
+                sids = lists.sids[span][ranking]
+                whole[names[int(item)]] = (
+                    [keys[sid] for sid in sids],
+                    [smiles[sid] for sid in sids],
+                    row[ranking],
+                    total,
+                )
             found[names[int(item)]] = RankedList(
                 [smiles[lists.sids[span][index]] for index in order],
                 row[order],
                 delta[place, :size][order] if vote else None,
-                float(row.max() + np.log(np.exp(row - row.max()).sum())),
+                total,
                 float(scalars[place, :size, 1][spectral].max(initial=0.0)),
             )
     return found

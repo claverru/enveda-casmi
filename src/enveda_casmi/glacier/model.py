@@ -66,10 +66,18 @@ class SlotDecoder(nn.Module):
         )
         self.decoder_layers = nn.ModuleList(copy.deepcopy(layer) for _ in range(layers))
 
-    def forward(self, tokens, nodes, padding) -> torch.Tensor:
+    def forward(
+        self,
+        tokens,
+        nodes,
+        padding,
+        amp_dtype: torch.dtype | None = torch.bfloat16,
+    ) -> torch.Tensor:
         slots = self.slots.unsqueeze(0).expand(nodes.shape[0], -1, -1)
         memory = torch.cat([tokens, nodes], dim=1)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=nodes.is_cuda):
+        with torch.autocast(
+            "cuda", dtype=amp_dtype, enabled=nodes.is_cuda and amp_dtype is not None
+        ):
             for layer in self.decoder_layers:
                 slots = layer(tgt=slots, memory=memory, memory_key_padding_mask=padding)
         return slots.float()
@@ -157,34 +165,46 @@ def row_keys(owners: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     return torch.cat([owners[:, None], words], dim=1)
 
 
-def patterns(mask, adjacency, num_nodes) -> tuple[torch.Tensor, torch.Tensor, int]:
-    batch, slots, size = mask.shape
-    device = mask.device
-    expanded = adjacency.unsqueeze(1).expand(-1, slots, -1, -1).reshape(-1, size, size)
-    reach = reachability(expanded, mask.reshape(-1, size), num_nodes).reshape(-1, size)
-    owners = torch.arange(batch, device=device).repeat_interleave(slots * size)
-    keys = row_keys(owners, reach)
-    order = torch.arange(len(keys), device=device)
+def _dedup_rows(
+    owners: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not len(rows):
+        return owners, rows
+    keys = row_keys(owners, rows)
+    order = torch.arange(len(keys), device=rows.device)
     for column in reversed(range(keys.shape[1])):
         order = order[torch.sort(keys[order, column], stable=True).indices]
     keys = keys[order]
-    keep = torch.ones(len(keys), dtype=torch.bool, device=device)
+    keep = torch.ones(len(keys), dtype=torch.bool, device=rows.device)
     keep[1:] = (keys[1:] != keys[:-1]).any(dim=1)
-    rows = reach[order]
-    keep = keep & rows.any(dim=1)
-    owners = owners[order]
-    counts = torch.zeros(batch, dtype=torch.long, device=device).index_add_(
-        0, owners, keep.long()
+    return owners[order][keep], rows[order][keep]
+
+
+def patterns(mask, adjacency, num_nodes) -> tuple[torch.Tensor, torch.Tensor, int]:
+    batch, slots, size = mask.shape
+    device = mask.device
+    owners_all = torch.arange(batch, device=device).repeat_interleave(slots)
+    u_owners, u_mask = _dedup_rows(owners_all, mask.reshape(-1, size))
+    reach = reachability(adjacency[u_owners], u_mask, num_nodes[u_owners])
+    idx_ar = torch.arange(size, device=device)
+    is_rep = reach.any(dim=-1) & (
+        reach.to(torch.uint8).argmax(dim=-1) == idx_ar.unsqueeze(0)
     )
-    lonely = torch.arange(size, device=device)[None, :] < num_nodes[:, None]
-    rows = torch.cat([rows, lonely])
-    owners = torch.cat([owners, torch.arange(batch, device=device)])
-    keep = torch.cat([keep, counts == 0])
-    counts = counts.clamp(min=1)
-    total, slots = torch.stack([counts.sum(), counts.max()]).tolist()
-    order = torch.sort(owners, stable=True).indices
-    chosen = order[torch.sort(~keep[order], stable=True).indices[:total]]
-    return rows[chosen], counts, slots
+    r_b, r_idx = torch.nonzero(is_rep, as_tuple=True)
+    owners, rows = _dedup_rows(u_owners[r_b], reach[r_b, r_idx])
+    counts = torch.zeros(batch, dtype=torch.long, device=device).index_add_(
+        0, owners, torch.ones_like(owners)
+    )
+    empty_b = torch.nonzero(counts == 0, as_tuple=False).squeeze(-1)
+    if len(empty_b):
+        lonely = torch.arange(size, device=device)[None, :] < num_nodes[empty_b, None]
+        rows = torch.cat([rows, lonely])
+        owners = torch.cat([owners, empty_b])
+        counts = counts.clamp(min=1)
+        order = torch.sort(owners, stable=True).indices
+        rows = rows[order]
+    _total, slots = torch.stack([counts.sum(), counts.max()]).tolist()
+    return rows, counts, slots
 
 
 class Glacier(nn.Module):
@@ -282,7 +302,13 @@ class Glacier(nn.Module):
         states = self.root_module(graph)
         return states[0].unsqueeze(1), states[1:].transpose(0, 1)
 
-    def breakpoints(self, root, nodes, batch) -> torch.Tensor:
+    def breakpoints(
+        self,
+        root,
+        nodes,
+        batch,
+        amp_dtype: torch.dtype | None = torch.bfloat16,
+    ) -> torch.Tensor:
         size, count, _ = nodes.shape
         num_atoms = batch["num_atoms"]
         node_mask = torch.arange(count, device=nodes.device).unsqueeze(
@@ -294,22 +320,18 @@ class Glacier(nn.Module):
                 (root, self.embedder(batch["root_form_vecs"])[:, None, :]), dim=-1
             )
         )
-        slots = self.fragment_decoder(root, nodes, padding)
+        slots = self.fragment_decoder(root, nodes, padding, amp_dtype=amp_dtype)
         cards = self.frag_card_mapper(slots)
         logits = torch.einsum("bij,bkj->bik", slots, nodes)
         logits = logits.masked_fill(node_mask.unsqueeze(1), NEGATIVE)
         flat = logits.reshape(-1, count)
-        ranked = torch.stack(
-            [torch.zeros_like(flat)]
-            + [linsat_sum(flat, total, self.tau) for total in (1.0, 2.0, 3.0)],
-            dim=-1,
-        ).reshape(size, -1, count, 4)
         chosen = torch.argmax(cards, dim=-1)
-        values = torch.gather(
-            ranked, index=chosen[:, :, None, None].expand(-1, -1, count, 1), dim=-1
-        ).squeeze(-1)
-        values = values.reshape(-1, count)
         wanted = chosen.reshape(-1)
+        values = torch.zeros_like(flat)
+        for k in (1, 2, 3):
+            sel = wanted == k
+            if sel.any():
+                values[sel] = linsat_sum(flat[sel], float(k), self.tau)
         top = min(TREE_DEPTH, count)
         _, indices = torch.topk(values, k=top, dim=-1)
         valid = torch.arange(top, device=values.device).unsqueeze(0) < wanted.unsqueeze(
@@ -398,13 +420,29 @@ class Glacier(nn.Module):
         return masses.reshape(size, -1), values.reshape(size, -1)
 
     @torch.inference_mode()
-    def predict(self, batch: dict, peaks: int = SPARSE_PEAKS) -> tuple[np.ndarray, ...]:
-        root, nodes = self.embedding(batch)
-        breakpoints = self.breakpoints(root, nodes, batch)
+    def predict_tensors(
+        self,
+        batch: dict,
+        peaks: int = SPARSE_PEAKS,
+        amp_dtype: torch.dtype | None = torch.bfloat16,
+        slot_amp_dtype: torch.dtype | None = torch.bfloat16,
+        emb_amp_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.autocast(
+            "cuda",
+            dtype=emb_amp_dtype,
+            enabled=batch["num_atoms"].is_cuda and emb_amp_dtype is not None,
+        ):
+            root, nodes = self.embedding(batch)
+        if emb_amp_dtype is not None:
+            root, nodes = root.float(), nodes.float()
+        breakpoints = self.breakpoints(root, nodes, batch, amp_dtype=slot_amp_dtype)
         fragments, counts, slots = patterns(
             breakpoints, batch["adj_matrices"], batch["num_atoms"]
         )
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=root.is_cuda):
+        with torch.autocast(
+            "cuda", dtype=amp_dtype, enabled=root.is_cuda and amp_dtype is not None
+        ):
             masses, values = self.intensities(
                 root, nodes, fragments, counts, slots, batch
             )
@@ -420,9 +458,18 @@ class Glacier(nn.Module):
         heights = torch.where(
             torch.isfinite(heights), heights, torch.zeros_like(heights)
         )
-        mzs, values = packed_rows(
+        return packed_rows(
             torch.gather(masses, 1, indices), heights, torch.clamp(rows, max=top)
         )
+
+    @torch.inference_mode()
+    def predict(
+        self,
+        batch: dict,
+        peaks: int = SPARSE_PEAKS,
+        amp_dtype: torch.dtype | None = torch.bfloat16,
+    ) -> tuple[np.ndarray, ...]:
+        mzs, values = self.predict_tensors(batch, peaks, amp_dtype)
         return mzs.cpu().numpy(), values.cpu().numpy()
 
 
