@@ -3,7 +3,6 @@ from pathlib import Path
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from enveda_casmi.chemistry import BOND_ORDERS, ELEMENTS, HYDROGEN_CLASSES
 from enveda_casmi.formulas import EXACT_MASSES
@@ -146,7 +145,6 @@ class GraphEncoder(nn.Module):
         )
         self.readout = nn.Linear(3 * dim + 2 * edge_dim, dim)
         self.readout_norm = nn.LayerNorm(dim)
-        self.checkpointing = False
         self.register_buffer(
             "masses",
             torch.tensor(EXACT_MASSES[1:], dtype=torch.float32),
@@ -200,12 +198,7 @@ class GraphEncoder(nn.Module):
         edges = (self.bond(bonds) + self.pair_in(pair_features)) * pairs
         globals_ = self.global_in(global_features)
         for layer in self.layers:
-            if self.checkpointing and torch.is_grad_enabled():
-                nodes, edges, globals_ = checkpoint(
-                    layer, nodes, edges, globals_, mask, use_reentrant=False
-                )
-            else:
-                nodes, edges, globals_ = layer(nodes, edges, globals_, mask)
+            nodes, edges, globals_ = layer(nodes, edges, globals_, mask)
         molecule = self.readout_norm(
             self.readout(
                 torch.cat(

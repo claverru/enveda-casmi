@@ -13,7 +13,7 @@ import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import CliApp, CliSubCommand
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 from enveda_casmi.cli import CLISettings, command, describe
 from enveda_casmi.provenance import git_revision
@@ -22,7 +22,9 @@ from enveda_casmi.ranking.dataset import (
     Lists,
     ListSampler,
     Structures,
+    bucket_width,
     collate,
+    lists_per_batch,
     prepare,
     validation_batches,
 )
@@ -33,6 +35,7 @@ from enveda_casmi.ranking.model import (
     ranks,
 )
 from enveda_casmi.training.runs import (
+    configure_compiler,
     configure_process,
     cooldown_start,
     keep_metrics,
@@ -45,14 +48,44 @@ SMOKE_WEIGHTS = "smoke-ranker.pt"
 COOLDOWN_SHARE = 0.15
 COOLDOWN_RANGE = (1_000, 4_000)
 PREFETCH = 4
-VALIDATION_WORKERS = 2
+VALIDATION_WORKERS = 8
+TIMED_BATCHES = 6
 THREADS = 4
-SMOKE_WARMUP = 5
 
 
 @cache
 def structures(data: Path) -> Structures:
     return Structures(data)
+
+
+class Prebuilt(Dataset):
+    def __init__(self, batches: list[dict]):
+        self.batches = batches
+
+    def __len__(self) -> int:
+        return len(self.batches)
+
+    def __getitem__(self, index: int) -> dict:
+        return self.batches[index]
+
+
+@cache
+def validation_loaders(data: Path) -> tuple[DataLoader, DataLoader]:
+    loaders = []
+    for swapped in (False, True):
+        dataset = Lists(data, "validation", structures(data), swapped=swapped)
+        built = DataLoader(
+            dataset,
+            batch_sampler=validation_batches(dataset),
+            num_workers=VALIDATION_WORKERS,
+            collate_fn=collate,
+        )
+        batches = [
+            {k: v.clone() if torch.is_tensor(v) else v for k, v in batch.items()}
+            for batch in built
+        ]
+        loaders.append(DataLoader(Prebuilt(batches), batch_size=None, pin_memory=True))
+    return loaders[0], loaders[1]
 
 
 def batch_to(batch: dict, device: torch.device) -> dict:
@@ -89,33 +122,14 @@ class Fit(BaseModel):
     cooldown_from: Path | None = Field(
         default=None, description="constant-best.ckpt of a run; run only the cooldown"
     )
-    workers: int = Field(default=10, gt=0, description="List-building processes")
+    workers: int = Field(default=24, gt=0, description="List-building processes")
     seed: int = Field(default=0, description="Sampler and initialisation seed")
 
     def settings(self) -> dict:
         return self.model_dump(mode="json")
 
     def loaders(self, seed: int) -> tuple[DataLoader, list[DataLoader]]:
-        table = structures(self.data)
-        train = Lists(self.data, "train", table, self.derivative_decoys)
-        common = {
-            "collate_fn": collate,
-            "pin_memory": True,
-            "prefetch_factor": PREFETCH,
-        }
-        validation = [
-            DataLoader(
-                dataset,
-                batch_sampler=validation_batches(dataset),
-                num_workers=VALIDATION_WORKERS,
-                persistent_workers=False,
-                **common,
-            )
-            for dataset in (
-                Lists(self.data, "validation", table),
-                Lists(self.data, "validation", table, swapped=True),
-            )
-        ]
+        train = Lists(self.data, "train", structures(self.data), self.derivative_decoys)
         return (
             DataLoader(
                 train,
@@ -123,9 +137,11 @@ class Fit(BaseModel):
                 num_workers=self.workers,
                 persistent_workers=True,
                 in_order=False,
-                **common,
+                collate_fn=collate,
+                pin_memory=True,
+                prefetch_factor=PREFETCH,
             ),
-            validation,
+            list(validation_loaders(self.data)),
         )
 
     def trainer(self, run_dir: Path, steps: int, callbacks: list) -> L.Trainer:
@@ -232,7 +248,9 @@ class Fit(BaseModel):
             )
             + "\n"
         )
+        configure_compiler()
         module = CleavageRankerModule(self.settings())
+        module.model.compile_graph()
         source = self.cooldown_from or self.constant(run_dir, module)
         cooled = self.cooldown(run_dir, module, source)
         self.export(run_dir, [source, cooled])
@@ -265,11 +283,11 @@ class Profile(BaseModel):
     model: RankerSettings = Field(
         default_factory=RankerSettings, description="Model and optimizer settings"
     )
-    batches: int = Field(default=50, gt=SMOKE_WARMUP, description="Smoke batches")
+    batches: int = Field(default=50, gt=0, description="Smoke batches")
     loader_batches: int = Field(
         default=200, gt=0, description="Batches timed through the parallel loader"
     )
-    workers: int = Field(default=10, gt=0, description="Loader processes")
+    workers: int = Field(default=24, gt=0, description="Loader processes")
     engine_items: int = Field(
         default=512, gt=0, description="Validation items in the engine-level check"
     )
@@ -344,6 +362,7 @@ class Profile(BaseModel):
         module = CleavageRankerModule({"model": options.model_dump(mode="json")}).to(
             device
         )
+        module.model.compile_graph()
         optimizer = module.configure_optimizers()["optimizer"]
         train = Lists(self.data, "train", structures(self.data))
         loader = DataLoader(
@@ -356,13 +375,10 @@ class Profile(BaseModel):
             in_order=False,
         )
         before = {n: p.detach().clone() for n, p in module.named_parameters()}
-        missing, losses, times, molecules = set(), [], [], 0
+        missing, losses = set(), []
         batches = iter(loader)
-        torch.cuda.reset_peak_memory_stats()
         for step in range(self.batches):
             batch = batch_to(next(batches), device)
-            torch.cuda.synchronize()
-            started = time.perf_counter()
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 loss = module.training_step(batch, step)
             optimizer.zero_grad(set_to_none=True)
@@ -375,10 +391,6 @@ class Profile(BaseModel):
                 }
             torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0)
             optimizer.step()
-            torch.cuda.synchronize()
-            if step >= SMOKE_WARMUP:
-                times.append(time.perf_counter() - started)
-                molecules += int(batch["candidate_valid"].sum())
             losses.append(float(loss))
         unmoved = [n for n, p in module.named_parameters() if torch.equal(p, before[n])]
         result = {
@@ -386,11 +398,9 @@ class Profile(BaseModel):
             "nan_losses": int(sum(not np.isfinite(v) for v in losses)),
             "parameters_without_gradient": sorted(missing),
             "parameters_unmoved": unmoved,
-            "seconds_per_micro_batch": float(np.mean(times)),
-            "molecules_per_second": molecules / float(np.sum(times)),
-            "peak_allocated_gb": torch.cuda.max_memory_allocated() / 2**30,
         }
-        result |= self.widest(module, optimizer, train, device)
+        print("width timing", time.strftime("%H:%M:%S"), flush=True)
+        result["widths"] = self.width_timing(module, optimizer, train, device)
         torch.save(
             {
                 "settings": {"model": options.model_dump(mode="json")},
@@ -398,44 +408,53 @@ class Profile(BaseModel):
             },
             self.output.with_name(SMOKE_WEIGHTS),
         )
+        print("validation read", time.strftime("%H:%M:%S"), flush=True)
         result |= self.validation_read(module, device)
         return result
 
-    def widest(self, module, optimizer, train: Lists, device) -> dict:
-        widths = train.widths()
-        found = {}
-        for label, size in (("narrow", 4), ("wide", 2)):
-            limit = 64 if label == "narrow" else 81
-            rows = np.flatnonzero(widths < limit)
-            rows = rows[np.argsort(widths[rows])[-size:]]
-            batch = batch_to(collate([train[(int(r), int(r))] for r in rows]), device)
+    def width_timing(self, module, optimizer, train: Lists, device) -> dict:
+        buckets = np.array([bucket_width(int(w)) for w in train.widths()])
+        weights = np.array(train.items["weight"], np.float64)
+        generator = np.random.default_rng(0)
+        rows, seconds_per_list = {}, 0.0
+        for width in np.unique(buckets).tolist():
+            size = lists_per_batch(width)
+            pool = np.flatnonzero(buckets == width)
+            chosen = generator.choice(pool, size * (TIMED_BATCHES + 2), replace=True)
+            batches = [
+                batch_to(
+                    collate([train[(int(r), int(r))] for r in chosen[i : i + size]]),
+                    device,
+                )
+                for i in range(0, len(chosen), size)
+            ]
             torch.cuda.reset_peak_memory_stats()
+            for index, batch in enumerate(batches):
+                if index == 2:
+                    torch.cuda.synchronize()
+                    started = time.perf_counter()
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss = module.training_step(batch, 0)
+                loss.backward()
+                optimizer.zero_grad(set_to_none=True)
             torch.cuda.synchronize()
-            started = time.perf_counter()
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = module.training_step(batch, 0)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.cuda.synchronize()
-            found[f"{label}_widest_atoms"] = int(widths[rows].max())
-            found[f"{label}_widest_seconds"] = time.perf_counter() - started
-            found[f"{label}_widest_peak_gb"] = torch.cuda.max_memory_allocated() / 2**30
-        optimizer.zero_grad(set_to_none=True)
-        return found
+            elapsed = (time.perf_counter() - started) / TIMED_BATCHES
+            share = float(weights[pool].sum() / weights.sum())
+            seconds_per_list += share * elapsed / size
+            rows[width] = {
+                "list_share": share,
+                "lists_per_batch": size,
+                "seconds_per_micro_batch": elapsed,
+                "peak_allocated_gb": torch.cuda.max_memory_allocated() / 2**30,
+            }
+        return {"by_width": rows, "seconds_per_list": seconds_per_list}
 
     def validation_read(self, module, device) -> dict:
+        started = time.perf_counter()
+        loaders = validation_loaders(self.data)
+        read = {"build_seconds": time.perf_counter() - started}
         module.eval()
-        read = {}
-        for name, swapped in (("top1", False), ("swapped_top1", True)):
-            dataset = Lists(
-                self.data, "validation", structures(self.data), swapped=swapped
-            )
-            loader = DataLoader(
-                dataset,
-                batch_sampler=validation_batches(dataset),
-                num_workers=VALIDATION_WORKERS,
-                collate_fn=collate,
-            )
+        for name, loader in zip(("top1", "swapped_top1"), loaders, strict=True):
             hits, total, losses = 0, 0, []
             started = time.perf_counter()
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -451,13 +470,14 @@ class Profile(BaseModel):
                     )
             read[name] = hits / total
             read[f"{name}_seconds"] = time.perf_counter() - started
-            if not swapped:
+            if name == "top1":
                 read["loss"] = float(torch.cat(losses).mean())
         module.train()
         return {"validation_after_smoke": read}
 
     def cli_cmd(self) -> None:
         configure_process(THREADS)
+        configure_compiler()
         device = torch.device("cuda")
         report = {
             "gpu_before": subprocess.run(

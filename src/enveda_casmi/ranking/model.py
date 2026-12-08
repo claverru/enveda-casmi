@@ -111,8 +111,8 @@ class CleavageRanker(nn.Module):
             self.graph = GraphEncoder(
                 GraphEncoderConfig.model_validate(saved["config"])
             )
-        self.graph.checkpointing = True
         self.graph_frozen = False
+        self.encode = self.graph.forward
         spectrum_dim = self.spectrum.adduct.embedding_dim
         graph_dim = self.graph.config.dim
         edge_dim = self.graph.config.edge_dim
@@ -132,6 +132,9 @@ class CleavageRanker(nn.Module):
         self.candidate_in = nn.Linear(2 * WIDTH + SUMMARY, WIDTH)
         self.candidates = transformer()
         self.out = nn.Sequential(nn.LayerNorm(WIDTH), nn.Linear(WIDTH, 1))
+
+    def compile_graph(self) -> None:
+        self.encode = torch.compile(self.graph.forward, dynamic=False)
 
     def fragments(
         self,
@@ -173,25 +176,19 @@ class CleavageRanker(nn.Module):
         owner = rows // slots
         flat = {
             name: batch[name].flatten(0, 1)[rows]
-            for name in (
-                "atoms",
-                "hydrogens",
-                "atom_mask",
-                "bonds",
-                "members",
-                "ends",
-                "physics",
-                "scalars",
-                "explained",
-            )
+            for name in ("members", "ends", "physics", "scalars", "explained")
         }
+        atom_mask = batch["atom_mask"].flatten(0, 1).clone()
+        atom_mask[:, 0] |= ~valid
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.graph_frozen):
-            molecule, atoms, edges = self.graph(
-                flat["atoms"],
-                flat["bonds"].long(),
-                flat["hydrogens"],
-                flat["atom_mask"],
+            encode = self.encode if torch.is_grad_enabled() else self.graph
+            molecule, atoms, edges = encode(
+                batch["atoms"].flatten(0, 1),
+                batch["bonds"].flatten(0, 1).long(),
+                batch["hydrogens"].flatten(0, 1),
+                atom_mask,
             )
+        molecule, atoms, edges = molecule[rows], atoms[rows], edges[rows]
         fragment = self.fragments(
             flat["members"], flat["ends"], flat["scalars"], atoms, edges
         )

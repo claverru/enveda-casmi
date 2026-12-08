@@ -87,6 +87,7 @@ CACHE_ENTRIES = 30_000
 WIDE_FROM = 64
 NARROW_BATCH = 4
 WIDE_BATCH = 2
+VALIDATION_SCALE = 2
 MIN_WIDTH = 16
 WIDTH_STEP = 8
 MISSING_ENERGY = -1.0
@@ -719,14 +720,20 @@ class Lists(Dataset):
             found["spans"] = np.where(dropped, 0.0, found["spans"]).astype(np.float32)
         return found
 
-    def usable(self, pool) -> list[int]:
-        return [int(i) for i in pool if self.cleavage(int(i)) is not None]
+    def usable(self, pool, limit: int | None = None) -> list[int]:
+        found = []
+        for ident in pool:
+            if limit is not None and len(found) >= limit:
+                break
+            if self.cleavage(int(ident)) is not None:
+                found.append(int(ident))
+        return found
 
     def decoys(self, index: int, generator) -> list[int | str]:
         rivals = self.rivals(index)
         truth = self.items["truth"][index]
         if not self.training:
-            return self.usable(rivals)[:DECOYS]
+            return self.usable(rivals, DECOYS)
         topups = self.topups(index)
         target = DECOYS
         if generator.random() < SHORT_SHARE:
@@ -1013,15 +1020,14 @@ class ListSampler(Sampler):
             drawn = generator.choice(
                 len(self.weights), self.unique, p=self.weights / self.weights.sum()
             )
-            pending = {False: [], True: []}
+            pending: dict[int, list[tuple[int, int]]] = {}
             for place, index in enumerate(drawn.tolist()):
-                wide = bool(self.widths[index] >= WIDE_FROM)
-                pending[wide].append(
-                    (index, int(splitmix_seed(self.seed, epoch, place)))
-                )
-                if len(pending[wide]) == (WIDE_BATCH if wide else NARROW_BATCH):
-                    yield pending[wide]
-                    pending[wide] = []
+                width = bucket_width(int(self.widths[index]))
+                bucket = pending.setdefault(width, [])
+                bucket.append((index, int(splitmix_seed(self.seed, epoch, place))))
+                if len(bucket) == lists_per_batch(width):
+                    yield bucket
+                    pending[width] = []
             epoch += 1
 
 
@@ -1029,11 +1035,16 @@ def splitmix_seed(*values: int) -> int:
     return int(np.random.SeedSequence(list(values)).generate_state(1)[0])
 
 
+def lists_per_batch(width: int) -> int:
+    return WIDE_BATCH if width >= WIDE_FROM else NARROW_BATCH
+
+
 def validation_batches(dataset: Lists) -> list[list[tuple[int, int]]]:
-    widths = dataset.widths()
+    widths = np.array([bucket_width(int(w)) for w in dataset.widths()])
     batches = []
-    for wide, size in ((False, NARROW_BATCH), (True, WIDE_BATCH)):
-        rows = np.flatnonzero((widths >= WIDE_FROM) == wide)
+    for width in np.unique(widths).tolist():
+        rows = np.flatnonzero(widths == width)
+        size = VALIDATION_SCALE * lists_per_batch(width)
         batches += [
             [(int(i), int(i)) for i in rows[start : start + size]]
             for start in range(0, len(rows), size)

@@ -50,12 +50,18 @@ fragment bitmasks and cut bonds index the GraphEncoder's atoms and pairs directl
 - **Spectra per list:** 30% one, else 2-8 at random; 30% collision-energy dropout per spectrum; ±10% intensity jitter.
 - **Validation:** 2,048 fold-0 molecules (1,024 COCONUT, 1,024 not, no `enveda-180`, no bench keys, at least 24
   rivals, one per key), truth + top-24 rivals, the first 8 spectra, fixed order; the swapped set gives each list the
-  next list's spectra (matching recomputed on them).
+  next list's spectra (matching recomputed on them). Both sets are built once per run (8 workers, ~20 s) and reused at
+  every validation, in batches sorted by width.
+- **Batches:** the sampler groups lists by padded width (16, 24, … 80; a list's candidates share the truth's heavy-atom
+  count): 4 lists per micro-batch below width 64, 2 from 64. 24 loader workers, unordered delivery.
 
 ## Model
 
 `src/enveda_casmi/ranking/model.py`. GeMS-A `SpectrumBackbone` (dim 512, 3 peak layers) and the width-384
-isomer-pretrained `GraphEncoder` (activation checkpointing), both trained.
+isomer-pretrained `GraphEncoder`, both trained. In training steps the encoder's forward is compiled with fixed
+shapes (`torch.compile`, `dynamic=False`) over every candidate slot (lists × 25, width): 9 shapes. Empty slots carry
+a one-atom dummy graph, because an all-masked graph gives NaN outputs and NaN weight gradients; their outputs are
+dropped. Without gradients (validation, the frozen phase) the eager encoder runs its fused Triton attention kernel.
 
 - Peak tokens: backbone token of each query peak → 256. Query vector: mean precursor token → 384.
 - Fragment vector: mean of the fragment's atom states + the sum and absolute difference of its two oriented cut-bond
@@ -68,7 +74,7 @@ isomer-pretrained `GraphEncoder` (activation checkpointing), both trained.
 - Global: MLP of [molecule, query, product, cosine]. 2 listwise layers across candidates → logit. CE with label
   smoothing .02 over valid candidates.
 - Optimiser: AdamW (.9, .95), weight decay .01 on matrices, heads 3e-4, backbone 1e-4 (warm-up 500), GraphEncoder frozen
-  (run without gradients) for 250 steps then warm-up 500 to 3e-5; bf16, clip 1.0, 8 micro-batches of 4 lists (2 at 64+ atoms) a step.
+  (run without gradients) for 250 steps then warm-up 500 to 3e-5; bf16, clip 1.0, 8 micro-batches a step.
   Validation every 500 steps (`val/loss`, `top1`, `coconut_top1`, `mrr25`, `swapped_top1`); early stop on `val/loss`
   (min delta .002, patience 8); cooldown from `constant-best.ckpt` over clamp(.15 × best step, 1,000, 4,000) steps with
   its AdamW state; export `cleavage-ranker.pt`.
@@ -87,26 +93,29 @@ pessimistically everywhere.
 
 ## Profile
 
-2026-12-08, commit `593b8c7` + the zero-peak `cut_endpoints` fix, RTX 3090 (idle before), 32 CPUs;
-`profile --output outputs/experiments/cleavage-ranker/profile-v2/profile.json`.
+2026-12-08, commit `a8f8a99` + the compiled, width-bucketed path, RTX 3090 (idle before), Ryzen 9 9950X3D (16 cores,
+32 threads); `profile --output outputs/experiments/cleavage-ranker/profile-v3/profile.json`.
 
 | Read | Value |
 |---|---|
 | Truth's explained intensity share, real → swapped spectra (engine, 511 fold-0 lists) | .512 → .152 |
-| List build, per item, with → without derivative decoys | 28 ms → 16 ms |
-| Loader, 10 workers, unordered | 43 lists/s (11 micro-batches/s) |
-| Training micro-batch (4 lists, 2 at 64+ atoms) | 0.256 s; 349 candidates/s (~14 lists/s) |
-| Peak VRAM: smoke / widest narrow batch (63 atoms) / widest wide batch (80 atoms) | 5.1 / 3.8 / 2.2 GB |
-| 50-batch smoke | loss 3.05 → 1.91, 0 NaN, every parameter has a gradient |
-| Fold-0 validation after the smoke, top-1 ↑ / swapped top-1 (chance .04) | .246 / .036 |
-| One validation pass (2,048 lists, 2 workers) | 71 s, twice (real + swapped) |
+| List build in one process, 240 lists in sampler order | mean 56 ms, median 33 ms, p90 106 ms (half in `canonical_tautomer` of derivative decoys) |
+| Loader, unordered, steady state (6 × 300 batches) | 16 workers ~60, 24 workers ~73 (59-92), 28 workers ~78 lists/s |
+| GPU per micro-batch, compiled (forward + backward) | width 16 35 ms … 24 47 ms, 32 61 ms, 40 86 ms, 56 132 ms (4 lists); 64 93 ms, 80 128 ms (2 lists) |
+| GPU per list, weighted by the sampler's width mix (46% at width 24, 28% at 32) | 15.7 ms (~64 lists/s) |
+| Peak VRAM by width | 1.6 GB (16) to 9.2 GB (56 and 80) |
+| 50-batch smoke | 0 NaN, every parameter has a gradient |
+| Fold-0 validation after the smoke, top-1 ↑ / swapped top-1 (chance .04) | .208 / .041 |
+| Validation | build 20 s once; 13 s per pass, twice (real + swapped) |
 
-The step is GPU-bound: the loader runs ~3× ahead, and 8- or 16-list micro-batches gave the same 24 lists/s as 4 on
-narrow lists, so the batch layout stays. Eleven GraphEncoder `global_*` biases receive exactly zero gradient: in the
-pretrained encoder the global path of layers 0-1 (and three `global_feed` first layers) gets no gradient even from
-the encoder's own molecule output (checked on CPU against `graph-encoder.pt` alone), so it is dead in the pretrained
-weights, not cut by the ranker; its weight matrices move only by weight decay. Every other parameter moves. `in_order=False` makes the arrival
-order of micro-batches non-deterministic across runs; sampling and list contents stay seeded.
+Before these changes (profile-v2, random widths mixed in a batch, eager encoder with activation checkpointing) a
+micro-batch took 0.256 s and 93% of it was the encoder's eager backward. Now the loader and the GPU run at about the
+same rate; more workers barely help (28: ~78 lists/s), and the remaining list-building cost is the derivative decoys.
+Eleven GraphEncoder `global_*` biases receive exactly zero gradient: in the pretrained encoder the global path of
+layers 0-1 (and three `global_feed` first layers) gets no gradient even from the encoder's own molecule output (checked
+against `graph-encoder.pt` alone), so it is dead in the pretrained weights, not cut by the ranker; its weight matrices
+move only by weight decay. Every other parameter moves. `in_order=False` makes the arrival order of micro-batches
+non-deterministic across runs; sampling and list contents stay seeded.
 
 The evaluator ran end-to-end on the smoke weights (`profile-v2/eval-smoke.json`; no conclusions from smoke weights):
 370 bench-main and 143 Gate 4 molecules inside same-formula groups of at least 2, and the rank family at λ 0
@@ -115,10 +124,10 @@ unit's scored file.
 
 ## Launch
 
-The user launches it. ETA: 2.05 s per step (8 micro-batches) plus 2.4 min of validation every 500 steps, so 19 min
-per 500 steps; an epoch of 198k lists is ~6.8k steps (3.9 h). Early stopping needs at least 4,000 steps past the
-best; with the best between 6k and 15k steps the constant phase runs 10k-19k steps (6.5-12.5 h), then the cooldown
-(1,000-4,000 steps, 0.6-2.6 h): about 8-15 h in all.
+The user launches it. ETA: ~31 lists a step (3.86 per micro-batch × 8) at ~60-64 lists/s is ~0.5 s per step, plus
+26 s of validation every 500 steps: ~4.6 min per 500 steps. An epoch of 198k lists is ~6.4k steps (~1 h). Early
+stopping needs at least 4,000 steps past the best; with the best between 6k and 15k steps the constant phase runs
+10k-19k steps, then the cooldown 1k-4k: 11k-23k steps, about 1.8-3.6 h, plus a few minutes of compilation at the start.
 
 ```bash
 cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-data-v2 > outputs/experiments/cleavage-ranker/logs/fit-data-v2.log 2>&1 &
