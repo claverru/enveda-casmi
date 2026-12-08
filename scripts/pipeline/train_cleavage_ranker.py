@@ -115,9 +115,9 @@ class Fit(BaseModel):
     )
     accumulate: int = Field(default=8, gt=0, description="Micro-batches per step")
     val_interval: int = Field(
-        default=500, gt=0, description="Optimizer steps between validations"
+        default=2_000, gt=0, description="Optimizer steps between validations"
     )
-    patience: int = Field(default=8, gt=0, description="Validations without gain")
+    patience: int = Field(default=2, gt=0, description="Validations without gain")
     min_delta: float = Field(default=0.002, ge=0, description="Early-stopping margin")
     cooldown_from: Path | None = Field(
         default=None, description="constant-best.ckpt of a run; run only the cooldown"

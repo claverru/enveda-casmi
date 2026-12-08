@@ -83,7 +83,7 @@ SHORT_SHARE = 0.15
 SHORT_RANGE = (6, 24)
 VALIDATION_PER_KIND = 1024
 LABILITY = 64
-CACHE_ENTRIES = 30_000
+CACHE_ENTRIES = 8_000
 WIDE_FROM = 64
 NARROW_BATCH = 4
 WIDE_BATCH = 2
@@ -661,7 +661,9 @@ class Lists(Dataset):
         if ident in self.cache:
             self.cache.move_to_end(ident)
             return self.cache[ident]
-        found = cleavage_of(ident if isinstance(ident, str) else self.smiles[ident])
+        if isinstance(ident, str):
+            return cleavage_of(ident)
+        found = cleavage_of(self.smiles[ident])
         self.cache[ident] = found
         if len(self.cache) > CACHE_ENTRIES:
             self.cache.popitem(last=False)

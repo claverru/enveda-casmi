@@ -75,8 +75,8 @@ dropped. Without gradients (validation, the frozen phase) the eager encoder runs
   smoothing .02 over valid candidates.
 - Optimiser: AdamW (.9, .95), weight decay .01 on matrices, heads 3e-4, backbone 1e-4 (warm-up 500), GraphEncoder frozen
   (run without gradients) for 250 steps then warm-up 500 to 3e-5; bf16, clip 1.0, 8 micro-batches a step.
-  Validation every 500 steps (`val/loss`, `top1`, `coconut_top1`, `mrr25`, `swapped_top1`); early stop on `val/loss`
-  (min delta .002, patience 8); cooldown from `constant-best.ckpt` over clamp(.15 × best step, 1,000, 4,000) steps with
+  Validation every 2,000 steps (`val/loss`, `top1`, `coconut_top1`, `mrr25`, `swapped_top1`; the brief's 500 cost ~9%
+  of wall time); early stop on `val/loss` (min delta .002, patience 2, the brief's 4,000 steps); cooldown from `constant-best.ckpt` over clamp(.15 × best step, 1,000, 4,000) steps with
   its AdamW state; export `cleavage-ranker.pt`.
 
 ## Evaluation
@@ -124,10 +124,15 @@ unit's scored file.
 
 ## Launch
 
-The user launches it. ETA: ~31 lists a step (3.86 per micro-batch × 8) at ~60-64 lists/s is ~0.5 s per step, plus
-26 s of validation every 500 steps: ~4.6 min per 500 steps. An epoch of 198k lists is ~6.4k steps (~1 h). Early
-stopping needs at least 4,000 steps past the best; with the best between 6k and 15k steps the constant phase runs
-10k-19k steps, then the cooldown 1k-4k: 11k-23k steps, about 1.8-3.6 h, plus a few minutes of compilation at the start.
+The user launches it. ETA: ~31 lists a step (3.86 per micro-batch × 8) at ~60-64 lists/s is ~0.5 s per step (measured
+~5 min per 500 steps with validation in the first launch of data-v3), plus 26 s of validation every 2,000 steps: ~17 min
+per 2,000 steps. An epoch of 198k lists is ~6.4k steps (~1 h). Early stopping needs 4,000 steps past the best; with
+the best between 6k and 16k steps the constant phase runs 10k-20k steps, then the cooldown 1k-4k: 11k-24k steps,
+about 1.6-3.4 h, plus a few minutes of compilation at the start.
+
+The first data-v3 launch (validation every 500 steps) was stopped at step ~1,040 to switch to 2,000; its reads were
+val/loss 2.096 → 2.019, top-1 .327 → .355, swapped top-1 .048 → .057 at steps 500 and 1,000. Worker caches are 8,000
+structures each and derivative SMILES are not cached (24 workers × 30,000 entries reached ~4.8 GB RSS each).
 
 ```bash
 cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-data-v3 > outputs/experiments/cleavage-ranker/logs/fit-data-v3.log 2>&1 &
