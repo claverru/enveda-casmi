@@ -42,7 +42,7 @@ from enveda_casmi.training.runs import (
     run_trainer,
 )
 
-DATA = Path("outputs/experiments/cleavage-ranker/data-v2")
+DATA = Path("outputs/experiments/cleavage-ranker/data-v3")
 WEIGHTS = "cleavage-ranker.pt"
 SMOKE_WEIGHTS = "smoke-ranker.pt"
 COOLDOWN_SHARE = 0.15

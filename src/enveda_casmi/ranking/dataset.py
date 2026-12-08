@@ -329,13 +329,6 @@ def fold_items(
             ~pl.col("metric_key").is_in(pl.Series(sorted(excluded), dtype=pl.String))
         )
     )
-    atoms, heavy, hydrogens = truth_atoms(items["truth_smiles"].to_list())
-    items = items.with_columns(
-        atoms=pl.Series(atoms),
-        heavy=pl.Series(heavy),
-        hydrogens=pl.Series(hydrogens),
-        source=pl.lit(source, pl.Int8),
-    ).filter(pl.col("atoms") > 0)
     grouped = rivals.group_by("molecule", maintain_order=True).agg(
         "key", "smiles", "documented"
     )
@@ -349,13 +342,18 @@ def fold_items(
         table.add(key, item, False)
         for key, item in zip(items["truth_key"], items["truth_smiles"], strict=True)
     ]
+    atoms, heavy, hydrogens = truth_atoms([table.smiles[i] for i in truth_ids])
     return items.with_columns(
         truth=pl.Series(truth_ids, dtype=pl.Int32),
         rivals=pl.Series(
             [lists.get(m, []) for m in items["molecule"].to_list()],
             dtype=pl.List(pl.Int32),
         ),
-    )
+        atoms=pl.Series(atoms),
+        heavy=pl.Series(heavy),
+        hydrogens=pl.Series(hydrogens),
+        source=pl.lit(source, pl.Int8),
+    ).filter(pl.col("atoms") > 0)
 
 
 def item_weights(items: pl.DataFrame) -> pl.Series:
@@ -820,7 +818,12 @@ class Lists(Dataset):
         share = min(
             min(len(clusters[p]) for p in filled), DERIVATIVE_BUCKET // len(filled)
         )
-        texts = [text for p in filled for _, text in clusters[p][:share]]
+        texts = [
+            text
+            for p in filled
+            for _, text in clusters[p][:share]
+            if self.cleavage(text) is not None
+        ]
         return texts, [rivals[p - 1] for p in filled if p > 0]
 
     def __getitem__(self, request: tuple[int, int]) -> dict:

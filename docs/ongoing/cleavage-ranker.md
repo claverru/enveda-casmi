@@ -2,8 +2,8 @@
 
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
-`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: training since 2026-12-08 12:26 CET, run
-`outputs/training/cleavage-ranker-data-v2` (commit `10b94a7`, [Launch](#launch)). Kaggle inference is out of scope.
+`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: training, run `outputs/training/cleavage-ranker-data-v3` ([Launch](#launch)); the first launch
+(data-v2) crashed at step ~247 on one truth with no graph (fixed in data-v3). Kaggle inference is out of scope.
 
 ## Cleavage engine
 
@@ -31,10 +31,10 @@ fragment bitmasks and cut bonds index the GraphEncoder's atoms and pairs directl
 
 ## Data
 
-`src/enveda_casmi/ranking/dataset.py`; cache `outputs/experiments/cleavage-ranker/data-v2` (`prepare`).
+`src/enveda_casmi/ranking/dataset.py`; cache `outputs/experiments/cleavage-ranker/data-v3` (`prepare`).
 
-- **Training:** fold 1-4 `definitive` hold-outs, list world class 2, else 1, else 3 (the truth's row must exist, have a
-  fragment, and the list hold at least 5 rivals or top-ups).
+- **Training:** fold 1-4 `definitive` hold-outs, list world class 2, else 1, else 3 (the truth's row must exist, its
+  structure-table SMILES have a fragment, and the list hold at least 5 rivals or top-ups).
   Molecules whose `metric_key` is in fold 0, `bench-ood-keys`, bench-main or bench-ead-confirm (`metric_key`,
   `metric_key_rdkit26`, `raw_ik14`) are dropped, and those keys never appear as decoys. Rivals: same formula as the
   truth, non-novo, deduplicated by key, ranked by `bernoulli`, top 107. Sampling weight `1 / rows of the key`
@@ -130,5 +130,5 @@ stopping needs at least 4,000 steps past the best; with the best between 6k and 
 10k-19k steps, then the cooldown 1k-4k: 11k-23k steps, about 1.8-3.6 h, plus a few minutes of compilation at the start.
 
 ```bash
-cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-data-v2 > outputs/experiments/cleavage-ranker/logs/fit-data-v2.log 2>&1 &
+cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-data-v3 > outputs/experiments/cleavage-ranker/logs/fit-data-v3.log 2>&1 &
 ```
