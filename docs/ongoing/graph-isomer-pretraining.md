@@ -2,7 +2,21 @@
 
 Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
 reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
-`scripts/pipeline/pretrain_graph_encoder.py`; status: encoder trained, not yet used downstream.
+`scripts/pipeline/pretrain_graph_encoder.py`; status: encoder trained; ranker test in progress
+([Ranker test](#ranker-test)).
+
+## Ranker test
+
+Does the frozen encoder help the one-model ranker? One ranker on S94's inner-0 recipe
+(`runs/wt-full-blind-inner0/options.json`: same packs, inner fold 0 held out, seed 20261116) plus
+`--graph-embedding`: each candidate's 384-d molecule vector enters its scalar token through a zero-initialised MLP
+(a learned vector for structures outside the encoder's domain), so step 0 equals S94. Candidate vectors come from
+`scripts/adhoc/build_graph_embeddings.py` (16.91M unique candidate structures of the five fold packs, 16.70M encoded,
+SMILES parsed directly: stored canonical SMILES gave the store's graphs on 1,000 of 1,000 pool molecules). This
+worktree's code rescored S94's checkpoint on pack 0 bit-identically (3.9M rows), so S94's recorded pack reads are the
+control. Read against S94 by class, on the same slices S113 reported; a gain concentrated in class 3 needs care, since
+the encoder saw pool structures but no de novo decoys. Kaggle inference is not wired (`predict_ranker.py` and
+`fast_score.py` would need the encoder run on test candidates).
 
 ## Result
 

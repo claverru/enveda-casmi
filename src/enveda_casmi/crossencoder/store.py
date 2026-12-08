@@ -164,6 +164,8 @@ REFERENCE_MZ = "reference_mz.npy"
 REFERENCE_HEIGHT = "reference_height.npy"
 REFERENCE_INSTRUMENT = "reference_instrument.npy"
 OWN_ROWS = "own_rows.npy"
+GRAPH_EMBEDDINGS = "embeddings.npy"
+GRAPH_KEYS = "keys.parquet"
 
 
 def candidate_file(world: int) -> str:
@@ -486,6 +488,7 @@ class Cache:
         blind_instrument: bool = False,
         wide_tokens: bool = False,
         worlds: tuple[int, ...] = tuple(range(len(WORLDS))),
+        graph_embedding: Path | None = None,
     ):
         exclude = validate_exclude(exclude)
         if wide_match and "predicted" in exclude:
@@ -540,6 +543,23 @@ class Cache:
         if analogues or own_reference:
             check_analogues(pack, self.size)
         self.structures = pl.read_parquet(root / STRUCTURES)
+        self.graph_embedding = graph_embedding
+        self.graph_table = self.graph_rows = None
+        self.graph_width = 0
+        if graph_embedding is not None:
+            self.graph_width = int(
+                np.load(graph_embedding / GRAPH_EMBEDDINGS, mmap_mode="r").shape[1]
+            )
+            joined = self.structures.select("key").join(
+                pl.read_parquet(graph_embedding / GRAPH_KEYS).with_columns(
+                    pl.lit(True).alias("encoded")
+                ),
+                on="key",
+                how="left",
+                maintain_order="left",
+            )
+            self.graph_rows = joined["row"].fill_null(-1).to_numpy().astype(np.int64)
+            graph_absent = ~joined["encoded"].fill_null(False).to_numpy()
         self.partners = np.load(root / PARTNERS)
         self.counts = None if "encoder" in self.exclude else np.load(pack / PEAK_COUNTS)
         self.reference = np.load(root / REFERENCE)
@@ -609,6 +629,17 @@ class Cache:
             else None
             for world in range(len(WORLDS))
         ]
+        if graph_embedding is not None:
+            listed = np.unique(
+                np.concatenate(
+                    [lists.sids for lists in self.lists if lists is not None]
+                )
+            )
+            missing = int(graph_absent[listed].sum())
+            if missing:
+                raise ValueError(
+                    f"{missing} listed structures of {root} have no entry in {graph_embedding / GRAPH_KEYS}"
+                )
         self.opened = False
 
     def open(self) -> None:
@@ -618,6 +649,8 @@ class Cache:
                 self.peaks = RowFile(pack / PEAK_TOKENS)
             self.probabilities = RowFile(pack / PROBABILITIES)
             self.fingerprints = RowFile(root / FINGERPRINTS)
+            if self.graph_embedding is not None:
+                self.graph_table = RowFile(self.graph_embedding / GRAPH_EMBEDDINGS)
             self.raw_mz = np.load(root / RAW_MZ, mmap_mode="r")
             self.raw_height = np.load(root / RAW_HEIGHT, mmap_mode="r")
             self.raw_rank = np.load(root / RAW_RANK, mmap_mode="r")

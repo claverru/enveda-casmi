@@ -110,6 +110,11 @@ def step_loss(compiled: bool):
     return torch.compile(training_loss, dynamic=True)
 
 
+def graph_embedding(options: dict) -> Path | None:
+    found = options.get("graph_embedding")
+    return None if found is None else Path(found)
+
+
 def attach_inputs(model: Ranker, cache: Cache) -> None:
     model.load_bit_embedding(cache.pack / BIT_EMBEDDING)
 
@@ -170,6 +175,7 @@ class RankerModule(ClippedModule):
             options.get("wide_match", False),
             options.get("blind_instrument", False),
             options.get("wide_tokens", False),
+            options.get("graph_width", 0),
         )
         self.loss = training_loss
         self.cache = cache
@@ -218,6 +224,7 @@ class RankerModule(ClippedModule):
                 self.options.get("blind_instrument", False),
                 self.options.get("wide_tokens", False),
                 tuple(self.options.get("worlds", tuple(range(len(WORLDS))))),
+                graph_embedding(self.options),
             )
         if (
             stage == "fit"

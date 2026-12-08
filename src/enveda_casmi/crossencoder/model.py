@@ -274,6 +274,8 @@ CANDIDATE_KEYS = (
     "analogue_match",
     "derivatives",
     "wide_match",
+    "graph",
+    "graph_known",
     "measured",
     "measured_instrument",
 )
@@ -330,6 +332,7 @@ class Ranker(nn.Module):
         wide_match: bool = False,
         blind_instrument: bool = False,
         wide_tokens: bool = False,
+        graph_width: int = 0,
     ):
         super().__init__()
         if blind_instrument and reference_peaks:
@@ -476,6 +479,12 @@ class Ranker(nn.Module):
             self.analogue_match_in = small_mlp(ANALOGUE_MATCH_WIDTH)
         if self.derivatives:
             self.derivatives_in = small_mlp(DERIV_WIDTH)
+        self.graph_width = graph_width
+        if graph_width:
+            self.graph_in = small_mlp(graph_width)
+            nn.init.zeros_(self.graph_in[-1].weight)
+            nn.init.zeros_(self.graph_in[-1].bias)
+            self.graph_unknown = nn.Parameter(torch.zeros(WIDTH))
 
     def prior_inputs(self, priors: torch.Tensor) -> torch.Tensor:
         width = priors.shape[-1]
@@ -663,6 +672,10 @@ class Ranker(nn.Module):
             scalar = scalar + self.derivatives_in(
                 _optional_batch(batch, "derivatives", zeroed)
             )
+        if self.graph_width:
+            graph = self.graph_in(batch["graph"].float())
+            known = batch["graph_known"].unsqueeze(-1)
+            scalar = scalar + torch.where(known, graph, self.graph_unknown)
         if "priors" not in self.exclude and not self.decoupled_priors:
             prior = self.prior_in(self.prior_inputs(batch["priors"]))
             off = batch["drops"][:, PRIORS_FAMILY].view(-1, 1, 1)

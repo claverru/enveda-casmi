@@ -337,6 +337,13 @@ class Fit(BaseModel):
         "(build_crossencoder_caches.py wide-tokens): the 16 strongest peaks at each of "
         "20, 40 and 60 eV instead of predicted/'s 16 at 20 and 40 eV",
     )
+    graph_embedding: Path | None = Field(
+        default=None,
+        description="Directory of frozen GraphEncoder molecule vectors "
+        "(build_graph_embeddings.py: embeddings.npy, keys.parquet); each candidate's "
+        "vector enters its scalar token through a zero-initialised MLP, a learned vector "
+        "standing in for structures without one",
+    )
     energy_bands: bool = Field(
         default=False,
         description="Match the 20 eV predicted peaks against the condition's query peaks "
@@ -550,6 +557,7 @@ class Fit(BaseModel):
             self.wide_match,
             self.blind_instrument,
             self.wide_tokens,
+            graph_embedding=self.graph_embedding,
         )
         prior_width = (
             cache.prior_width if self.prior_width is None else self.prior_width
@@ -572,6 +580,7 @@ class Fit(BaseModel):
                 wide_match=self.wide_match,
                 blind_instrument=self.blind_instrument,
                 wide_tokens=self.wide_tokens,
+                graph_embedding=self.graph_embedding,
             )
             if extra.prior_width != cache.prior_width:
                 raise ValueError(
@@ -602,6 +611,7 @@ class Fit(BaseModel):
                 wide_match=self.wide_match,
                 blind_instrument=self.blind_instrument,
                 wide_tokens=self.wide_tokens,
+                graph_embedding=self.graph_embedding,
             )
             validate_prior_width(found.prior_width, prior_width, str(root))
             return found
@@ -838,6 +848,10 @@ class Fit(BaseModel):
             "wide_match": self.wide_match,
             "blind_instrument": self.blind_instrument,
             "wide_tokens": self.wide_tokens,
+            "graph_embedding": None
+            if self.graph_embedding is None
+            else str(self.graph_embedding.resolve()),
+            "graph_width": cache.graph_width,
             "e180_weight": self.e180_weight,
             "np_weight": self.np_weight,
             "decoupled_priors": self.decoupled_priors,

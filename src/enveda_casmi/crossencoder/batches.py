@@ -430,6 +430,12 @@ class ListBatches(Dataset):
         if "match" in cache.exclude:
             scalars[..., FINGERPRINT_RECIPROCAL] = 0.0
         listed = sids >= 0
+        graph = graph_known = None
+        if cache.graph_rows is not None:
+            graph_rows = np.where(listed, cache.graph_rows[np.maximum(sids, 0)], -1)
+            graph_known = graph_rows >= 0
+            graph = np.zeros((size, count, cache.graph_width), np.float16)
+            graph[graph_known] = cache.graph_table[graph_rows[graph_known]]
         flat = sids[listed]
         fingerprints = np.zeros((size, count, PACKED), np.uint8)
         fingerprints[listed] = cache.fingerprints[flat]
@@ -456,6 +462,9 @@ class ListBatches(Dataset):
         }
         if keep_priors:
             batch["priors"] = torch.from_numpy(priors)
+        if graph is not None:
+            batch["graph"] = torch.from_numpy(graph)
+            batch["graph_known"] = torch.from_numpy(graph_known)
         if library_match is not None:
             batch["library_match"] = torch.from_numpy(library_match)
         if analogue_match is not None:
