@@ -102,8 +102,10 @@ pessimistically everywhere.
 | One validation pass (2,048 lists, 2 workers) | 71 s, twice (real + swapped) |
 
 The step is GPU-bound: the loader runs ~3× ahead, and 8- or 16-list micro-batches gave the same 24 lists/s as 4 on
-narrow lists, so the batch layout stays. Eleven GraphEncoder `global_*` biases receive exactly zero gradient (the
-pretrained encoder's structure, not a wiring gap); every other parameter moves. `in_order=False` makes the arrival
+narrow lists, so the batch layout stays. Eleven GraphEncoder `global_*` biases receive exactly zero gradient: in the
+pretrained encoder the global path of layers 0-1 (and three `global_feed` first layers) gets no gradient even from
+the encoder's own molecule output (checked on CPU against `graph-encoder.pt` alone), so it is dead in the pretrained
+weights, not cut by the ranker; its weight matrices move only by weight decay. Every other parameter moves. `in_order=False` makes the arrival
 order of micro-batches non-deterministic across runs; sampling and list contents stay seeded.
 
 The evaluator ran end-to-end on the smoke weights (`profile-v2/eval-smoke.json`; no conclusions from smoke weights):
