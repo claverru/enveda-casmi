@@ -3,8 +3,8 @@
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
 `idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: v1 trained and read locally 2026-12-08
-([v1 results](#v1-results-2026-12-08)); v2 implemented, data-v4 built and profiled 2026-12-08, not trained
-([Launch](#launch)). Untested on the board: local reads only catch breakage, the board decides. Kaggle inference is out
+([v1 results](#v1-results-2026-12-08)); v2 trained and read locally 2026-12-08
+([v2 results](#v2-results-2026-12-08)). Untested on the board: local reads only catch breakage, the board decides. Kaggle inference is out
 of scope.
 
 ## Cleavage engine
@@ -169,6 +169,61 @@ take the next molecule with a different truth key.
   suites. Weights picked on bench-main with λ > 0, gains against the same family's λ 0 base, checked on the other
   three suites. Ties rank pessimistically everywhere. The report carries no pass/fail bar: local reads catch
   breakage, the board decides.
+
+## v2 results (2026-12-08)
+
+Run `outputs/training/cleavage-ranker-v2` (commit `74ac097`, data-v4, seed 0, launched 18:12 Spain time): constant
+phase validated every 2,000 steps, best `val/loss` 1.503 at step 14,000, early stop after step 18,000 (a mid-run user
+rule, "stop at 16,000 unless 2 of top-1, COCONUT top-1 and MRR recover to step 12,000", passed 2/3); cooldown 4,000
+steps from step 14,000 (15% of 14,000 rounded up to the 2,000-step validation interval); the cooldown won (1.410), so
+`cleavage-ranker.pt` is `cooldown-best.ckpt` (step 4,000 of the cooldown). Wall time 4 h 18 min.
+
+| Fold-0 validation (2,048 lists of 25, S98's top-24 rivals) | v2 constant best (14k) | v2 exported | v1 exported (bernoulli rivals) |
+|---|---|---|---|
+| val/loss ↓ | 1.503 | 1.410 | 1.438 |
+| top-1 ↑ (chance .04) | .523 | .575 | .536 |
+| COCONUT top-1 ↑ | .394 | .448 | .423 |
+| MRR@25 ↑ | .659 | .698 | .672 |
+| S98-wrong preference ↑ (402 lists) | .570 | .567 | — |
+| swapped top-1, COCONUT / other | .092 (.107 / .077) | .105 (.118 / .092) | .083 |
+| blind top-1, COCONUT / other | .084 (.104 / .063) | .094 (.119 / .068) | — |
+| fwd_bce ↓ / fwd_int ↓ / fwd_cos ↑ | .484 / .113 / .626 | .465 / .108 / .645 | — |
+
+At equal steps v2 trailed v1 by 3.3 top-1 points at 2,000 and led by 1.2 at 12,000 (v1's constant phase ended
+there). The swapped and blind controls rose through training (swapped .068 → .105, blind .053 → .094).
+
+**Evaluator** (`eval-v2.json`, groups in `eval-v2-groups.parquet`; same groups as v1):
+
+| Top-1 within the same-formula group ↑ | Molecules | Chance | v2 | v1 | S98 order | v2 swapped | v2 blind |
+|---|---|---|---|---|---|---|---|
+| bench-main | 370 | .062 | .330 | .246 | .773 | .108 | .062 |
+| Gate 4 | 143 | .060 | .364 | .189 | .720 | .119 | .084 |
+| fold-0 class 2 | 391 | .059 | .345 | — | .760 | .110 | .082 |
+| fold-0 class-3 derivative truths | 109 | .043 | .330 | — | .248 | .138 | .046 |
+
+| Suite | S98 wrong: groups, P(truth > S98's pick) ↑ | S98 right: groups, P(truth > S98's pick) ↑ |
+|---|---|---|
+| bench-main | 84, .310 | 286, .717 |
+| Gate 4 | 40, .425 | 103, .854 |
+| fold-0 class 2 | 94, .426 | 297, .653 |
+| fold-0 class-3 derivative truths | 82, .500 | 27, .963 |
+
+Fusion, S98 log-probability + λ × z-scored v2 logits, λ .15 picked on bench-main (so bench-main is in-sample), MRR@25:
+
+| Suite | S98 alone | S98 + v2 | Change | v1's change (its own pick, λ .25 centred) |
+|---|---|---|---|---|
+| bench-main | .757 | .759 | +.002 | −.002 |
+| Gate 4 | .789 | .800 | +.011 | +.000 |
+| fold-0 class 2 | .827 | .830 | +.004 | — |
+| fold-0 class-3 derivative truths | .436 | .450 | +.014 | — |
+
+- **Structure-only shortcut:** present in v2, unlike v1. Swapped spectra beat chance by 4.6-9.5 points on every
+  suite (v1: .2-.3), and blind beats chance by 2.3 points on Gate 4 and fold-0 class 2; with the molecule input also
+  removed, fold-0 class-3 is 10.4 points over chance. Part of v2's standalone gain is a structure prior, not peak
+  evidence.
+- **Against S98's mistakes:** where S98 ranks a rival first, v2 prefers the truth in 31-50% of groups, so it agrees
+  with S98's wrong pick more often than not except on class-3 derivative truths.
+- Local reads only: the fusion gains are small and need a board slot to count.
 
 ## v1 results (2026-12-08)
 
