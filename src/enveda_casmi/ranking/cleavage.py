@@ -18,6 +18,7 @@ SODIUM = 22.989218
 POTASSIUM = 38.963158
 CHLORIDE = 34.969402
 PEAKS = 64
+FRAGMENTS = 128
 PRECURSOR_GAP = 2.0
 PPM = 20.0
 MIN_TOLERANCE = 0.015
@@ -393,30 +394,34 @@ def list_physics(cleavages: list[Cleavage], matches: list[Match]) -> np.ndarray:
     return physics
 
 
-def lability_set(
-    cleavage: Cleavage, peaks: Peaks, found: Match, size: int, generator
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def fragment_hits(cleavage: Cleavage, peaks: Peaks) -> tuple[np.ndarray, np.ndarray]:
     total = len(cleavage.masses)
+    observed = np.zeros(total, np.float32)
     hits = np.zeros(total, bool)
-    targets = peaks.mzs[:, None] - np.nan_to_num(peaks.shifts)
-    width = tolerance(peaks.mzs)[:, None]
     known = ~np.isnan(peaks.shifts)
-    low = np.searchsorted(cleavage.ions, targets - width, "left")
-    high = np.searchsorted(cleavage.ions, targets + width, "right")
-    for start, stop in zip(low[known].tolist(), high[known].tolist(), strict=True):
-        hits[cleavage.ion_fragments[start:stop]] = True
-    strength = np.zeros(total, np.float32)
-    explained = found.fragments >= 0
-    np.maximum.at(strength, found.fragments[explained], peaks.scores[explained])
-    positives = np.flatnonzero(strength > 0)
-    positives = positives[np.argsort(-strength[positives], kind="stable")][: size // 2]
-    negatives = np.flatnonzero(~hits)
-    negatives = generator.permutation(negatives)[: size - len(positives)]
-    chosen = np.concatenate([positives, negatives])
-    target = np.r_[np.ones(len(positives)), np.zeros(len(negatives))].astype(np.float32)
-    weight = np.zeros(len(chosen), np.float32)
-    if len(positives):
-        weight[: len(positives)] = 0.5 * strength[positives] / strength[positives].sum()
-    if len(negatives):
-        weight[len(positives) :] = 0.5 / len(negatives)
-    return chosen, target, weight
+    targets = np.where(known, peaks.mzs[:, None] - np.nan_to_num(peaks.shifts), -1e9)
+    width = tolerance(peaks.mzs)[:, None]
+    low = np.searchsorted(cleavage.ions, targets - width, "left").ravel()
+    high = np.searchsorted(cleavage.ions, targets + width, "right").ravel()
+    sizes = high - low
+    count = int(sizes.sum())
+    if count:
+        cells = np.repeat(np.arange(sizes.size), sizes)
+        offsets = np.arange(count) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+        fragments = cleavage.ion_fragments[np.repeat(low, sizes) + offsets]
+        hits[fragments] = True
+        np.maximum.at(observed, fragments, peaks.scores[cells // 2])
+    return hits, observed
+
+
+def precursor_survival(
+    mzs: np.ndarray, intensities: np.ndarray, precursors: np.ndarray
+) -> np.ndarray:
+    base = np.maximum(intensities.max(axis=1), 1e-12)
+    near = (mzs > 0) & (
+        np.abs(mzs - precursors[:, None]) <= tolerance(precursors)[:, None]
+    )
+    surviving = np.where(near, intensities, 0.0).max(axis=1) / base
+    return np.array(
+        [surviving.mean(), surviving.max(), np.log1p(len(precursors))], np.float32
+    )

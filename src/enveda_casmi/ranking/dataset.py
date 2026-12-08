@@ -25,16 +25,18 @@ from enveda_casmi.data.dataset import CompactGraphs
 from enveda_casmi.data.isomer_pretraining import ELEMENT_BITS, FormulaIndex
 from enveda_casmi.data.spectra import clean_peaks, spectrum_features
 from enveda_casmi.ranking.cleavage import (
+    FRAGMENTS,
     GRAPH_SCALARS,
     PEAKS,
     PHYSICS,
     Cleavage,
     cleavage_of,
     cut_endpoints,
+    fragment_hits,
     fragment_scalars,
-    lability_set,
     list_physics,
     match,
+    precursor_survival,
     query_peaks,
     smiles_graph,
 )
@@ -42,8 +44,12 @@ from enveda_casmi.ranking.cleavage import (
 RDLogger.DisableLog("rdApp.*")
 
 RUNS = Path("outputs/experiments/one-model-ranker")
-TRAIN_ROOTS = tuple(RUNS / f"fold{fold}-definitive/holdout" for fold in range(1, 5))
+TRAIN_FOLDS = (1, 2, 3, 4)
+VALIDATION_FOLD = 0
+TRAIN_ROOTS = tuple(RUNS / f"fold{fold}-definitive/holdout" for fold in TRAIN_FOLDS)
 VALIDATION_ROOT = RUNS / "fold0-definitive-v2/holdout"
+S98_OOF = Path("outputs/experiments/cleavage-ranker/s98-oof")
+INNER_FOLDS = 5
 PACK = Path("packs/definitive")
 BENCHES = (
     Path("outputs/experiments/team-merge/bench-main/metadata.parquet"),
@@ -55,34 +61,30 @@ STORE_COCONUT = Path("data/prepared/retrieval-v1-62af54aa18f0/pool/coconut.npy")
 SPECTRA = SpectraConfig(
     max_peaks=100, precursor_margin=2.0, min_peaks=1, max_precursor_error_ppm=20.0
 )
-CLASS_ORDER = (2, 1, 3)
 KEY_LENGTH = 14
 E180 = "enveda-180"
-E180_WEIGHT = 0.2
+E180_WEIGHT = 0.4
 COCONUT_WEIGHT = 2.0
 RIVALS = 107
 LIST_SIZE = 25
 DECOYS = LIST_SIZE - 1
 MIN_DECOYS = 5
 TOP_RIVALS = 25
-HARD_BUCKET = 8
-DOCUMENTED_BUCKET = 8
-DERIVATIVE_BUCKET = 4
-DIVERSE_BUCKET = 4
-DIVERSE_FROM = 39
-DIVERSE_TANIMOTO = 0.4
-FALLBACK_FROM = 25
+DERIVATIVE_BUCKET = 6
 TOPUPS = 16
 DERIVATIVE_SEEDS = 2
+DERIVATIVE_PER_SEED = 3
 DERIVATIVE_TRIES = 12
-SINGLE_SHARE = 0.3
+NO_RANK = 10_000
+SIMILARITY_ITEMS = 2_000
+SINGLE_SHARE = 0.55
 MAX_SPECTRA = 8
 ENERGY_DROPOUT = 0.3
 JITTER = 0.1
 SHORT_SHARE = 0.15
 SHORT_RANGE = (6, 24)
 VALIDATION_PER_KIND = 1024
-LABILITY = 64
+MODES = ("real", "swapped", "blind")
 CACHE_ENTRIES = 8_000
 WIDE_FROM = 64
 NARROW_BATCH = 4
@@ -119,36 +121,56 @@ def fold_keys(root: Path) -> set[str]:
     return set(frame.select(short_keys(pl.col("metric_key"))).to_series().to_list())
 
 
-def candidate_lists(root: Path) -> pl.LazyFrame:
-    parts = [
-        pl.scan_parquet(root / PACK / f"candidates-class{kind}.parquet")
-        .select("molecule", "sid", "truth", "novo", "bernoulli")
-        .with_columns(preference=pl.lit(place, pl.Int8))
-        for place, kind in enumerate(CLASS_ORDER)
-    ]
-    frame = pl.concat(parts)
-    chosen = (
-        frame.filter(pl.col("truth"))
-        .group_by("molecule")
-        .agg(pl.col("preference").min())
+def s98_lists(fold: int) -> pl.LazyFrame:
+    scores = pl.concat(
+        [
+            pl.scan_parquet(S98_OOF / f"f{fold}-i{inner}.parquet")
+            for inner in range(INNER_FOLDS)
+        ]
+    ).with_columns(
+        s98_rank=pl.col("score")
+        .rank("ordinal", descending=True)
+        .over("molecule")
+        .cast(pl.Int32)
     )
-    return frame.join(chosen, on=["molecule", "preference"])
+    return scores.rename({"score": "s98_score"})
 
 
-def fold_lists(root: Path, excluded: set[str]) -> tuple[pl.DataFrame, pl.DataFrame]:
+def fold_lists(
+    root: Path, fold: int, excluded: set[str]
+) -> tuple[pl.DataFrame, pl.DataFrame]:
     structures = pl.scan_parquet(root / "structures.parquet").select(
         "sid",
         key=short_keys(pl.col("key")),
         smiles="smiles",
         formula="formula",
-        documented=(pl.col("coconut") > 0) | (pl.col("labelled") > 0),
     )
-    frame = candidate_lists(root).join(structures, on="sid")
-    truths = frame.filter(pl.col("truth")).select(
-        "molecule",
-        truth_key="key",
-        truth_smiles="smiles",
-        truth_formula="formula",
+    scores = s98_lists(fold).collect()
+    novo = pl.concat(
+        [
+            pl.read_parquet(
+                root / PACK / f"candidates-class{world + 1}.parquet",
+                columns=["molecule", "sid", "novo"],
+            ).with_columns(world=pl.lit(world, pl.Int8))
+            for world in range(3)
+        ]
+    )
+    frame = scores.join(novo, on=["molecule", "world", "sid"], how="left")
+    assert frame.height == scores.height, "candidate join fanned out"
+    assert frame["novo"].null_count() == 0, "scored rows missing from the pack"
+    frame = frame.lazy().join(structures, on="sid")
+    truths = (
+        frame.filter(pl.col("truth"))
+        .sort("s98_rank")
+        .unique("molecule", keep="first")
+        .select(
+            "molecule",
+            truth_key="key",
+            truth_smiles="smiles",
+            truth_formula="formula",
+            truth_rank="s98_rank",
+            truth_score="s98_score",
+        )
     )
     blocked = pl.Series(sorted(excluded), dtype=pl.String)
     rivals = (
@@ -160,11 +182,11 @@ def fold_lists(root: Path, excluded: set[str]) -> tuple[pl.DataFrame, pl.DataFra
             & (pl.col("key") != pl.col("truth_key"))
             & ~pl.col("key").is_in(blocked)
         )
-        .sort(["molecule", "bernoulli"], descending=[False, True])
+        .sort(["molecule", "s98_rank"])
         .unique(["molecule", "key"], keep="first", maintain_order=True)
         .with_columns(rank=pl.int_range(pl.len()).over("molecule"))
         .filter(pl.col("rank") < RIVALS)
-        .select("molecule", "rank", "key", "smiles", "documented")
+        .select("molecule", "rank", "key", "smiles", "s98_rank", "s98_score")
         .collect()
     )
     return truths.collect(), rivals
@@ -288,28 +310,25 @@ def flat_lists(values: list[list[int]]) -> tuple[np.ndarray, np.ndarray]:
 class StructureTable:
     keys: dict[str, int]
     smiles: list[str]
-    documented: list[bool]
 
-    def add(self, key: str, smiles: str, documented: bool) -> int:
+    def add(self, key: str, smiles: str) -> int:
         found = self.keys.get(key)
         if found is None:
             found = len(self.smiles)
             self.keys[key] = found
             self.smiles.append(smiles)
-            self.documented.append(documented)
-        elif documented:
-            self.documented[found] = True
         return found
 
 
 def fold_items(
     root: Path,
+    fold: int,
     source: int,
     output: Path,
     excluded: set[str],
     table: StructureTable,
 ) -> pl.DataFrame:
-    truths, rivals = fold_lists(root, excluded)
+    truths, rivals = fold_lists(root, fold, excluded)
     molecules = (
         pl.read_parquet(
             root / "molecules.parquet",
@@ -330,25 +349,26 @@ def fold_items(
         )
     )
     grouped = rivals.group_by("molecule", maintain_order=True).agg(
-        "key", "smiles", "documented"
+        "key", "smiles", "s98_rank", "s98_score"
     )
-    lists: dict[int, list[int]] = {}
-    for molecule, keys, smiles, documented in grouped.iter_rows():
-        lists[molecule] = [
-            table.add(key, item, flag)
-            for key, item, flag in zip(keys, smiles, documented, strict=True)
-        ]
+    lists: dict[int, tuple[list[int], list[int], list[float]]] = {}
+    for molecule, keys, smiles, ranks, scores in grouped.iter_rows():
+        lists[molecule] = (
+            [table.add(key, item) for key, item in zip(keys, smiles, strict=True)],
+            ranks,
+            scores,
+        )
     truth_ids = [
-        table.add(key, item, False)
+        table.add(key, item)
         for key, item in zip(items["truth_key"], items["truth_smiles"], strict=True)
     ]
     atoms, heavy, hydrogens = truth_atoms([table.smiles[i] for i in truth_ids])
+    found = [lists.get(m, ([], [], [])) for m in items["molecule"].to_list()]
     return items.with_columns(
         truth=pl.Series(truth_ids, dtype=pl.Int32),
-        rivals=pl.Series(
-            [lists.get(m, []) for m in items["molecule"].to_list()],
-            dtype=pl.List(pl.Int32),
-        ),
+        rivals=pl.Series([f[0] for f in found], dtype=pl.List(pl.Int32)),
+        rival_ranks=pl.Series([f[1] for f in found], dtype=pl.List(pl.Int32)),
+        rival_scores=pl.Series([f[2] for f in found], dtype=pl.List(pl.Float32)),
         atoms=pl.Series(atoms),
         heavy=pl.Series(heavy),
         hydrogens=pl.Series(hydrogens),
@@ -386,14 +406,7 @@ def validation_pick(items: pl.DataFrame, bench: set[str]) -> pl.DataFrame:
 def add_topups(
     items: pl.DataFrame, table: StructureTable, blocked: set[str], topups
 ) -> pl.DataFrame:
-    documented = np.array(table.documented)
-    needs = [
-        int(documented[np.array(rivals, np.int64)].sum()) < DOCUMENTED_BUCKET
-        if len(rivals)
-        else True
-        for rivals in items["rivals"].to_list()
-    ]
-    rows = np.flatnonzero(needs)
+    rows = np.flatnonzero((items["rivals"].list.len() < DECOYS).to_numpy())
     members = topups(
         items["heavy"].to_numpy()[rows], items["hydrogens"].to_numpy()[rows]
     )
@@ -405,7 +418,7 @@ def add_topups(
         for key, smiles in found:
             if key in blocked:
                 continue
-            ident = table.add(key, smiles, True)
+            ident = table.add(key, smiles)
             if ident not in own:
                 extra[row].append(ident)
                 own.add(ident)
@@ -422,6 +435,37 @@ def overlap_report(train_keys: set[str], held: dict[str, set[str]]) -> dict:
     }
 
 
+def rival_similarity(directory: Path) -> dict:
+    items = pl.read_parquet(directory / ITEMS, columns=["split", "truth", "rivals"])
+    items = items.filter(pl.col("split") == "train").sample(
+        min(SIMILARITY_ITEMS, items.height), seed=0
+    )
+    smiles = TextColumn(
+        pl.read_parquet(directory / STRUCTURES, columns=["smiles"])["smiles"]
+    )
+
+    def fingerprint(ident: int):
+        molecule = Chem.MolFromSmiles(smiles[ident])
+        return None if molecule is None else FINGERPRINT.GetFingerprint(molecule)
+
+    highest, average = [], []
+    for truth, rivals in items.select("truth", "rivals").iter_rows():
+        reference = fingerprint(truth)
+        others = [fingerprint(r) for r in rivals[:DECOYS]]
+        others = [o for o in others if o is not None]
+        if reference is None or not others:
+            continue
+        values = DataStructs.BulkTanimotoSimilarity(reference, others)
+        highest.append(max(values))
+        average.append(float(np.mean(values)))
+    return {
+        "items": len(highest),
+        "rivals": DECOYS,
+        "median_max_tanimoto": float(np.median(highest)),
+        "median_mean_tanimoto": float(np.median(average)),
+    }
+
+
 def prepare(output: Path, device: torch.device) -> None:
     from enveda_casmi.data.isomer_pretraining import formula_index
 
@@ -429,13 +473,18 @@ def prepare(output: Path, device: torch.device) -> None:
     bench = bench_keys()
     held_fold = fold_keys(VALIDATION_ROOT)
     excluded = bench | held_fold
-    table = StructureTable({}, [], [])
+    table = StructureTable({}, [])
     parts = [
-        fold_items(root, source, output, excluded, table)
-        for source, root in enumerate(tqdm(TRAIN_ROOTS, desc="folds"))
+        fold_items(root, fold, source, output, excluded, table)
+        for source, (fold, root) in enumerate(
+            tqdm(list(zip(TRAIN_FOLDS, TRAIN_ROOTS, strict=True)), desc="folds")
+        )
     ]
     validation = validation_pick(
-        fold_items(VALIDATION_ROOT, len(TRAIN_ROOTS), output, bench, table), bench
+        fold_items(
+            VALIDATION_ROOT, VALIDATION_FOLD, len(TRAIN_ROOTS), output, bench, table
+        ),
+        bench,
     )
     items = pl.concat(
         [
@@ -480,13 +529,13 @@ def prepare(output: Path, device: torch.device) -> None:
     items.drop("truth_smiles", "truth_key", "truth_formula").write_parquet(
         output / ITEMS
     )
-    pl.DataFrame(
-        {
-            "key": list(table.keys),
-            "smiles": table.smiles,
-            "documented": table.documented,
-        }
-    ).write_parquet(output / STRUCTURES)
+    pl.DataFrame({"key": list(table.keys), "smiles": table.smiles}).write_parquet(
+        output / STRUCTURES
+    )
+    checked = items.filter(pl.col("split") == "validation")
+    wrong = checked.select(
+        pl.col("rival_ranks").list.slice(0, DECOYS).list.min() < pl.col("truth_rank")
+    ).to_series()
     (output / MANIFEST).write_text(
         json.dumps(
             {
@@ -497,6 +546,9 @@ def prepare(output: Path, device: torch.device) -> None:
                 "overlap_before_exclusion": overlap_report(raw, bench_sets),
                 "overlap": overlap_report(train_keys, bench_sets),
                 "roots": [str(root) for root in (*TRAIN_ROOTS, VALIDATION_ROOT)],
+                "s98_oof": str(S98_OOF),
+                "validation_s98_wrong": float(wrong.mean()),
+                "rival_similarity": rival_similarity(output),
             },
             indent=2,
         )
@@ -600,7 +652,6 @@ class Structures:
         frame = pl.read_parquet(directory / STRUCTURES)
         self.smiles = TextColumn(frame["smiles"])
         self.keys = TextColumn(frame["key"])
-        self.documented = frame["documented"].to_numpy()
 
 
 class Lists(Dataset):
@@ -610,8 +661,9 @@ class Lists(Dataset):
         split: str,
         structures: Structures,
         derivative_decoys: bool = True,
-        swapped: bool = False,
+        mode: str = "real",
     ):
+        assert mode in MODES, mode
         self.directory = directory
         frame = pl.read_parquet(directory / ITEMS).filter(pl.col("split") == split)
         self.items = frame.select(
@@ -620,18 +672,19 @@ class Lists(Dataset):
             "coconut",
             "weight",
             "truth",
+            "truth_rank",
             "atoms",
             "spectra_start",
             "spectra_count",
         ).to_dict(as_series=False)
         self.rival_offsets, self.rival_values = flat_lists(frame["rivals"].to_list())
+        _, self.rival_ranks = flat_lists(frame["rival_ranks"].to_list())
         self.topup_offsets, self.topup_values = flat_lists(frame["topups"].to_list())
         self.smiles = structures.smiles
         self.keys = structures.keys
-        self.documented = structures.documented
         self.training = split == "train"
         self.derivative_decoys = derivative_decoys and self.training
-        self.swapped = swapped
+        self.mode = mode
         self.blocked: set[str] = (
             bench_keys() | fold_keys(VALIDATION_ROOT)
             if self.derivative_decoys
@@ -639,7 +692,6 @@ class Lists(Dataset):
         )
         self.spectra: dict[int, dict[str, np.ndarray]] = {}
         self.cache: OrderedDict = OrderedDict()
-        self.fingerprints: OrderedDict = OrderedDict()
         self.pairs = None
 
     def __len__(self) -> int:
@@ -669,20 +721,22 @@ class Lists(Dataset):
             self.cache.popitem(last=False)
         return found
 
-    def fingerprint(self, ident: int):
-        if ident not in self.fingerprints:
-            molecule = Chem.MolFromSmiles(self.smiles[ident])
-            self.fingerprints[ident] = (
-                None if molecule is None else FINGERPRINT.GetFingerprint(molecule)
-            )
-            if len(self.fingerprints) > CACHE_ENTRIES:
-                self.fingerprints.popitem(last=False)
-        return self.fingerprints[ident]
-
     def rivals(self, index: int) -> np.ndarray:
         return self.rival_values[
             self.rival_offsets[index] : self.rival_offsets[index + 1]
         ]
+
+    def ranks(self, index: int) -> dict[int, int]:
+        span = slice(self.rival_offsets[index], self.rival_offsets[index + 1])
+        found = dict(
+            zip(
+                self.rival_values[span].tolist(),
+                self.rival_ranks[span].tolist(),
+                strict=True,
+            )
+        )
+        found[self.items["truth"][index]] = self.items["truth_rank"][index]
+        return found
 
     def topups(self, index: int) -> np.ndarray:
         return self.topup_values[
@@ -741,10 +795,10 @@ class Lists(Dataset):
         chosen: list[int | str] = []
         taken: set[int] = {truth}
 
-        def take(pool, count: int) -> int:
+        def take(pool, count: int, limit: int = target) -> int:
             added = 0
             for ident in pool:
-                if len(chosen) >= target or added >= count:
+                if len(chosen) >= limit or added >= count:
                     break
                 ident = int(ident)
                 if ident in taken or self.cleavage(ident) is None:
@@ -757,41 +811,20 @@ class Lists(Dataset):
         derived, seeds = [], []
         if self.derivative_decoys and len(rivals):
             derived, seeds = self.derivatives(index, generator)
-        hard = take(seeds, len(seeds))
-        take(generator.permutation(rivals[:TOP_RIVALS]), HARD_BUCKET - hard)
-        documented = rivals[self.documented[rivals]]
-        found = take(
-            [*generator.permutation(documented), *generator.permutation(topups)],
-            DOCUMENTED_BUCKET,
-        )
-        take(generator.permutation(rivals[FALLBACK_FROM:]), DOCUMENTED_BUCKET - found)
-        if len(derived) <= target - len(chosen):
-            chosen.extend(derived)
-        pool = [
-            int(i)
-            for i in generator.permutation(
-                np.concatenate([rivals[DIVERSE_FROM:], topups])
-            )
-            if int(i) not in taken
-        ]
-        take(self.dissimilar(truth, pool, DIVERSE_BUCKET), DIVERSE_BUCKET)
-        for pool in (generator.permutation(rivals[FALLBACK_FROM:]), rivals, topups):
+            if len(derived) + len(seeds) > target:
+                derived, seeds = [], []
+        room = target - len(derived)
+        take(seeds, len(seeds), room)
+        for pool in (
+            generator.permutation(rivals[:TOP_RIVALS]),
+            generator.permutation(rivals[TOP_RIVALS:]),
+            topups,
+        ):
+            take(pool, room, room)
+        chosen.extend(derived)
+        for pool in (rivals, topups):
             take(pool, target)
         return chosen
-
-    def dissimilar(self, truth: int, pool: list[int], count: int) -> list[int]:
-        reference = self.fingerprint(truth)
-        found = []
-        for ident in pool:
-            if reference is None or len(found) >= count:
-                break
-            other = self.fingerprint(ident)
-            if (
-                other is not None
-                and DataStructs.TanimotoSimilarity(reference, other) < DIVERSE_TANIMOTO
-            ):
-                found.append(ident)
-        return found
 
     def derivatives(self, index: int, generator) -> tuple[list[str], list[int]]:
         if self.pairs is None:
@@ -809,7 +842,7 @@ class Lists(Dataset):
                 signature,
                 self.blocked,
                 seen,
-                2,
+                DERIVATIVE_PER_SEED,
                 generator,
             )
             for seed in [truth, *rivals]
@@ -838,17 +871,48 @@ class Lists(Dataset):
         order = shuffler.permutation(len(candidates))
         candidates = [candidates[i] for i in order]
         label = int(np.flatnonzero(order == 0)[0])
-        source = (index + 1) % len(self) if self.swapped else index
+        known = self.ranks(index)
+        s98_ranks = np.array(
+            [
+                known.get(c, NO_RANK) if isinstance(c, int) else NO_RANK
+                for c in candidates
+            ],
+            np.int32,
+        )
+        source = (index + 1) % len(self) if self.mode == "swapped" else index
         spectra = self.spectra_of(source, generator)
+        if self.mode == "blind":
+            empty = np.zeros((len(spectra["precursors"]), 1), np.float32)
+            spectra = spectra | {"mzs": empty, "intensities": empty}
         cleavages = [self.cleavage(c) for c in candidates]
         return assemble(
-            cleavages, spectra, label, bool(self.items["coconut"][index]), generator
+            cleavages, spectra, label, bool(self.items["coconut"][index]), s98_ranks
         )
 
 
+def candidate_fragments(cleavage: Cleavage, peaks) -> dict[str, np.ndarray]:
+    count = min(FRAGMENTS, len(cleavage.masses))
+    chosen = np.arange(count)
+    hits, observed = fragment_hits(cleavage, peaks)
+    return {
+        "members": cleavage.members[:count],
+        "ends": cut_endpoints(cleavage, chosen),
+        "scalars": fragment_scalars(cleavage, chosen),
+        "hit": hits[:count],
+        "observed": observed[:count],
+    }
+
+
 def assemble(
-    cleavages: list[Cleavage], spectra: dict, label: int, coconut: bool, generator
+    cleavages: list[Cleavage],
+    spectra: dict,
+    label: int,
+    coconut: bool,
+    s98_ranks: np.ndarray,
 ) -> dict:
+    survival = precursor_survival(
+        spectra["mzs"], spectra["intensities"], spectra["precursors"]
+    )
     peaks = query_peaks(
         spectra["mzs"],
         spectra["intensities"],
@@ -866,6 +930,12 @@ def assemble(
     ends = np.full((count, PEAKS, 2, 2), -1, np.int16)
     scalars = np.zeros((count, PEAKS, GRAPH_SCALARS), np.float32)
     explained = np.zeros((count, PEAKS), bool)
+    frag_members = np.zeros((count, FRAGMENTS, size), bool)
+    frag_ends = np.full((count, FRAGMENTS, 2, 2), -1, np.int16)
+    frag_scalars = np.zeros((count, FRAGMENTS, GRAPH_SCALARS), np.float32)
+    frag_valid = np.zeros((count, FRAGMENTS), bool)
+    frag_hit = np.zeros((count, FRAGMENTS), bool)
+    frag_obs = np.zeros((count, FRAGMENTS), np.float32)
     for slot, (cleavage, hit) in enumerate(zip(cleavages, matches, strict=True)):
         graph = cleavage.graph
         atoms[slot] = graph.atoms
@@ -877,22 +947,16 @@ def assemble(
         ends[slot, :found] = cut_endpoints(cleavage, hit.fragments)
         scalars[slot, :found] = fragment_scalars(cleavage, hit.fragments)
         explained[slot, :found] = hit.explained
+        fragments = candidate_fragments(cleavage, peaks)
+        listed = len(fragments["hit"])
+        frag_members[slot, :listed] = fragments["members"]
+        frag_ends[slot, :listed] = fragments["ends"]
+        frag_scalars[slot, :listed] = fragments["scalars"]
+        frag_valid[slot, :listed] = True
+        frag_hit[slot, :listed] = fragments["hit"]
+        frag_obs[slot, :listed] = fragments["observed"]
     padded = np.zeros((count, PEAKS, PHYSICS), np.float32)
     padded[:, :found] = physics
-    truth_cleavage = cleavages[label]
-    chosen, target, weight = lability_set(
-        truth_cleavage, peaks, matches[label], LABILITY, generator
-    )
-    lab_members = np.zeros((LABILITY, size), bool)
-    lab_members[: len(chosen)] = truth_cleavage.members[chosen]
-    lab_ends = np.full((LABILITY, 2, 2), -1, np.int16)
-    lab_ends[: len(chosen)] = cut_endpoints(truth_cleavage, chosen)
-    lab_scalars = np.zeros((LABILITY, GRAPH_SCALARS), np.float32)
-    lab_scalars[: len(chosen)] = fragment_scalars(truth_cleavage, chosen)
-    lab_target = np.zeros(LABILITY, np.float32)
-    lab_target[: len(chosen)] = target
-    lab_weight = np.zeros(LABILITY, np.float32)
-    lab_weight[: len(chosen)] = weight
     peak_spectrum = np.zeros(PEAKS, np.int64)
     peak_position = np.zeros(PEAKS, np.int64)
     peak_score = np.zeros(PEAKS, np.float32)
@@ -901,6 +965,7 @@ def assemble(
     peak_score[:found] = peaks.scores
     return {
         "spectra": spectra,
+        "survival": survival,
         "peak_spectrum": peak_spectrum,
         "peak_position": peak_position,
         "peak_score": peak_score,
@@ -913,14 +978,30 @@ def assemble(
         "physics": padded,
         "scalars": scalars,
         "explained": explained,
-        "lab_members": lab_members,
-        "lab_ends": lab_ends,
-        "lab_scalars": lab_scalars,
-        "lab_target": lab_target,
-        "lab_weight": lab_weight,
+        "frag_members": frag_members,
+        "frag_ends": frag_ends,
+        "frag_scalars": frag_scalars,
+        "frag_valid": frag_valid,
+        "frag_hit": frag_hit,
+        "frag_obs": frag_obs,
+        "s98_rank": s98_ranks,
         "label": label,
         "coconut": coconut,
     }
+
+
+CANDIDATE_FIELDS = {
+    "members": (bool, False),
+    "ends": (np.int16, -1),
+    "physics": (np.float32, 0),
+    "scalars": (np.float32, 0),
+    "explained": (bool, False),
+    "frag_ends": (np.int16, -1),
+    "frag_scalars": (np.float32, 0),
+    "frag_valid": (bool, False),
+    "frag_hit": (bool, False),
+    "frag_obs": (np.float32, 0),
+}
 
 
 def collate(items: list[dict]) -> dict:
@@ -945,6 +1026,7 @@ def collate(items: list[dict]) -> dict:
         "adducts": torch.from_numpy(spectra["adducts"].astype(np.int64)),
         "peak_tokens": int((mzs > 0).sum()) + int((spectra["precursors"] > 0).sum()),
         "owners": torch.from_numpy(np.repeat(np.arange(batch), counts)),
+        "survival": torch.from_numpy(np.stack([item["survival"] for item in items])),
     }
     peak_valid = np.zeros((batch, PEAKS), bool)
     for slot, item in enumerate(items):
@@ -963,47 +1045,39 @@ def collate(items: list[dict]) -> dict:
     )
     shape = (batch, LIST_SIZE)
     candidate_valid = np.zeros(shape, bool)
+    s98_rank = np.full(shape, NO_RANK, np.int32)
     atoms = np.zeros((*shape, size), np.int64)
     hydrogens = np.zeros((*shape, size), np.int64)
     atom_mask = np.zeros((*shape, size), bool)
     bonds = np.zeros((*shape, size, size), np.int8)
-    members = np.zeros((*shape, PEAKS, size), bool)
-    ends = np.full((*shape, PEAKS, 2, 2), -1, np.int64)
-    physics = np.zeros((*shape, PEAKS, PHYSICS), np.float32)
-    scalars = np.zeros((*shape, PEAKS, GRAPH_SCALARS), np.float32)
-    explained = np.zeros((*shape, PEAKS), bool)
-    lab_members = np.zeros((batch, LABILITY, size), bool)
+    frag_members = np.zeros((*shape, FRAGMENTS, size), bool)
+    fields = {
+        name: np.full((*shape, *items[0][name].shape[1:]), fill, dtype)
+        for name, (dtype, fill) in CANDIDATE_FIELDS.items()
+    }
+    fields["members"] = np.zeros((*shape, PEAKS, size), bool)
     for slot, item in enumerate(items):
         count, atoms_here = item["atoms"].shape
         candidate_valid[slot, :count] = True
+        s98_rank[slot, :count] = item["s98_rank"]
         atoms[slot, :count, :atoms_here] = item["atoms"]
         hydrogens[slot, :count, :atoms_here] = item["hydrogens"]
         atom_mask[slot, :count, :atoms_here] = True
         bonds[slot, :count, :atoms_here, :atoms_here] = item["bonds"]
-        members[slot, :count, :, :atoms_here] = item["members"]
-        ends[slot, :count] = item["ends"]
-        physics[slot, :count] = item["physics"]
-        scalars[slot, :count] = item["scalars"]
-        explained[slot, :count] = item["explained"]
-        lab_members[slot, :, :atoms_here] = item["lab_members"]
+        frag_members[slot, :count, :, :atoms_here] = item["frag_members"]
+        fields["members"][slot, :count, :, :atoms_here] = item["members"]
+        for name in CANDIDATE_FIELDS:
+            if name != "members":
+                fields[name][slot, :count] = item[name]
+    out |= {name: torch.from_numpy(value) for name, value in fields.items()}
     out |= {
         "candidate_valid": torch.from_numpy(candidate_valid),
+        "s98_rank": torch.from_numpy(s98_rank),
         "atoms": torch.from_numpy(atoms),
         "hydrogens": torch.from_numpy(hydrogens),
         "atom_mask": torch.from_numpy(atom_mask),
         "bonds": torch.from_numpy(bonds),
-        "members": torch.from_numpy(members),
-        "ends": torch.from_numpy(ends),
-        "physics": torch.from_numpy(physics),
-        "scalars": torch.from_numpy(scalars),
-        "explained": torch.from_numpy(explained),
-        "lab_members": torch.from_numpy(lab_members),
-        "lab_ends": torch.from_numpy(
-            np.stack([i["lab_ends"] for i in items]).astype(np.int64)
-        ),
-        "lab_scalars": torch.from_numpy(np.stack([i["lab_scalars"] for i in items])),
-        "lab_target": torch.from_numpy(np.stack([i["lab_target"] for i in items])),
-        "lab_weight": torch.from_numpy(np.stack([i["lab_weight"] for i in items])),
+        "frag_members": torch.from_numpy(frag_members),
         "label": torch.tensor([i["label"] for i in items]),
         "coconut": torch.tensor([i["coconut"] for i in items]),
     }

@@ -15,8 +15,12 @@ from enveda_casmi.data.spectra import clean_peaks, spectrum_features
 from enveda_casmi.evaluation.metrics import MAX_GUESSES, parse_guesses, reciprocal_rank
 from enveda_casmi.ranking.cleavage import cleavage_of
 from enveda_casmi.ranking.dataset import (
+    KEY_LENGTH,
+    LIST_SIZE,
     MAX_SPECTRA,
+    NO_RANK,
     SPECTRA,
+    VALIDATION_ROOT,
     assemble,
     collate,
     heavy_signature,
@@ -30,6 +34,13 @@ BENCHES = {
     "main": (TEAM / "bench-main", TEAM / "s98-bench-main"),
     "ead": (TEAM / "bench-ead-confirm", TEAM / "s98-bench-ead"),
 }
+FOLD0_READ = Path(
+    "outputs/experiments/one-model-ranker/reads/angle-b/s94-fp055.parquet"
+)
+FOLD0_SUITES = {
+    "fold0_class2": (1, False, "zero_lib_class2"),
+    "fold0_class3_deriv": (2, True, "zero_lib_class3"),
+}
 UNITS = 5
 BASELINES = {
     "iceberg_hybrid": ("iceberg_scores_{}.parquet", "hybrid_spec_ent"),
@@ -41,6 +52,7 @@ LISTS_PER_BATCH = 8
 SWAP_FLAG = 0.08
 GO_TOP1 = {"main": 0.30, "ead": 0.28}
 ICEBERG_WEIGHTS = (0.0, 0.25, 0.5, 1.0, 2.0)
+SCALINGS = ("centred", "zscore")
 SLICES = (
     "all",
     "true_zero_leak",
@@ -51,8 +63,15 @@ SLICES = (
 )
 
 
-def bench_spectra(test: Path) -> dict[str, dict[str, np.ndarray]]:
-    frame = spectrum_features(pl.read_parquet(test))
+def bench_spectra(
+    test: Path, molecules: list[str] | None = None
+) -> dict[str, dict[str, np.ndarray]]:
+    frame = pl.scan_parquet(test)
+    if molecules is not None:
+        frame = frame.filter(pl.col("molecule_id").cast(pl.String).is_in(molecules))
+    frame = spectrum_features(
+        frame.collect().with_columns(pl.col("molecule_id").cast(pl.String))
+    )
     mzs, intensities, counts = clean_peaks(frame, SPECTRA)
     arrays = {
         "mzs": mzs,
@@ -127,6 +146,14 @@ def centred(values: np.ndarray) -> np.ndarray:
     return np.where(finite, values - values[finite].mean(), 0.0)
 
 
+def scaled(values: np.ndarray, scaling: str) -> np.ndarray:
+    found = centred(values)
+    if scaling == "centred":
+        return found
+    spread = found.std()
+    return found / spread if spread > 0 else np.zeros(len(found))
+
+
 def slice_masks(frame: pl.DataFrame) -> dict[str, pl.Expr]:
     return {
         "all": pl.lit(True),
@@ -140,12 +167,16 @@ def slice_masks(frame: pl.DataFrame) -> dict[str, pl.Expr]:
 
 class EvalCleavageRanker(CLISettings):
     model_config = describe(
-        "Score S98's bench top-25 lists (bench-main, Gate 4) with a cleavage ranker "
-        "inside every same-formula group: top-1 and MRR@25 against S98's order and the "
+        "Score S98's bench top-25 lists (bench-main, Gate 4) and S94's fold-0 "
+        "out-of-fold top-25 lists (class 2 without derivatives, class 3 with a "
+        "derivative truth) with a cleavage ranker inside every same-formula group: "
+        "top-1 and MRR@25 against S98's order and the "
         "ICEBERG, GS-EGNN and MetFrag-lite scores; swapped, spectrum-blind and "
         "blind-without-molecule-embedding top-1 against chance; fusions of S98 (-alpha "
         "ln(rank) or mean unit log-probability) with lambda x centred cleavage logits "
-        "and mu x ICEBERG, weights picked on bench-main and checked on Gate 4; "
+        "(raw-centred or list z-scored) and mu x ICEBERG, weights picked on bench-main "
+        "and checked on the other suites; P(truth > S98's best rival) on S98-wrong "
+        "and S98-right groups; "
         "correlations, win/loss breakdowns against S98 and timings. Writes the report "
         "JSON and a per-group parquet beside it"
     )
@@ -154,7 +185,8 @@ class EvalCleavageRanker(CLISettings):
     output: Path = Field(description="Report JSON")
     alpha: float = Field(default=1.0, gt=0, description="Weight of -ln(S98 rank)")
     lambdas: tuple[float, ...] = Field(
-        default=(0.25, 0.5, 1.0, 2.0), description="Centred cleavage logit weights"
+        default=(0.05, 0.10, 0.15, 0.25, 0.50),
+        description="Cleavage logit weights (centred or list z-scored)",
     )
 
     def model(self, device: torch.device) -> CleavageRanker:
@@ -183,9 +215,14 @@ class EvalCleavageRanker(CLISettings):
         logits_found, shares, seconds = [], [], 0.0
         for start in range(0, len(lists), LISTS_PER_BATCH):
             chunk = lists[start : start + LISTS_PER_BATCH]
-            generator = np.random.default_rng(0)
             items = [
-                assemble(cleavages, spectra, 0, False, generator)
+                assemble(
+                    cleavages,
+                    spectra,
+                    0,
+                    False,
+                    np.full(len(cleavages), NO_RANK, np.int32),
+                )
                 for cleavages, spectra in chunk
             ]
             batch = {
@@ -231,6 +268,132 @@ class EvalCleavageRanker(CLISettings):
             {s for items in guesses.values() for s in items} | set(meta["smiles"]),
             keys,
         )
+        seat_keys = {
+            mid: [keys.get(s) for s in items] for mid, items in guesses.items()
+        }
+        seat_logprobs = {
+            mid: [s98_score(logprobs[mid], key) for key in found]
+            for mid, found in seat_keys.items()
+            if mid in logprobs
+        }
+        baseline_maps = {
+            label: {
+                (str(mid), smiles): value
+                for mid, smiles, value in pl.read_parquet(
+                    FORWARD / pattern.format(name)
+                )
+                .select("molecule_id", "smiles", column)
+                .iter_rows()
+            }
+            for label, (pattern, column) in BASELINES.items()
+        }
+        baselines = {
+            label: {
+                mid: [baseline_value(mapping, mid, s) for s in items]
+                for mid, items in guesses.items()
+            }
+            for label, mapping in baseline_maps.items()
+        }
+        truth_keys = {
+            r["molecule_id"]: r.get("metric_key_rdkit26") or keys.get(r["smiles"])
+            for r in meta.iter_rows(named=True)
+        }
+        return self.suite(
+            name,
+            model,
+            device,
+            meta,
+            spectra,
+            guesses,
+            seat_keys,
+            truth_keys,
+            seat_logprobs,
+            baselines,
+        )
+
+    def fold0(self, name: str, model, device) -> dict:
+        world, derivative_truth, stratum = FOLD0_SUITES[name]
+        rows = pl.read_parquet(FOLD0_READ).filter(pl.col("world") == world)
+        if not derivative_truth:
+            rows = rows.filter(~pl.col("deriv"))
+        wanted = rows.filter(
+            pl.col("truth") & (pl.col("deriv") == derivative_truth)
+        ).select("molecule")
+        structures = pl.read_parquet(
+            VALIDATION_ROOT / "structures.parquet", columns=["sid", "smiles", "key"]
+        )
+        rows = (
+            rows.join(wanted, on="molecule", how="semi")
+            .with_columns(top=pl.col("score").max().over("molecule"))
+            .with_columns(
+                logprob=pl.col("score")
+                - pl.col("top")
+                - (pl.col("score") - pl.col("top")).exp().sum().over("molecule").log()
+            )
+            .sort(["molecule", "score"], descending=[False, True])
+            .with_columns(seat=pl.int_range(pl.len()).over("molecule"))
+            .join(structures, on="sid")
+            .with_columns(key=pl.col("key").cast(pl.String).str.slice(0, KEY_LENGTH))
+        )
+        molecules = (
+            pl.read_parquet(
+                VALIDATION_ROOT / "molecules.parquet",
+                columns=["molecule_id", "coconut"],
+            )
+            .with_row_index("molecule")
+            .with_columns(
+                pl.col("molecule").cast(pl.Int32),
+                pl.col("molecule_id").cast(pl.String),
+            )
+        )
+        rows = rows.join(molecules, on="molecule").sort("molecule", "seat")
+        truth_keys = dict(
+            rows.filter("truth")
+            .select("molecule_id", "key")
+            .unique("molecule_id")
+            .iter_rows()
+        )
+        listed = (
+            rows.filter(pl.col("seat") < LIST_SIZE)
+            .group_by("molecule_id", maintain_order=True)
+            .agg("smiles", "key", "logprob")
+        )
+        guesses = {mid: items for mid, items, _, _ in listed.iter_rows()}
+        seat_keys = {mid: found for mid, _, found, _ in listed.iter_rows()}
+        seat_logprobs = {mid: found for mid, _, _, found in listed.iter_rows()}
+        meta = molecules.filter(pl.col("molecule_id").is_in(list(guesses))).select(
+            "molecule_id",
+            "coconut",
+            true_zero_leak=pl.lit(True),
+            stratum=pl.lit(stratum),
+        )
+        spectra = bench_spectra(VALIDATION_ROOT / "test.parquet", list(guesses))
+        return self.suite(
+            name,
+            model,
+            device,
+            meta,
+            spectra,
+            guesses,
+            seat_keys,
+            truth_keys,
+            seat_logprobs,
+            {},
+        )
+
+    def suite(
+        self,
+        name: str,
+        model,
+        device,
+        meta: pl.DataFrame,
+        spectra: dict,
+        guesses: dict[str, list[str]],
+        seat_keys: dict[str, list[str | None]],
+        truth_keys: dict[str, str | None],
+        seat_logprobs: dict[str, list[float]],
+        baselines: dict[str, dict[str, list[float]]],
+    ) -> dict:
         cleavages: dict[str, object] = {}
         started = time.perf_counter()
         for items in guesses.values():
@@ -243,7 +406,15 @@ class EvalCleavageRanker(CLISettings):
         for place, mid in enumerate(order):
             if mid not in spectra:
                 continue
-            other = order[(place + 1) % len(order)]
+            other = next(
+                (
+                    candidate
+                    for step in range(1, len(order))
+                    if (candidate := order[(place + step) % len(order)]) in spectra
+                    and truth_keys.get(candidate) != truth_keys.get(mid)
+                ),
+                None,
+            )
             members: dict[tuple, list[int]] = {}
             for seat, smiles in enumerate(guesses.get(mid, [])):
                 found = cleavages[smiles]
@@ -266,27 +437,10 @@ class EvalCleavageRanker(CLISettings):
             scored[mode] = values
             if mode == "real":
                 shares, gpu_seconds = found_shares, seconds
-        baseline_maps = {
-            label: {
-                (str(mid), smiles): value
-                for mid, smiles, value in pl.read_parquet(
-                    FORWARD / pattern.format(name)
-                )
-                .select("molecule_id", "smiles", column)
-                .iter_rows()
-            }
-            for label, (pattern, column) in BASELINES.items()
-        }
-        truth_keys = {
-            r["molecule_id"]: r.get("metric_key_rdkit26") or keys.get(r["smiles"])
-            for r in meta.iter_rows(named=True)
-        }
         records = []
         for index, (mid, seats) in enumerate(groups):
-            seat_keys = [keys.get(guesses[mid][s]) for s in seats]
-            truth = (
-                seat_keys.index(truth_keys[mid]) if truth_keys[mid] in seat_keys else -1
-            )
+            found = [seat_keys[mid][s] for s in seats]
+            truth = found.index(truth_keys[mid]) if truth_keys.get(mid) in found else -1
             records.append(
                 {
                     "bench": name,
@@ -296,12 +450,13 @@ class EvalCleavageRanker(CLISettings):
                     "truth": truth,
                     **{mode: scored[mode][index].tolist() for mode in MODES},
                     "explained_share": shares[index].tolist(),
-                    "s98_logprob": [s98_score(logprobs[mid], key) for key in seat_keys],
+                    "s98_logprob": [seat_logprobs[mid][s] for s in seats],
                     **{
                         label: [
-                            baseline_value(mapping, mid, guesses[mid][s]) for s in seats
+                            baselines[label][mid][s] if label in baselines else -np.inf
+                            for s in seats
                         ]
-                        for label, mapping in baseline_maps.items()
+                        for label in BASELINES
                     },
                 }
             )
@@ -313,8 +468,8 @@ class EvalCleavageRanker(CLISettings):
             "molecule_id", "true_zero_leak", "coconut", "stratum"
         ).with_columns(
             listed=pl.Series([list(guesses.get(m, [])) for m in order]),
-            keys=pl.Series([[keys.get(s) for s in guesses.get(m, [])] for m in order]),
-            truth_key=pl.Series([truth_keys[m] for m in order]),
+            keys=pl.Series([list(seat_keys.get(m, [])) for m in order]),
+            truth_key=pl.Series([truth_keys.get(m) for m in order]),
         )
         timing = {
             "candidates": len(cleavages),
@@ -323,7 +478,44 @@ class EvalCleavageRanker(CLISettings):
             "candidates_scored": int(frame["size"].sum()),
             "gpu_seconds": gpu_seconds,
         }
-        return {"groups": frame, "molecules": molecules, "timing": timing}
+        return {
+            "groups": frame,
+            "molecules": molecules,
+            "timing": timing,
+            "iceberg": bool(baselines),
+        }
+
+    def pairwise(self, frame: pl.DataFrame) -> dict:
+        rows = []
+        for record in frame.filter(pl.col("truth") >= 0).iter_rows(named=True):
+            truth, seats, logits = record["truth"], record["seats"], record["real"]
+            others = [i for i in range(record["size"]) if i != truth]
+            rival = min(others, key=lambda i: seats[i])
+            rows.append(
+                {
+                    "molecule_id": record["molecule_id"],
+                    "s98_wrong": seats[rival] < seats[truth],
+                    "prefers": float(logits[truth] > logits[rival]),
+                }
+            )
+        found = (
+            frame.select("molecule_id", "true_zero_leak", "coconut", "stratum")
+            .unique("molecule_id")
+            .join(pl.DataFrame(rows), on="molecule_id")
+        )
+        report = {}
+        for label, mask in slice_masks(found).items():
+            part = found.filter(mask)
+            report[label] = {
+                kind: {
+                    "groups": part.filter(pl.col("s98_wrong") == wrong).height,
+                    "truth_over_s98_rival": part.filter(pl.col("s98_wrong") == wrong)[
+                        "prefers"
+                    ].mean(),
+                }
+                for kind, wrong in (("s98_wrong", True), ("s98_right", False))
+            }
+        return report
 
     def within(self, frame: pl.DataFrame) -> pl.DataFrame:
         rows = []
@@ -333,7 +525,11 @@ class EvalCleavageRanker(CLISettings):
                 "cleavage": record["real"],
                 "s98": -np.arange(record["size"], dtype=np.float64),
                 "s98_logprob": record["s98_logprob"],
-                **{label: record[label] for label in BASELINES},
+                **{
+                    label: record[label]
+                    for label in BASELINES
+                    if np.isfinite(record[label]).any()
+                },
                 **{mode: record[mode] for mode in MODES[1:]},
             }
             row = {
@@ -380,6 +576,7 @@ class EvalCleavageRanker(CLISettings):
         self,
         data: dict,
         family: str,
+        scaling: str,
         weight: float,
         iceberg: float,
         iceberg_scale: float,
@@ -399,7 +596,7 @@ class EvalCleavageRanker(CLISettings):
                     base = np.array(group["s98_logprob"])
                 fused = (
                     base
-                    + weight * centred(np.array(group["real"]))
+                    + weight * scaled(np.array(group["real"]), scaling)
                     + iceberg
                     * centred(np.array(group["iceberg_hybrid"]))
                     / iceberg_scale
@@ -420,24 +617,31 @@ class EvalCleavageRanker(CLISettings):
 
     def fusion_table(self, data: dict, scale: float) -> list[dict]:
         rows = []
-        grid = product(("rank", "logprob"), (0.0, *self.lambdas), ICEBERG_WEIGHTS)
-        for family, weight, iceberg in grid:
-            frame = self.fused_rr(data, family, weight, iceberg, scale)
+        weights = ICEBERG_WEIGHTS if data["iceberg"] else (0.0,)
+        grid = product(("rank", "logprob"), SCALINGS, (0.0, *self.lambdas), weights)
+        for family, scaling, weight, iceberg in grid:
+            frame = self.fused_rr(data, family, scaling, weight, iceberg, scale)
+            values = {
+                label: frame.filter(mask)["rr"].mean()
+                for label, mask in slice_masks(frame).items()
+            }
             rows.append(
                 {
                     "family": family,
+                    "scaling": scaling,
                     "lambda": weight,
                     "mu": iceberg,
-                    **{
-                        label: float(frame.filter(mask)["rr"].mean())
-                        for label, mask in slice_masks(frame).items()
-                    },
+                    **{k: float(v) for k, v in values.items() if v is not None},
                 }
             )
         return rows
 
-    def correlations(self, frame: pl.DataFrame, within: pl.DataFrame) -> dict:
-        names = {"cleavage": "real", "s98": "s98_logprob", "iceberg": "iceberg_hybrid"}
+    def correlations(
+        self, frame: pl.DataFrame, within: pl.DataFrame, iceberg: bool
+    ) -> dict:
+        names = {"cleavage": "real", "s98": "s98_logprob"}
+        if iceberg:
+            names["iceberg"] = "iceberg_hybrid"
         found = {}
         for (a, column_a), (b, column_b) in combinations(names.items(), 2):
             values = []
@@ -451,9 +655,13 @@ class EvalCleavageRanker(CLISettings):
                 "groups": len(values),
             }
         tops = {
-            "cleavage": within["cleavage_top1"].to_numpy(),
-            "s98": within["s98_top1"].to_numpy(),
-            "iceberg": within["iceberg_hybrid_top1"].to_numpy(),
+            label: within[f"{column}_top1"].to_numpy()
+            for label, column in (
+                ("cleavage", "cleavage"),
+                ("s98", "s98"),
+                ("iceberg", "iceberg_hybrid"),
+            )
+            if label in names
         }
         for a, b in combinations(tops, 2):
             x, y = tops[a], tops[b]
@@ -523,12 +731,20 @@ class EvalCleavageRanker(CLISettings):
         def pick(rows: list[dict], allowed) -> dict:
             return max((r for r in rows if allowed(r)), key=lambda r: r["all"])
 
-        def lookup(rows: list[dict], chosen: dict) -> dict:
+        def lookup(rows: list[dict], chosen: dict) -> dict | None:
             return next(
-                r
-                for r in rows
-                if (r["family"], r["lambda"], r["mu"])
-                == (chosen["family"], chosen["lambda"], chosen["mu"])
+                (
+                    r
+                    for r in rows
+                    if (r["family"], r["scaling"], r["lambda"], r["mu"])
+                    == (
+                        chosen["family"],
+                        chosen["scaling"],
+                        chosen["lambda"],
+                        chosen["mu"],
+                    )
+                ),
+                None,
             )
 
         picks = {
@@ -543,7 +759,12 @@ class EvalCleavageRanker(CLISettings):
             ),
         }
         bases = {
-            label: {"family": chosen["family"], "lambda": 0.0, "mu": 0.0}
+            label: {
+                "family": chosen["family"],
+                "scaling": chosen["scaling"],
+                "lambda": 0.0,
+                "mu": 0.0,
+            }
             for label, chosen in picks.items()
         }
         bases["s98_cleavage_iceberg"]["mu"] = picks["s98_cleavage_iceberg"]["mu"]
@@ -551,16 +772,30 @@ class EvalCleavageRanker(CLISettings):
             "iceberg_scale": scale,
             **{
                 f"s98_{family}": {
-                    name: lookup(rows, {"family": family, "lambda": 0.0, "mu": 0.0})
+                    name: lookup(
+                        rows,
+                        {
+                            "family": family,
+                            "scaling": SCALINGS[0],
+                            "lambda": 0.0,
+                            "mu": 0.0,
+                        },
+                    )
                     for name, rows in tables.items()
                 }
                 for family in ("rank", "logprob")
             },
             **{
                 label: {
-                    "weights": {k: chosen[k] for k in ("family", "lambda", "mu")},
+                    "weights": {
+                        k: chosen[k] for k in ("family", "scaling", "lambda", "mu")
+                    },
                     "compared_with": bases[label],
-                    **{name: lookup(rows, chosen) for name, rows in tables.items()},
+                    **{
+                        name: found
+                        for name, rows in tables.items()
+                        if (found := lookup(rows, chosen)) is not None
+                    },
                 }
                 for label, chosen in picks.items()
             },
@@ -569,10 +804,13 @@ class EvalCleavageRanker(CLISettings):
         gains = {
             label: {
                 name: {
-                    k: fusion[label][name][k] - lookup(rows, bases[label])[k]
+                    k: fusion[label][name][k] - base[k]
                     for k in SLICES
+                    if k in fusion[label][name] and k in base
                 }
                 for name, rows in tables.items()
+                if name in fusion[label]
+                and (base := lookup(rows, bases[label])) is not None
             }
             for label in picks
         }
@@ -588,14 +826,14 @@ class EvalCleavageRanker(CLISettings):
                     ]
                     >= GO_TOP1[name],
                 }
-                for name in benches
+                for name in BENCHES
             },
             "swapped_minus_chance": {
                 name: report[name]["within_group"]["all"]["swapped_minus_chance"]
                 for name in benches
             },
             "fusion_positive_both": all(
-                gains["s98_cleavage"][name]["all"] > 0 for name in benches
+                gains["s98_cleavage"][name]["all"] > 0 for name in BENCHES
             ),
         }
         return {
@@ -608,6 +846,7 @@ class EvalCleavageRanker(CLISettings):
         device = torch.device("cuda")
         model = self.model(device)
         benches = {name: self.bench(name, model, device) for name in BENCHES}
+        benches |= {name: self.fold0(name, model, device) for name in FOLD0_SUITES}
         report: dict = {
             "weights": str(self.weights),
             "checkpoint_mb": self.weights.stat().st_size / 2**20,
@@ -618,7 +857,10 @@ class EvalCleavageRanker(CLISettings):
             within = self.within(data["groups"])
             report[name] = {
                 "within_group": self.within_report(within),
-                "correlations": self.correlations(data["groups"], within),
+                "pairwise": self.pairwise(data["groups"]),
+                "correlations": self.correlations(
+                    data["groups"], within, data["iceberg"]
+                ),
                 "breakdown": self.breakdown(within),
                 "timing": data["timing"],
             }

@@ -1,4 +1,5 @@
 import json
+import resource
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from enveda_casmi.cli import CLISettings, command, describe
 from enveda_casmi.provenance import git_revision
 from enveda_casmi.ranking.cleavage import match, query_peaks
 from enveda_casmi.ranking.dataset import (
+    MODES,
     Lists,
     ListSampler,
     Structures,
@@ -42,7 +44,7 @@ from enveda_casmi.training.runs import (
     run_trainer,
 )
 
-DATA = Path("outputs/experiments/cleavage-ranker/data-v3")
+DATA = Path("outputs/experiments/cleavage-ranker/data-v4")
 WEIGHTS = "cleavage-ranker.pt"
 SMOKE_WEIGHTS = "smoke-ranker.pt"
 COOLDOWN_SHARE = 0.15
@@ -70,10 +72,10 @@ class Prebuilt(Dataset):
 
 
 @cache
-def validation_loaders(data: Path) -> tuple[DataLoader, DataLoader]:
+def validation_loaders(data: Path) -> tuple[DataLoader, ...]:
     loaders = []
-    for swapped in (False, True):
-        dataset = Lists(data, "validation", structures(data), swapped=swapped)
+    for mode in MODES:
+        dataset = Lists(data, "validation", structures(data), mode=mode)
         built = DataLoader(
             dataset,
             batch_sampler=validation_batches(dataset),
@@ -85,7 +87,7 @@ def validation_loaders(data: Path) -> tuple[DataLoader, DataLoader]:
             for batch in built
         ]
         loaders.append(DataLoader(Prebuilt(batches), batch_size=None, pin_memory=True))
-    return loaders[0], loaders[1]
+    return tuple(loaders)
 
 
 def batch_to(batch: dict, device: torch.device) -> dict:
@@ -111,7 +113,7 @@ class Fit(BaseModel):
         default_factory=RankerSettings, description="Model and optimizer settings"
     )
     derivative_decoys: bool = Field(
-        default=True, description="Bucket C: symmetric derivative regioisomer decoys"
+        default=True, description="Derivative bucket: symmetric regioisomer decoys"
     )
     accumulate: int = Field(default=8, gt=0, description="Micro-batches per step")
     val_interval: int = Field(
@@ -258,9 +260,10 @@ class Fit(BaseModel):
 
 class Prepare(BaseModel):
     model_config = describe(
-        "Build the list cache: spectra arrays, same-formula rivals ranked by "
-        "bernoulli, FormulaIndex COCONUT top-ups, fold 0 validation lists and the "
-        "leak report"
+        "Build the list cache: spectra arrays, same-formula rivals ranked by S98's "
+        "strictly out-of-fold scores (score_s98_oof.py), FormulaIndex COCONUT "
+        "top-ups, fold 0 validation lists on S98's top same-formula rivals, rival "
+        "similarity and the leak report"
     )
 
     output: Path = Field(default=DATA, description="New cache directory")
@@ -274,8 +277,8 @@ class Profile(BaseModel):
         "Smoke and profile without training a run: loader and enumeration "
         "throughput, a short optimisation with every parameter group live (finite "
         "losses, gradients on every parameter), step time, peak VRAM at the widest "
-        "batch, the engine-level swapped-spectrum check and the model's swapped "
-        "top-1; writes profile.json"
+        "batch, the engine-level swapped-spectrum check, the model's swapped and "
+        "blind top-1 and peak RSS; writes profile.json"
     )
 
     data: Path = Field(default=DATA, description="Cache built by prepare")
@@ -454,7 +457,8 @@ class Profile(BaseModel):
         loaders = validation_loaders(self.data)
         read = {"build_seconds": time.perf_counter() - started}
         module.eval()
-        for name, loader in zip(("top1", "swapped_top1"), loaders, strict=True):
+        names = ("top1", "swapped_top1", "blind_top1")
+        for name, loader in zip(names, loaders, strict=True):
             hits, total, losses = 0, 0, []
             started = time.perf_counter()
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -501,6 +505,11 @@ class Profile(BaseModel):
         self.output.parent.mkdir(parents=True, exist_ok=True)
         print("GPU smoke", time.strftime("%H:%M:%S"), flush=True)
         report["smoke"] = self.smoke(device)
+        report["peak_rss_gb"] = {
+            "main": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20,
+            "largest_worker": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            / 2**20,
+        }
         self.output.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
 
