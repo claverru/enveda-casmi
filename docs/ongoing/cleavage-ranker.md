@@ -191,7 +191,7 @@ constant phase to step 12,000 (best step 8,000, val/loss 1.468), cooldown 1,200 
 
 ## Profile
 
-v2, 2026-12-08, the training code of `2bebb49` (profiled just before that commit; later changes there touch only the evaluator and the scorer's checks), data-v4, RTX 3090 (idle before), Ryzen 9
+v2, 2026-12-08, the training code of `d85ff7c` (profiled just before that commit; later changes there touch only the evaluator and the scorer's checks), data-v4, RTX 3090 (idle before), Ryzen 9
 9950X3D (16 cores, 32 threads); `profile --output outputs/experiments/cleavage-ranker/profile-v4/profile.json`.
 
 | Read | Value |
