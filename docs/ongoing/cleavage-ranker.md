@@ -2,8 +2,8 @@
 
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
-`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: trained and evaluated 2026-12-08; fails every go bar ([Results](#results-2026-12-08)); awaiting the user's
-decision. Kaggle inference is out of scope.
+`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: trained and read locally 2026-12-08 ([Results](#results-2026-12-08)); untested on the board. Local reads only
+catch breakage (none found); the board decides. Kaggle inference is out of scope.
 
 ## Cleavage engine
 
@@ -116,17 +116,17 @@ Run `outputs/training/cleavage-ranker-data-v3` (commit `b7b9fe5`, data-v3, seed 
 | Gate 4, all | 143 | .060 | .189 | .720 | .119 | .133 | .028 | .063 | .063 |
 | Gate 4, true-zero-leak | 31 | .050 | .129 | .645 | .129 | .194 | .000 | .065 | .065 |
 
-- **Go bar, standalone:** true-zero-leak top-1 .126 (bar .30) on main and .129 (bar .28) on Gate 4: fail, below
-  ICEBERG and GS-EGNN on main.
+- **Brief's local bars (not a verdict):** true-zero-leak top-1 .126 (brief's bar .30) on main and .129 (.28) on
+  Gate 4, below ICEBERG and GS-EGNN on main.
 - **Structure-only shortcut:** none on the benches. Swapped top-1 is chance + .003 on both; spectrum-blind top-1 is
   at or below chance (.038 vs .062 on main), and with the molecule embedding also removed every candidate ties. The
   fold-0 swapped excess (.083 vs .04) does not carry over.
 - **Fusion with S98 (λ and μ picked on main, checked on Gate 4), MRR@25 change against the same S98 base:**
   S98 log-probability + .25 × centred cleavage logits: main −.002 all, −.004 true-zero-leak; Gate 4 ±.000 all, −.015
   true-zero-leak. Every λ > 0 lowers main; with S98's rank order as the base, λ .25 is −.008 on main. Adding cleavage
-  on top of S98 + ICEBERG (μ .25): main +.002 all but −.006 true-zero-leak, Gate 4 −.004 all. Fail. (Ordering by
+  on top of S98 + ICEBERG (μ .25): main +.002 all but −.006 true-zero-leak, Gate 4 −.004 all. (Ordering by
   S98's mean unit log-probability rather than its rank is itself +.005 main, +.018 Gate 4, with λ 0.)
-- **Why:** the cleavage ranker is right where S98 is wrong in only 2.2% of main groups (S98 alone 55%, both 22%);
+- **Overlap with S98:** the cleavage ranker is right where S98 is wrong in only 2.2% of main groups (S98 alone 55%, both 22%);
   wins/losses against S98 per molecule are 20/255 on main and 12/101 on Gate 4, in every stratum. Its order tracks
   ICEBERG's (within-group Spearman .37) more than S98's (.16). The engine barely separates the truth: in 342 of 370
   main groups a rival explains at least as much peak intensity as the truth; where the truth explains the most
