@@ -361,8 +361,7 @@ def cut_endpoints(cleavage: Cleavage, fragments: np.ndarray) -> np.ndarray:
     cut_valid = (cuts >= 0) & valid[:, None]
     ends = cleavage.graph.bonds[np.where(cut_valid, cuts, 0)][..., :2].astype(np.int64)
     members = cleavage.members[np.where(valid, fragments, 0)]
-    inside = np.take_along_axis(members, ends[..., 0].reshape(len(ends), -1), axis=1)
-    inside = inside.reshape(ends.shape[:-1])
+    inside = np.take_along_axis(members, ends[..., 0], axis=1)
     ends = np.where(inside[..., None], ends, ends[..., ::-1])
     return np.where(cut_valid[..., None], ends, NO_CUT)
 

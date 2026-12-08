@@ -71,18 +71,21 @@ def s98_logprobs(run: Path) -> dict[str, list[tuple[dict[str, float], float]]]:
     for unit in range(UNITS):
         scored = pl.read_parquet(
             run / "scored" / f"scored-{unit}.parquet",
-            columns=["molecule_id", "smiles", "scores", "logsumexp"],
+            columns=["molecule_id", "keys", "scores", "logsumexp"],
         )
-        for mid, smiles, scores, total in scored.iter_rows():
+        for mid, structures, scores, total in scored.iter_rows():
             values = np.asarray(scores, np.float64) - total
             found.setdefault(str(mid), []).append(
-                (dict(zip(smiles, values.tolist(), strict=True)), float(values.min()))
+                (
+                    dict(zip(structures, values.tolist(), strict=True)),
+                    float(values.min()),
+                )
             )
     return found
 
 
-def s98_score(units: list[tuple[dict[str, float], float]], smiles: str) -> float:
-    return float(np.mean([table.get(smiles, floor) for table, floor in units]))
+def s98_score(units: list[tuple[dict[str, float], float]], key: str | None) -> float:
+    return float(np.mean([table.get(key, floor) for table, floor in units]))
 
 
 def rank_of(scores: np.ndarray, truth: int) -> int:
@@ -294,7 +297,10 @@ class EvalCleavageRanker(CLISettings):
                         base = -self.alpha * np.log(np.array(seats) + 1.0)
                     else:
                         base = np.array(
-                            [s98_score(logprobs[mid], listed[s]) for s in seats]
+                            [
+                                s98_score(logprobs[mid], keys.get(listed[s]))
+                                for s in seats
+                            ]
                         )
                     fused = base + weight * centred
                     order = np.argsort(-fused, kind="stable")

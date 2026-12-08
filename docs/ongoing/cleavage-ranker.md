@@ -2,7 +2,7 @@
 
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
-`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: implemented and profiled; not trained (the user
+`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: implemented, reviewed twice and profiled; not trained (the user
 launches it, [Launch](#launch)). Kaggle inference is out of scope.
 
 ## Cleavage engine
@@ -87,4 +87,37 @@ pessimistically everywhere.
 
 ## Profile
 
+2026-12-08, commit `593b8c7` + the zero-peak `cut_endpoints` fix, RTX 3090 (idle before), 32 CPUs;
+`profile --output outputs/experiments/cleavage-ranker/profile-v2/profile.json`.
+
+| Read | Value |
+|---|---|
+| Truth's explained intensity share, real → swapped spectra (engine, 511 fold-0 lists) | .512 → .152 |
+| List build, per item, with → without derivative decoys | 28 ms → 16 ms |
+| Loader, 10 workers, unordered | 43 lists/s (11 micro-batches/s) |
+| Training micro-batch (4 lists, 2 at 64+ atoms) | 0.256 s; 349 candidates/s (~14 lists/s) |
+| Peak VRAM: smoke / widest narrow batch (63 atoms) / widest wide batch (80 atoms) | 5.1 / 3.8 / 2.2 GB |
+| 50-batch smoke | loss 3.05 → 1.91, 0 NaN, every parameter has a gradient |
+| Fold-0 validation after the smoke, top-1 ↑ / swapped top-1 (chance .04) | .246 / .036 |
+| One validation pass (2,048 lists, 2 workers) | 71 s, twice (real + swapped) |
+
+The step is GPU-bound: the loader runs ~3× ahead, and 8- or 16-list micro-batches gave the same 24 lists/s as 4 on
+narrow lists, so the batch layout stays. Eleven GraphEncoder `global_*` biases receive exactly zero gradient (the
+pretrained encoder's structure, not a wiring gap); every other parameter moves. `in_order=False` makes the arrival
+order of micro-batches non-deterministic across runs; sampling and list contents stay seeded.
+
+The evaluator ran end-to-end on the smoke weights (`profile-v2/eval-smoke.json`; no conclusions from smoke weights):
+370 bench-main and 143 Gate 4 molecules inside same-formula groups of at least 2, and the rank family at λ 0
+reproduces S98's bench-main MRR@25 (.7517 vs .7517). Every S98 top-20 candidate is found by `keys` in at least one
+unit's scored file.
+
 ## Launch
+
+The user launches it. ETA: 2.05 s per step (8 micro-batches) plus 2.4 min of validation every 500 steps, so 19 min
+per 500 steps; an epoch of 198k lists is ~6.8k steps (3.9 h). Early stopping needs at least 4,000 steps past the
+best; with the best between 6k and 15k steps the constant phase runs 10k-19k steps (6.5-12.5 h), then the cooldown
+(1,000-4,000 steps, 0.6-2.6 h): about 8-15 h in all.
+
+```bash
+cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-data-v2 > outputs/experiments/cleavage-ranker/logs/fit-data-v2.log 2>&1 &
+```

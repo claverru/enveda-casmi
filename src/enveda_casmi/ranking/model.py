@@ -12,7 +12,7 @@ from enveda_casmi.modeling.graph_encoder import (
     GraphEncoderConfig,
     load_graph_encoder,
 )
-from enveda_casmi.ranking.cleavage import GRAPH_SCALARS, PHYSICS
+from enveda_casmi.ranking.cleavage import GRAPH_SCALARS, PHYSICS, PPM_CLIP
 from enveda_casmi.training.runs import ClippedModule, resumed_optimizer, step_schedule
 
 WIDTH = 256
@@ -242,7 +242,11 @@ class CleavageRanker(nn.Module):
         weighted = (hit * score).sum(dim=-1) / (score * valid).sum(dim=-1).clamp(
             min=MIN_SCORE
         )
-        error = (hit * physics[..., 5].abs()).sum(dim=-1) / hits
+        error = torch.where(
+            hit.sum(dim=-1) > 0,
+            (hit * physics[..., 5].abs()).sum(dim=-1) / hits,
+            PPM_CLIP,
+        )
         kinds = (hit.unsqueeze(-1) * physics[..., 1:4]).sum(dim=1) / hits.unsqueeze(-1)
         labile = (hit * chance).sum(dim=-1) / hits
         return torch.cat(
