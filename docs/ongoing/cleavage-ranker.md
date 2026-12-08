@@ -2,8 +2,8 @@
 
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
-`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: implemented, reviewed twice and profiled; not trained (the user
-launches it, [Launch](#launch)). Kaggle inference is out of scope.
+`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: training since 2026-12-08 12:26 CET, run
+`outputs/training/cleavage-ranker-data-v2` (commit `10b94a7`, [Launch](#launch)). Kaggle inference is out of scope.
 
 ## Cleavage engine
 
