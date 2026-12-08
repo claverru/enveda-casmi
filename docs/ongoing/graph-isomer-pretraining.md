@@ -2,7 +2,9 @@
 
 Self-supervised pretraining of a compact pair-aware `GraphEncoder` (`src/enveda_casmi/modeling/graph_encoder.py`) for
 reuse in the top-25 MS/MS ranker. Worktree `../enveda-CASMI-graph-isomer`, branch `idea/graph-isomer-pretrain`. Script
-`scripts/pipeline/pretrain_graph_encoder.py`; status: encoder trained; ranker test in progress
+`scripts/pipeline/pretrain_graph_encoder.py`; status: encoder trained; ranker test run
+`runs/wt-graph-isomer-w384-inner0` stopped by the user at step about 10.5k of 21,786 (2026-12-08 10:50 Spain time;
+about 3.1 steps/s against S94's 5.4, with 11 GB of swap in use; epoch-1 read board-like .604)
 ([Ranker test](#ranker-test)).
 
 ## Ranker test
