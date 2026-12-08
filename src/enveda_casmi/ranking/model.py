@@ -24,7 +24,7 @@ DROPOUT = 0.1
 SUMMARY = 7
 SURVIVAL = 3
 CONTRAST = 4
-FORWARD_SCALARS = 8
+FORWARD_SCALARS = 7
 UNMATCHED = 16
 MASKED = -1e4
 MIN_SCORE = 1e-3
@@ -223,11 +223,12 @@ class CleavageRanker(nn.Module):
         return exist, torch.sigmoid(exist), torch.sigmoid(strength)
 
     def forward(self, batch: dict) -> tuple[torch.Tensor, dict]:
-        tokens, _, _, precursor = self.spectrum.backbone_tokens(batch)
+        spectrum_context = self.spectrum.spectrum_context(batch)
+        tokens, _, _ = self.spectrum.peaks(batch, spectrum_context)
         items, slots = batch["candidate_valid"].shape
         owners = batch["owners"]
-        query = owner_mean(self.query_in(precursor).float(), owners, items)
-        context = self.spectrum.spectrum_context(batch).squeeze(1).float()
+        query = owner_mean(self.query_in(tokens[:, 0]).float(), owners, items)
+        context = spectrum_context.squeeze(1).float()
         ctx = self.ctx_in(
             torch.cat([owner_mean(context, owners, items), batch["survival"]], dim=-1)
         )
@@ -427,7 +428,6 @@ class CleavageRanker(nn.Module):
         peak_valid,
     ) -> torch.Tensor:
         valid = frag_valid.float()
-        found = frag_hit.float() * valid
         absent = (1 - frag_hit.float()) * valid
         predicted = strength * valid
         likely = chance * valid
@@ -444,7 +444,6 @@ class CleavageRanker(nn.Module):
                 (chance * absent).sum(dim=-1) / (likely.sum(dim=-1) + EPS),
                 (chance * absent).amax(dim=-1),
                 missing.topk(TOP_MISSING, dim=-1).values.mean(dim=-1),
-                (strength * found).sum(dim=-1) / total,
                 (score * peak_strength).sum(dim=-1)
                 / score.sum(dim=-1).clamp(min=MIN_SCORE),
             ],
@@ -468,15 +467,17 @@ class CleavageRanker(nn.Module):
         bce = 0.5 * (losses * positive).sum(dim=-1) / positive.sum(dim=-1).clamp(
             min=1
         ) + 0.5 * (losses * negative).sum(dim=-1) / negative.sum(dim=-1).clamp(min=1)
-        intensity = (
-            F.smooth_l1_loss(strength, observed, reduction="none") * valid
-        ).sum(dim=-1) / valid.sum(dim=-1).clamp(min=1)
+        error = F.smooth_l1_loss(strength, observed, beta=0.1, reduction="none")
+        intensity = 0.5 * (error * positive).sum(dim=-1) / positive.sum(dim=-1).clamp(
+            min=1
+        ) + 0.5 * (error * negative).sum(dim=-1) / negative.sum(dim=-1).clamp(min=1)
         seen = positive.sum(dim=-1) > 0
         similar = cosine(strength * valid, observed * valid)
         agreement = torch.where(seen, 1 - similar, 0.0).sum() / seen.sum().clamp(min=1)
         return {
             "loss": bce.mean() + intensity.mean() + agreement,
             "bce": bce,
+            "intensity": intensity,
             "cosine": similar,
             "seen": seen,
         }
@@ -550,10 +551,13 @@ class CleavageRankerModule(ClippedModule):
         top = (rank == 1).float()
         self.add(f"{prefix}top1", top, everyone)
         if prefix:
+            self.add(f"{prefix}coconut_top1", top, batch["coconut"])
+            self.add(f"{prefix}other_top1", top, ~batch["coconut"])
             return
         losses = list_losses(logits, batch["candidate_valid"], batch["label"], 0.0)
         self.add("loss", losses, everyone)
         self.add("fwd_bce", forward["bce"], everyone)
+        self.add("fwd_int", forward["intensity"], everyone)
         self.add("fwd_cos", forward["cosine"], forward["seen"])
         self.add("coconut_top1", top, batch["coconut"])
         self.add("mrr25", 1.0 / rank.float(), everyone)

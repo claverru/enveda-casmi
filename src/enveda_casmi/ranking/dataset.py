@@ -70,10 +70,13 @@ LIST_SIZE = 25
 DECOYS = LIST_SIZE - 1
 MIN_DECOYS = 5
 TOP_RIVALS = 25
-DERIVATIVE_BUCKET = 6
+HARD_BUCKET = 12
+DOCUMENTED_BUCKET = 4
+BROADER_BUCKET = 4
+DERIVATIVE_BUCKET = 4
 TOPUPS = 16
 DERIVATIVE_SEEDS = 2
-DERIVATIVE_PER_SEED = 3
+DERIVATIVE_PER_SEED = 2
 DERIVATIVE_TRIES = 12
 NO_RANK = 10_000
 SIMILARITY_ITEMS = 2_000
@@ -85,7 +88,7 @@ SHORT_SHARE = 0.15
 SHORT_RANGE = (6, 24)
 VALIDATION_PER_KIND = 1024
 MODES = ("real", "swapped", "blind")
-CACHE_ENTRIES = 8_000
+CACHE_ENTRIES = 2_000
 WIDE_FROM = 64
 NARROW_BATCH = 4
 WIDE_BATCH = 2
@@ -144,6 +147,7 @@ def fold_lists(
         key=short_keys(pl.col("key")),
         smiles="smiles",
         formula="formula",
+        documented=(pl.col("coconut") > 0) | (pl.col("labelled") > 0),
     )
     scores = s98_lists(fold).collect()
     novo = pl.concat(
@@ -186,7 +190,9 @@ def fold_lists(
         .unique(["molecule", "key"], keep="first", maintain_order=True)
         .with_columns(rank=pl.int_range(pl.len()).over("molecule"))
         .filter(pl.col("rank") < RIVALS)
-        .select("molecule", "rank", "key", "smiles", "s98_rank", "s98_score")
+        .select(
+            "molecule", "rank", "key", "smiles", "documented", "s98_rank", "s98_score"
+        )
         .collect()
     )
     return truths.collect(), rivals
@@ -310,13 +316,17 @@ def flat_lists(values: list[list[int]]) -> tuple[np.ndarray, np.ndarray]:
 class StructureTable:
     keys: dict[str, int]
     smiles: list[str]
+    documented: list[bool]
 
-    def add(self, key: str, smiles: str) -> int:
+    def add(self, key: str, smiles: str, documented: bool) -> int:
         found = self.keys.get(key)
         if found is None:
             found = len(self.smiles)
             self.keys[key] = found
             self.smiles.append(smiles)
+            self.documented.append(documented)
+        elif documented:
+            self.documented[found] = True
         return found
 
 
@@ -349,17 +359,20 @@ def fold_items(
         )
     )
     grouped = rivals.group_by("molecule", maintain_order=True).agg(
-        "key", "smiles", "s98_rank", "s98_score"
+        "key", "smiles", "documented", "s98_rank", "s98_score"
     )
     lists: dict[int, tuple[list[int], list[int], list[float]]] = {}
-    for molecule, keys, smiles, ranks, scores in grouped.iter_rows():
+    for molecule, keys, smiles, documented, ranks, scores in grouped.iter_rows():
         lists[molecule] = (
-            [table.add(key, item) for key, item in zip(keys, smiles, strict=True)],
+            [
+                table.add(key, item, flag)
+                for key, item, flag in zip(keys, smiles, documented, strict=True)
+            ],
             ranks,
             scores,
         )
     truth_ids = [
-        table.add(key, item)
+        table.add(key, item, False)
         for key, item in zip(items["truth_key"], items["truth_smiles"], strict=True)
     ]
     atoms, heavy, hydrogens = truth_atoms([table.smiles[i] for i in truth_ids])
@@ -406,7 +419,13 @@ def validation_pick(items: pl.DataFrame, bench: set[str]) -> pl.DataFrame:
 def add_topups(
     items: pl.DataFrame, table: StructureTable, blocked: set[str], topups
 ) -> pl.DataFrame:
-    rows = np.flatnonzero((items["rivals"].list.len() < DECOYS).to_numpy())
+    documented = np.array(table.documented)
+    needs = [
+        len(rivals) < DECOYS
+        or int(documented[np.array(rivals, np.int64)].sum()) < DOCUMENTED_BUCKET
+        for rivals in items["rivals"].to_list()
+    ]
+    rows = np.flatnonzero(needs)
     members = topups(
         items["heavy"].to_numpy()[rows], items["hydrogens"].to_numpy()[rows]
     )
@@ -418,7 +437,7 @@ def add_topups(
         for key, smiles in found:
             if key in blocked:
                 continue
-            ident = table.add(key, smiles)
+            ident = table.add(key, smiles, True)
             if ident not in own:
                 extra[row].append(ident)
                 own.add(ident)
@@ -473,7 +492,7 @@ def prepare(output: Path, device: torch.device) -> None:
     bench = bench_keys()
     held_fold = fold_keys(VALIDATION_ROOT)
     excluded = bench | held_fold
-    table = StructureTable({}, [])
+    table = StructureTable({}, [], [])
     parts = [
         fold_items(root, fold, source, output, excluded, table)
         for source, (fold, root) in enumerate(
@@ -529,9 +548,13 @@ def prepare(output: Path, device: torch.device) -> None:
     items.drop("truth_smiles", "truth_key", "truth_formula").write_parquet(
         output / ITEMS
     )
-    pl.DataFrame({"key": list(table.keys), "smiles": table.smiles}).write_parquet(
-        output / STRUCTURES
-    )
+    pl.DataFrame(
+        {
+            "key": list(table.keys),
+            "smiles": table.smiles,
+            "documented": table.documented,
+        }
+    ).write_parquet(output / STRUCTURES)
     checked = items.filter(pl.col("split") == "validation")
     wrong = checked.select(
         pl.col("rival_ranks").list.slice(0, DECOYS).list.min() < pl.col("truth_rank")
@@ -652,6 +675,7 @@ class Structures:
         frame = pl.read_parquet(directory / STRUCTURES)
         self.smiles = TextColumn(frame["smiles"])
         self.keys = TextColumn(frame["key"])
+        self.documented = frame["documented"].to_numpy()
 
 
 class Lists(Dataset):
@@ -682,6 +706,7 @@ class Lists(Dataset):
         self.topup_offsets, self.topup_values = flat_lists(frame["topups"].to_list())
         self.smiles = structures.smiles
         self.keys = structures.keys
+        self.documented = structures.documented
         self.training = split == "train"
         self.derivative_decoys = derivative_decoys and self.training
         self.mode = mode
@@ -814,12 +839,16 @@ class Lists(Dataset):
             if len(derived) + len(seeds) > target:
                 derived, seeds = [], []
         room = target - len(derived)
-        take(seeds, len(seeds), room)
-        for pool in (
-            generator.permutation(rivals[:TOP_RIVALS]),
-            generator.permutation(rivals[TOP_RIVALS:]),
-            topups,
-        ):
+        hard = take(seeds, len(seeds), room)
+        take(generator.permutation(rivals[:TOP_RIVALS]), HARD_BUCKET - hard, room)
+        documented = rivals[self.documented[rivals]]
+        take(
+            [*generator.permutation(documented), *generator.permutation(topups)],
+            DOCUMENTED_BUCKET,
+            room,
+        )
+        take(generator.permutation(rivals[TOP_RIVALS:]), BROADER_BUCKET, room)
+        for pool in (generator.permutation(rivals), topups):
             take(pool, room, room)
         chosen.extend(derived)
         for pool in (rivals, topups):
@@ -891,15 +920,14 @@ class Lists(Dataset):
 
 
 def candidate_fragments(cleavage: Cleavage, peaks) -> dict[str, np.ndarray]:
-    count = min(FRAGMENTS, len(cleavage.masses))
-    chosen = np.arange(count)
     hits, observed = fragment_hits(cleavage, peaks)
+    chosen = np.arange(min(len(hits), FRAGMENTS))
     return {
-        "members": cleavage.members[:count],
+        "members": cleavage.members[chosen],
         "ends": cut_endpoints(cleavage, chosen),
         "scalars": fragment_scalars(cleavage, chosen),
-        "hit": hits[:count],
-        "observed": observed[:count],
+        "hit": hits[chosen],
+        "observed": observed[chosen],
     }
 
 

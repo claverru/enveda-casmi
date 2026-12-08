@@ -67,36 +67,42 @@ ranker saw the structure it scores.
   `bench-ood-keys`, bench-main or bench-ead-confirm (`metric_key`, `metric_key_rdkit26`, `raw_ik14`) are dropped, and
   those keys never appear as decoys. Rivals: same formula as the truth, non-novo, deduplicated by key keeping the best
   S98 rank, ordered by S98's out-of-fold score, top 107, each with its S98 rank and score in the whole scored list (the
-  truth's too). Sampling weight `1 / rows of the key` (structure balance), × 0.4 for `enveda-180`, × 2 for COCONUT;
+  truth's too), and a documented flag (COCONUT or labelled rows of the key). Sampling weight `1 / rows of the key` (structure balance), × 0.4 for `enveda-180`, × 2 for COCONUT;
   an epoch draws as many lists as there are keys.
-- **Decoys per list (24, resampled each time):** a derivative bucket of 6 regioisomers (`--derivative-decoys`): an
-  inverse then a forward `TRANSFORMS` edit of the truth and of S98's top-2 same-formula rivals, up to 3 per seed,
-  used only when at least two seeds yield products, equal shares per seed (so the truth is never the only hub), with
-  the rival seeds forced into the list; its slots are reserved first. The rest (18 when the derivative bucket fills)
-  are drawn at random from the first 25 same-formula rivals in S98 order, then ranks 26-107, then FormulaIndex COCONUT
-  top-ups (prepare adds up to 16 per formula to lists with fewer than 24 rivals). "S98's top-25 same-formula rivals"
-  means the first 25 of the same-formula list, not the same-formula rows inside S98's overall top 25; the stored
-  overall rank keeps the other reading available. 15% of lists are cut to 6-24 candidates, and a short list drops the
-  derivative bucket when it and its seeds do not fit; order is random. Fill rate on 500 sampled training lists:
-  6 derivatives 20%, 4 5%, 3 32%, 2 24%, 0 20% (mean 2.8). Equal shares cap every seed at the smallest seed's yield,
-  so three filled seeds with one product each give 3.
+- **Decoys per list (24, resampled each time), four buckets filled in order:** a derivative bucket of up to 4
+  regioisomers (`--derivative-decoys`): an inverse then a forward `TRANSFORMS` edit of the truth and of S98's top-2
+  same-formula rivals, up to 2 per seed, used only when at least two seeds yield products, equal shares per seed
+  (`4 // seeds filled`, capped by the smallest yield; so the truth is never the only hub), with the rival seeds
+  forced into the list; its slots are reserved first. Then hard 12 (the forced seeds plus random rivals from the
+  first 25 same-formula rivals in S98 order), documented 4 (rivals with COCONUT or labelled rows, then FormulaIndex
+  COCONUT top-ups), broader 4 (random from ranks 26-107), and any room left from all rivals at random, then top-ups.
+  Prepare adds up to 16 top-ups per formula to lists with fewer than 4 documented rivals or fewer than 24 rivals.
+  "S98's top-25 same-formula rivals" means the first 25 of the same-formula list, not the same-formula rows inside
+  S98's overall top 25; the stored overall rank keeps the other reading available. 15% of lists are cut to 6-24
+  candidates, and a short list drops the derivative bucket when it and its seeds do not fit; order is random. Mix on
+  400 sampled training lists (`--derivative-decoys`): per list 12.48 decoys from the first 25 rivals, 7.39 from ranks
+  26-107, 2.09 derivatives, .05 top-ups, 5.84 documented (overlapping the others); derivatives 0 / 2 / 3 / 4 in 102 /
+  76 / 203 / 19 lists; 2.8% of lists hold a top-up.
 - **Spectra per list:** 55% one, else 2-8 at random; 30% collision-energy dropout per spectrum; ±10% intensity jitter.
 - **Validation:** 2,048 fold-0 molecules (1,024 COCONUT, 1,024 not, no `enveda-180`, no bench keys, at least 24
   rivals, one per key), truth + S98's top-24 same-formula rivals, the first 8 spectra, fixed order. Three sets are
   built once per run (8 workers, ~35 s) and reused: real, swapped (each list gets the next list's spectra, matching
-  recomputed) and blind (peaks removed, precursor and metadata kept).
+  recomputed) and blind (peaks removed, precursor and metadata kept). Swapped and blind top-1 are also split by
+  COCONUT and other truths (`val/swapped_coconut_top1`, `val/swapped_other_top1`, `val/blind_coconut_top1`,
+  `val/blind_other_top1`), so a documented-structure prior shows on either side.
 - **S98 #1 and S98-wrong:** inside the final list, the candidate with the best S98 rank among the non-truth
   candidates is S98's rival; the list is S98-wrong when that rival outranks the truth. `val/s98_wrong_pref` is the
   share of S98-wrong lists where the truth's logit beats that rival's; the evaluator's pairwise table uses the same
   rule on seat order.
 - **data-v4 stats:** 236,154 training lists (the same molecules as data-v3), 2,048 validation (same keys as data-v3),
   8.44M structures; 0 key overlap with fold 0 and every bench after exclusion. 97.1% of training lists have at least
-  18 rivals, 96.0% at least 24 (median 102), 0.3% need top-ups; S98 ranks the truth above every same-formula rival in
+  18 rivals, 96.0% at least 24 (median 102); S98 ranks the truth above every same-formula rival in
   90.4% of training lists, and 19.7% of validation lists are S98-wrong. Truth-to-rival Morgan (r2, 2048) Tanimoto over
   the first 24 rivals, median over 2,000 training lists: max .579, mean .315 (data-v3 on the same code: .575, .328), so
   S98's rivals are no closer to the truth by fingerprint than the bernoulli rivals.
 - **Batches:** the sampler groups lists by padded width (16, 24, … 80; a list's candidates share the truth's heavy-atom
-  count): 4 lists per micro-batch below width 64, 2 from 64. 24 loader workers, unordered delivery.
+  count): 4 lists per micro-batch below width 64, 2 from 64. 24 loader workers, unordered delivery, list caches
+  capped at 2,000 entries per worker.
 
 ## Model
 
@@ -113,10 +119,14 @@ dropped. Without gradients (validation, the frozen phase) the eager encoder runs
   cut-bond pair states + graph scalars, plus `ctx_to_frag(ctx)`.
 - **Forward fragment head (replaces v1's unconditioned lability head):** from the conditioned fragment vector, an
   existence logit and an intensity logit; `p_exist` = sigmoid, ŷ = sigmoid (predicted sqrt relative intensity). Run
-  on each candidate's first 128 fragments and on the fragment matched to each query peak. Trained on all valid
-  fragments of the truth: BCE of existence against `frag_hit` (positive and negative means, .5 each), Smooth-L1 of ŷ
-  against `frag_obs`, and 1 − cos(ŷ, `frag_obs`) on truths with at least one hit; weight .5 (`train/fwd_loss`,
-  `val/fwd_bce`, `val/fwd_cos`).
+  on each candidate's first 128 fragments in engine order (bridges, then ring pairs, then bridge pairs; 51.75% of
+  truths have more, and the cut keeps 99.7% of bridges and 87.3% of ring pairs on 500 fold-0 truths) and on the
+  fragment matched to each query peak, searched over all fragments. The kept set never looks at the spectrum: picking
+  matched fragments first inflated the kept bridge pairs' hit rate from .11 to .60, so the head learned the wrong
+  lability order and the pool differed between real and blind spectra. Trained on the truth's 128 fragments: BCE of
+  existence against `frag_hit` and Smooth-L1 (β .1) of ŷ against `frag_obs`, each as the mean of the positive mean
+  and the negative mean, and 1 − cos(ŷ, `frag_obs`) on truths with at least one hit; weight .5 (`train/fwd_loss`, `val/fwd_bce`,
+  `val/fwd_int`, `val/fwd_cos`).
 - **Observed peak tokens (64):** peak token + (explained) fragment vector and its (logit, p_exist, ŷ), or a learned
   unexplained vector, + the 14 features + the peak contrast across the list's candidates: p − list mean p, p − list
   max p, ŷ − list mean ŷ, ŷ − list max ŷ (an unexplained peak counts as 0; the brief's "ŷ − list_mean_p" is read as
@@ -127,17 +137,18 @@ dropped. Without gradients (validation, the frozen phase) the eager encoder runs
   each of the 64 peak-aligned slots (padding candidates masked), followed by a list-centred contrast residual
   `h + W(h − mean over candidates)`; the 16 unmatched slots are not mixed across candidates (they are not aligned); a
   second per-candidate layer; attention pooling with log peak score (observed) or log ŷ (unmatched) as prior.
-- **Forward-consistency scalars (8) over the 128 fragments, plus list-centred copies:** cos(ŷ, `frag_obs`);
+- **Forward-consistency scalars (7) over the 128 fragments, plus list-centred copies:** cos(ŷ, `frag_obs`);
   entropy similarity of the L1-normalised ŷ and `frag_obs` (0 with no hit); missing intensity share Σŷ·miss / Σŷ;
-  missing probability share Σp·miss / Σp; max p over missed fragments; mean of the 3 largest missed ŷ; observed recall
-  Σŷ·hit / Σŷ; observed precision Σ score · ŷ(peak's fragment) / Σ score over the query peaks.
-- **Candidate vector:** [pooled peaks, global, 7 summary scalars (now with p_exist), 16 consistency scalars]. Global
+  missing probability share Σp·miss / Σp; max p over missed fragments; mean of the 3 largest missed ŷ;
+  observed precision Σ score · ŷ(peak's fragment) / Σ score over the query peaks. Observed recall Σŷ·hit / Σŷ is left
+  out: it is 1 minus the missing intensity share.
+- **Candidate vector:** [pooled peaks, global, 7 summary scalars (now with p_exist), 14 consistency scalars]. Global
   is unchanged: MLP of [molecule, query, product, cosine] (dropping it lowered P(truth > S98 rival) on bench-main and
   Gate 4). 2 listwise layers across candidates → logit. CE with label smoothing .02 over valid candidates.
 - **Optimiser:** AdamW (.9, .95), weight decay .01 on matrices, heads 3e-4, backbone 1e-4 (warm-up 500), GraphEncoder
   frozen (run without gradients) for 250 steps then warm-up 500 to 3e-5; bf16, clip 1.0, 8 micro-batches a step.
-  Validation every 2,000 steps (`val/loss`, `top1`, `coconut_top1`, `mrr25`, `s98_wrong_pref`, `fwd_bce`, `fwd_cos`,
-  `swapped_top1`, `blind_top1`); early stop on `val/loss` (min delta .002, patience 2); cooldown from
+  Validation every 2,000 steps (`val/loss`, `top1`, `coconut_top1`, `mrr25`, `s98_wrong_pref`, `fwd_bce`, `fwd_int`,
+  `fwd_cos`, and `top1`, `coconut_top1`, `other_top1` on the swapped and blind sets); early stop on `val/loss` (min delta .002, patience 2); cooldown from
   `constant-best.ckpt` over clamp(.15 × best step, 1,000, 4,000) steps with its AdamW state; export
   `cleavage-ranker.pt`.
 
@@ -197,41 +208,43 @@ constant phase to step 12,000 (best step 8,000, val/loss 1.468), cooldown 1,200 
 
 ## Profile
 
-v2, 2026-12-08, the training code of `d85ff7c` (profiled just before that commit; later changes there touch only the evaluator and the scorer's checks), data-v4, RTX 3090 (idle before), Ryzen 9
-9950X3D (16 cores, 32 threads); `profile --output outputs/experiments/cleavage-ranker/profile-v4/profile.json`.
+v2, 2026-12-08, the training code of the commit that adds this section (review fixes: engine-order fragment cut,
+balanced decoy buckets, balanced β .1 intensity loss, 7 consistency scalars, 2,000-entry caches), data-v4, RTX 3090
+(idle before), Ryzen 9 9950X3D (16 cores, 32 threads); `profile --output
+outputs/experiments/cleavage-ranker/profile-v4/profile.json`, then `profile-v4/final-checks.json` (validation step,
+training loop) and a 24-worker repeat of the loop.
 
 | Read | Value |
 |---|---|
 | Truth's explained intensity share, real → swapped spectra (engine, 511 fold-0 lists) | .512 → .152 |
-| List build in one process | 40 ms with derivative decoys, 15 ms without (v1: 27 / 15) |
-| Loader, 24 workers, unordered | 58 lists/s (15.2 batches/s); 1,500 batches: workers' PSS 7.2 GB in total (max .35 GB), main .8 GB, caches capped at 8,000 entries |
-| GPU per micro-batch, compiled (forward + backward) | width 16 41 ms, 24 54 ms, 32 69 ms, 40 90 ms, 48 111 ms, 56 135 ms (4 lists); 64 94 ms, 72 127 ms, 80 130 ms (2 lists) |
-| GPU per list, weighted by the sampler's width mix (52% at width 24, 28% at 32) | 16.8 ms (~60 lists/s; v1 15.7 ms) |
+| List build in one process | 34 ms with derivative decoys, 15 ms without |
+| Loader alone, 16 workers, unordered, 2,000-entry caches | 74.7 lists/s (19.4 batches/s) |
+| Peak RSS | main 9.4 GB (three prebuilt validation sets), largest worker 8.1 GB (RSS counts pages shared with main; 24 workers at 8,000 entries had 7.2 GB PSS in total) |
+| GPU per micro-batch, compiled (forward + backward) | width 16 41 ms, 24 53 ms, 32 66 ms, 40 90 ms, 48 111 ms, 56 135 ms (4 lists); 64 94 ms, 72 111 ms, 80 129 ms (2 lists) |
+| GPU per list, weighted by the sampler's width mix (51% at width 24, 28% at 32) | 16.4 ms (~61 lists/s) |
 | Peak VRAM by width | 1.8 GB (16) to 9.2 GB (56 and 80) |
-| 50-batch smoke | loss 3.83 → 2.78, 0 NaN, every parameter has a finite gradient, including `ctx_in`, `ctx_to_frag`, the forward head, `forward_in`, `contrast_in`, `unmatched_in`/`unmatched_emb`, the axial layer and its contrast |
-| Fold-0 validation after the smoke: top-1 / swapped / blind (chance .04) | .164 / .031 / .029 (a breakage check only: after 50 batches every read sits near chance; the fit's validation is the real read) |
-| `validation_step` on the three prebuilt sets (smoke weights) | every `val/*` finite: loss 2.787, mrr25 .326, coconut_top1 .088, fwd_bce .682, fwd_cos .365 (2,009 truths with a hit), s98_wrong_pref .490 (402 S98-wrong lists) |
-| Training loop, loader and GPU together, compiled, 200 micro-batches after 60 warm-up | 0.64 s per 8-micro-batch step, 49 lists/s, peak VRAM 9.2 GB (`profile-v4/final-checks.json`) |
-| Validation | build 35 s once; 13-14 s per pass, three passes |
-| Profile process peak RSS | main 9.5 GB (three prebuilt validation sets with fragment fields) |
+| 50-batch smoke | 0 NaN, every parameter has a finite gradient; validation loss 2.865 after it (ln 25 = 3.22) |
+| Fold-0 validation after the smoke: top-1 / coconut / other (chance .04) | real .178 / .106 / .249; swapped .027 / .025 / .028; blind .040 / .043 / .037 |
+| `validation_step` on the three prebuilt sets (smoke weights) | every `val/*` finite: loss 2.865, mrr25 .338, fwd_bce .679, fwd_int .162, fwd_cos .366 (2,009 truths with a hit), s98_wrong_pref .468 (402 S98-wrong lists) |
+| Training loop, loader and GPU together, compiled, 200 micro-batches after 60 warm-up | 24 workers: 0.62 s per 8-micro-batch step, 50 lists/s; 16 workers: 0.79 s, 39 lists/s (so the default stays 24); peak VRAM 9.2 GB |
+| Validation | build 34 s once; 13 s per pass, three passes |
+| Derivatives per list (500 training lists) | 0 / 2 / 3 / 4 in 101 / 123 / 250 / 26 |
 
 The 10 GraphEncoder `global_*` biases that do not move are dead in the pretrained weights (v1 profile: their global
 path gets no gradient even from the encoder's own output); their matrices move only by weight decay. Every other
-parameter moves. The loader (58 lists/s) and the GPU (~60) run at about the same rate.
+parameter moves.
 
-The evaluator ran end to end on the smoke weights (`profile-v4/eval-smoke.json`; no conclusions from smoke weights):
-370 bench-main, 143 Gate 4, 391 fold-0 class-2 and 109 fold-0 class-3 derivative-truth molecules inside same-formula
-groups of at least 2. At λ 0 the rank family reproduces S98's bench-main MRR@25 (.7517) and S94's fold-0 class-2 read
-(.8266). The report has no NaN.
+The evaluator ran end to end on the smoke weights (`profile-v4/eval-smoke.json`, 0 non-finite values; no conclusions
+from smoke weights): 370 bench-main, 143 Gate 4, 391 fold-0 class-2 and 109 fold-0 class-3 derivative-truth molecules
+inside same-formula groups of at least 2. At λ 0 the rank family reproduces S98's bench-main MRR@25 (.7517).
 
 ## Launch
 
-Not launched; the user launches it. ETA: 0.64 s per step measured with the loader and GPU together (~31 lists a step,
-3.86 per micro-batch × 8; v1 trained at the same 0.64 s), plus ~41 s of validation every 2,000 steps: ~22 min per
-2,000 steps. An epoch of 198k lists is ~6.4k steps (~70 min). Early stopping needs 4,000 steps past the best. If the
-best lands between 6k and 16k steps (v1: 8k), the constant phase runs 10k-20k steps and the cooldown 1k-4k, so
-11k-24k steps or about 2.0-4.3 h, plus ~2 min of compilation and validation build at the start. RAM: main ~10 GB
-plus ~10 GB of worker PSS at the cache cap; VRAM ≤ 9.2 GB.
+Not launched; the user launches it. ETA: 0.62 s per step measured with the loader and GPU together (~31 lists a
+step), plus ~40 s of validation every 2,000 steps: ~21 min per 2,000 steps. An epoch of 198k lists is ~6.4k steps
+(~68 min). Early stopping needs 4,000 steps past the best. If the best lands between 6k and 16k steps (v1: 8k), the
+constant phase runs 10k-20k steps and the cooldown 1k-4k, so 11k-24k steps or about 2.0-4.3 h, plus ~2 min of
+compilation and validation build at the start. RAM: main ~10 GB plus under ~7 GB of worker PSS; VRAM ≤ 9.2 GB.
 
 ```bash
 cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-v2 > outputs/experiments/cleavage-ranker/logs/fit-v2.log 2>&1 &

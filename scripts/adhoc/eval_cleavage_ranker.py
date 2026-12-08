@@ -630,7 +630,7 @@ class EvalCleavageRanker(CLISettings):
                     "scaling": scaling,
                     "lambda": weight,
                     "mu": iceberg,
-                    **{k: float(v) for k, v in values.items() if v is not None},
+                    **{k: None if v is None else float(v) for k, v in values.items()},
                 }
             )
         return rows
@@ -676,7 +676,9 @@ class EvalCleavageRanker(CLISettings):
         frame = within.with_columns(
             delta=pl.col("cleavage_rr") - pl.col("s98_rr"),
             size_bin=pl.col("size").cut([2, 4, 9], labels=["2", "3-4", "5-9", "10+"]),
-            spread_bin=pl.col("spread").qcut(3, labels=["low", "mid", "high"]),
+            spread_bin=pl.col("spread").qcut(
+                3, labels=["low", "mid", "high"], allow_duplicates=True
+            ),
             share_bin=pl.col("truth_share").cut(
                 [0.25, 0.5], labels=["<.25", ".25-.5", ">=.5"]
             ),
@@ -805,7 +807,8 @@ class EvalCleavageRanker(CLISettings):
                 name: {
                     k: fusion[label][name][k] - base[k]
                     for k in SLICES
-                    if k in fusion[label][name] and k in base
+                    if fusion[label][name].get(k) is not None
+                    and base.get(k) is not None
                 }
                 for name, rows in tables.items()
                 if name in fusion[label]

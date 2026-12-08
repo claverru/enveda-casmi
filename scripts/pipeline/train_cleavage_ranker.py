@@ -457,24 +457,27 @@ class Profile(BaseModel):
         loaders = validation_loaders(self.data)
         read = {"build_seconds": time.perf_counter() - started}
         module.eval()
-        names = ("top1", "swapped_top1", "blind_top1")
+        names = ("", "swapped_", "blind_")
         for name, loader in zip(names, loaders, strict=True):
-            hits, total, losses = 0, 0, []
+            tops, kinds, losses = [], [], []
             started = time.perf_counter()
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 for batch in loader:
                     batch = batch_to(batch, device)
                     logits, _ = module.model(batch)
-                    hits += int((ranks(logits, batch["label"]) == 1).sum())
-                    total += len(batch["label"])
+                    tops.append(ranks(logits, batch["label"]) == 1)
+                    kinds.append(batch["coconut"])
                     losses.append(
                         list_losses(
                             logits, batch["candidate_valid"], batch["label"], 0.0
                         )
                     )
-            read[name] = hits / total
-            read[f"{name}_seconds"] = time.perf_counter() - started
-            if name == "top1":
+            top, coconut = torch.cat(tops).float(), torch.cat(kinds)
+            read[f"{name}top1"] = float(top.mean())
+            read[f"{name}coconut_top1"] = float(top[coconut].mean())
+            read[f"{name}other_top1"] = float(top[~coconut].mean())
+            read[f"{name}seconds"] = time.perf_counter() - started
+            if not name:
                 read["loss"] = float(torch.cat(losses).mean())
         module.train()
         return {"validation_after_smoke": read}
