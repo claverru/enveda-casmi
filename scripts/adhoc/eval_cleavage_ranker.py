@@ -50,7 +50,6 @@ BASELINES = {
 MODES = ("real", "swapped", "blind", "blind_no_molecule")
 LISTS_PER_BATCH = 8
 SWAP_FLAG = 0.08
-GO_TOP1 = {"main": 0.30, "ead": 0.28}
 ICEBERG_WEIGHTS = (0.0, 0.25, 0.5, 1.0, 2.0)
 SCALINGS = ("centred", "zscore")
 SLICES = (
@@ -713,7 +712,7 @@ class EvalCleavageRanker(CLISettings):
             )
         return found
 
-    def decision(self, benches: dict, report: dict) -> dict:
+    def decision(self, benches: dict) -> dict:
         scale = float(
             np.std(
                 np.concatenate(
@@ -814,33 +813,7 @@ class EvalCleavageRanker(CLISettings):
             }
             for label in picks
         }
-        go = {
-            "top1": {
-                name: {
-                    "cleavage_true_zero_leak_top1": report[name]["within_group"][
-                        "true_zero_leak"
-                    ]["cleavage_top1"],
-                    "bar": GO_TOP1[name],
-                    "pass": report[name]["within_group"]["true_zero_leak"][
-                        "cleavage_top1"
-                    ]
-                    >= GO_TOP1[name],
-                }
-                for name in BENCHES
-            },
-            "swapped_minus_chance": {
-                name: report[name]["within_group"]["all"]["swapped_minus_chance"]
-                for name in benches
-            },
-            "fusion_positive_both": all(
-                gains["s98_cleavage"][name]["all"] > 0 for name in BENCHES
-            ),
-        }
-        return {
-            "fusion": fusion,
-            "gains": gains,
-            "go_bar": go,
-        }
+        return {"fusion": fusion, "gains": gains}
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda")
@@ -864,7 +837,7 @@ class EvalCleavageRanker(CLISettings):
                 "breakdown": self.breakdown(within),
                 "timing": data["timing"],
             }
-        report |= self.decision(benches, report)
+        report |= self.decision(benches)
         self.output.parent.mkdir(parents=True, exist_ok=True)
         self.output.write_text(json.dumps(report, indent=2) + "\n")
         pl.concat([data["groups"] for data in benches.values()]).write_parquet(

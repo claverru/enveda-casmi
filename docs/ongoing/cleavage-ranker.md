@@ -54,6 +54,9 @@ ranker saw the structure it scores.
   row per list, 0 non-finite scores.
 - **Cost:** 1,074 s of GPU scoring for the 25 blocks (39-49 s each, RTX 3090), ~25 min wall with checkpoint and cache
   loads.
+- **Scope of "out of fold":** the S98 ranker side is strictly out of fold. The upstream inputs inside each
+  `fold{f}-definitive` pack (joint predictions, GLACIER peaks) were not re-audited here; the fold-0 forward-model leak
+  note concerned earlier GLACIER weights.
 
 ## Data
 
@@ -74,7 +77,9 @@ ranker saw the structure it scores.
   top-ups (prepare adds up to 16 per formula to lists with fewer than 24 rivals). "S98's top-25 same-formula rivals"
   means the first 25 of the same-formula list, not the same-formula rows inside S98's overall top 25; the stored
   overall rank keeps the other reading available. 15% of lists are cut to 6-24 candidates, and a short list drops the
-  derivative bucket when it and its seeds do not fit; order is random.
+  derivative bucket when it and its seeds do not fit; order is random. Fill rate on 500 sampled training lists:
+  6 derivatives 20%, 4 5%, 3 32%, 2 24%, 0 20% (mean 2.8). Equal shares cap every seed at the smallest seed's yield,
+  so three filled seeds with one product each give 3.
 - **Spectra per list:** 55% one, else 2-8 at random; 30% collision-energy dropout per spectrum; ±10% intensity jitter.
 - **Validation:** 2,048 fold-0 molecules (1,024 COCONUT, 1,024 not, no `enveda-180`, no bench keys, at least 24
   rivals, one per key), truth + S98's top-24 same-formula rivals, the first 8 spectra, fixed order. Three sets are
@@ -151,7 +156,8 @@ take the next molecule with a different truth key.
 - **Fusion:** S98 rank (−α ln(seat + 1), α 1) or S98 log-probability, + λ × the cleavage logits raw-centred or
   list z-scored within each group, λ ∈ (.05, .10, .15, .25, .50), fixed before reading; + μ × ICEBERG on the bench
   suites. Weights picked on bench-main with λ > 0, gains against the same family's λ 0 base, checked on the other
-  three suites. Ties rank pessimistically everywhere.
+  three suites. Ties rank pessimistically everywhere. The report carries no pass/fail bar: local reads catch
+  breakage, the board decides.
 
 ## v1 results (2026-12-08)
 
@@ -204,6 +210,8 @@ v2, 2026-12-08, the training code of `d85ff7c` (profiled just before that commit
 | Peak VRAM by width | 1.8 GB (16) to 9.2 GB (56 and 80) |
 | 50-batch smoke | loss 3.83 → 2.78, 0 NaN, every parameter has a finite gradient, including `ctx_in`, `ctx_to_frag`, the forward head, `forward_in`, `contrast_in`, `unmatched_in`/`unmatched_emb`, the axial layer and its contrast |
 | Fold-0 validation after the smoke: top-1 / swapped / blind (chance .04) | .164 / .031 / .029 (a breakage check only: after 50 batches every read sits near chance; the fit's validation is the real read) |
+| `validation_step` on the three prebuilt sets (smoke weights) | every `val/*` finite: loss 2.787, mrr25 .326, coconut_top1 .088, fwd_bce .682, fwd_cos .365 (2,009 truths with a hit), s98_wrong_pref .490 (402 S98-wrong lists) |
+| Training loop, loader and GPU together, compiled, 200 micro-batches after 60 warm-up | 0.64 s per 8-micro-batch step, 49 lists/s, peak VRAM 9.2 GB (`profile-v4/final-checks.json`) |
 | Validation | build 35 s once; 13-14 s per pass, three passes |
 | Profile process peak RSS | main 9.5 GB (three prebuilt validation sets with fragment fields) |
 
@@ -218,12 +226,12 @@ groups of at least 2. At λ 0 the rank family reproduces S98's bench-main MRR@25
 
 ## Launch
 
-Not launched; the user launches it. ETA: ~31 lists a step (3.86 per micro-batch × 8). At the loader's 58 lists/s that
-is 0.53 s, and v1's training ran 12% slower than its profile (0.64 s against 0.57), so ~0.6 s per step. Add ~41 s of
-validation every 2,000 steps: ~21 min per 2,000 steps. An epoch of 198k lists is ~6.4k steps (~65 min). Early
-stopping needs 4,000 steps past the best. If the best lands between 6k and 16k steps (v1: 8k), the constant phase
-runs 10k-20k steps and the cooldown 1k-4k, so 11k-24k steps or about 1.9-4.2 h, plus ~2 min of compilation and
-validation build at the start. RAM: main ~10 GB plus ~10 GB of worker PSS at the cache cap; VRAM ≤ 9.2 GB.
+Not launched; the user launches it. ETA: 0.64 s per step measured with the loader and GPU together (~31 lists a step,
+3.86 per micro-batch × 8; v1 trained at the same 0.64 s), plus ~41 s of validation every 2,000 steps: ~22 min per
+2,000 steps. An epoch of 198k lists is ~6.4k steps (~70 min). Early stopping needs 4,000 steps past the best. If the
+best lands between 6k and 16k steps (v1: 8k), the constant phase runs 10k-20k steps and the cooldown 1k-4k, so
+11k-24k steps or about 2.0-4.3 h, plus ~2 min of compilation and validation build at the start. RAM: main ~10 GB
+plus ~10 GB of worker PSS at the cache cap; VRAM ≤ 9.2 GB.
 
 ```bash
 cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-v2 > outputs/experiments/cleavage-ranker/logs/fit-v2.log 2>&1 &
