@@ -1,4 +1,6 @@
 import json
+import time
+from itertools import combinations, product
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +8,7 @@ import polars as pl
 import torch
 from pydantic import Field
 from pydantic_settings import CliApp
+from scipy.stats import spearmanr
 
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.data.spectra import clean_peaks, spectrum_features
@@ -33,8 +36,19 @@ BASELINES = {
     "gsegnn": ("gsegnn_scores_{}.parquet", "gs_ent"),
     "metfrag": ("metfrag_scores_{}.parquet", "mf_ent"),
 }
+MODES = ("real", "swapped", "blind", "blind_no_molecule")
 LISTS_PER_BATCH = 8
 SWAP_FLAG = 0.08
+GO_TOP1 = {"main": 0.30, "ead": 0.28}
+ICEBERG_WEIGHTS = (0.0, 0.25, 0.5, 1.0, 2.0)
+SLICES = (
+    "all",
+    "true_zero_leak",
+    "true_zero_leak_coconut",
+    "class1",
+    "class2",
+    "class3",
+)
 
 
 def bench_spectra(test: Path) -> dict[str, dict[str, np.ndarray]]:
@@ -64,6 +78,11 @@ def bench_spectra(test: Path) -> dict[str, dict[str, np.ndarray]]:
         part["intensities"] = part["intensities"][:, :width]
         found[molecule] = part
     return found
+
+
+def blind(spectra: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    empty = np.zeros((len(spectra["precursors"]), 1), np.float32)
+    return spectra | {"mzs": empty, "intensities": empty}
 
 
 def s98_logprobs(run: Path) -> dict[str, list[tuple[dict[str, float], float]]]:
@@ -101,15 +120,34 @@ def baseline_value(mapping: dict, mid: str, smiles: str) -> float:
     return -np.inf if value is None or not np.isfinite(value) else float(value)
 
 
+def centred(values: np.ndarray) -> np.ndarray:
+    finite = np.isfinite(values)
+    if not finite.any():
+        return np.zeros(len(values))
+    return np.where(finite, values - values[finite].mean(), 0.0)
+
+
+def slice_masks(frame: pl.DataFrame) -> dict[str, pl.Expr]:
+    return {
+        "all": pl.lit(True),
+        "true_zero_leak": pl.col("true_zero_leak"),
+        "true_zero_leak_coconut": pl.col("true_zero_leak") & pl.col("coconut"),
+        "class1": pl.col("stratum").str.starts_with("class1"),
+        "class2": pl.col("stratum") == "zero_lib_class2",
+        "class3": pl.col("stratum") == "zero_lib_class3",
+    }
+
+
 class EvalCleavageRanker(CLISettings):
     model_config = describe(
-        "Score S98's bench top-25 lists with a cleavage ranker: within the truth's "
-        "same-formula group, top-1 and MRR@25 against S98's own order and the ICEBERG, "
-        "GS-EGNN and MetFrag-lite scores, the swapped-spectrum top-1, and the RRF k=0 "
-        "fusions -alpha ln(rank) + lambda c and mean S98 unit log-probability + "
-        "lambda c, c the cleavage logits centred within every same-formula group of "
-        "the top 25 (lambda grid fixed before reading Gate 4; lambda 0 of the rank "
-        "family reproduces S98)"
+        "Score S98's bench top-25 lists (bench-main, Gate 4) with a cleavage ranker "
+        "inside every same-formula group: top-1 and MRR@25 against S98's order and the "
+        "ICEBERG, GS-EGNN and MetFrag-lite scores; swapped, spectrum-blind and "
+        "blind-without-molecule-embedding top-1 against chance; fusions of S98 (-alpha "
+        "ln(rank) or mean unit log-probability) with lambda x centred cleavage logits "
+        "and mu x ICEBERG, weights picked on bench-main and checked on Gate 4; "
+        "correlations, win/loss breakdowns against S98 and timings. Writes the report "
+        "JSON and a per-group parquet beside it"
     )
 
     weights: Path = Field(description="cleavage-ranker.pt")
@@ -126,8 +164,23 @@ class EvalCleavageRanker(CLISettings):
         model.load_state_dict(saved["state_dict"])
         return model.to(device).eval()
 
-    def score_lists(self, model, lists: list[tuple], device) -> list[np.ndarray]:
-        found = []
+    def score_lists(
+        self, model, lists: list[tuple], device, hide_molecule: bool
+    ) -> tuple[list[np.ndarray], list[np.ndarray], float]:
+        dim = model.graph.config.dim
+
+        def drop_molecule(_, inputs):
+            values = inputs[0].clone()
+            values[:, :dim] = 0
+            values[:, 2 * dim :] = 0
+            return (values,)
+
+        hook = (
+            model.global_in.register_forward_pre_hook(drop_molecule)
+            if (hide_molecule)
+            else None
+        )
+        logits_found, shares, seconds = [], [], 0.0
         for start in range(0, len(lists), LISTS_PER_BATCH):
             chunk = lists[start : start + LISTS_PER_BATCH]
             generator = np.random.default_rng(0)
@@ -139,22 +192,38 @@ class EvalCleavageRanker(CLISettings):
                 name: value.to(device) if torch.is_tensor(value) else value
                 for name, value in collate(items).items()
             }
+            torch.cuda.synchronize()
+            started = time.perf_counter()
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 logits, _ = model(batch)
+            torch.cuda.synchronize()
+            seconds += time.perf_counter() - started
             for row, (cleavages, _) in enumerate(chunk):
-                found.append(logits[row, : len(cleavages)].float().cpu().numpy())
-        return found
+                logits_found.append(logits[row, : len(cleavages)].float().cpu().numpy())
+                item = items[row]
+                weight = item["peak_score"][: item["peak_count"]] ** 2
+                explained = item["physics"][:, : item["peak_count"], 0]
+                total = weight.sum()
+                shares.append(
+                    (explained * weight).sum(axis=1) / total
+                    if total > 0
+                    else np.zeros(len(cleavages))
+                )
+        if hook is not None:
+            hook.remove()
+        return logits_found, shares, seconds
 
     def bench(self, name: str, model, device) -> dict:
         folder, run = BENCHES[name]
-        submission = run / "submission-s98.csv"
         logprobs = s98_logprobs(run)
-        meta = pl.read_parquet(folder / "metadata.parquet")
+        meta = pl.read_parquet(folder / "metadata.parquet").with_columns(
+            pl.col("molecule_id").cast(pl.String)
+        )
         spectra = bench_spectra(folder / "test.parquet")
         guesses = {
             str(mid): parse_guesses(smiles or "")[:MAX_GUESSES]
             for mid, smiles in pl.read_csv(
-                submission, schema_overrides={"molecule_id": pl.String}
+                run / "submission-s98.csv", schema_overrides={"molecule_id": pl.String}
             ).iter_rows()
         }
         keys: dict[str, str | None] = {}
@@ -163,101 +232,133 @@ class EvalCleavageRanker(CLISettings):
             keys,
         )
         cleavages: dict[str, object] = {}
-
-        def cleavage(smiles: str):
-            if smiles not in cleavages:
-                cleavages[smiles] = cleavage_of(smiles)
-            return cleavages[smiles]
-
+        started = time.perf_counter()
+        for items in guesses.values():
+            for smiles in items:
+                if smiles not in cleavages:
+                    cleavages[smiles] = cleavage_of(smiles)
+        cleave_seconds = time.perf_counter() - started
         order = meta["molecule_id"].to_list()
-        groups, lists, owners = [], [], []
-        for place, row in enumerate(meta.iter_rows(named=True)):
-            mid = str(row["molecule_id"])
+        groups, lists = [], {mode: [] for mode in MODES}
+        for place, mid in enumerate(order):
             if mid not in spectra:
                 continue
-            swapped_id = order[(place + 1) % len(order)]
+            other = order[(place + 1) % len(order)]
             members: dict[tuple, list[int]] = {}
             for seat, smiles in enumerate(guesses.get(mid, [])):
-                found = cleavage(smiles)
+                found = cleavages[smiles]
                 if found is not None:
                     members.setdefault(heavy_signature(found.graph), []).append(seat)
             for seats in members.values():
-                if len(seats) < 2:
+                if len(seats) < 2 or other not in spectra:
                     continue
-                group = [cleavage(guesses[mid][s]) for s in seats]
+                group = [cleavages[guesses[mid][s]] for s in seats]
                 groups.append((mid, seats))
-                lists.append((group, spectra[mid]))
-                owners.append(("real", len(groups) - 1))
-                if swapped_id in spectra:
-                    lists.append((group, spectra[swapped_id]))
-                    owners.append(("swapped", len(groups) - 1))
-        scored = self.score_lists(model, lists, device)
-        real = [None] * len(groups)
-        swapped = [None] * len(groups)
-        for (kind, group), values in zip(owners, scored, strict=True):
-            (real if kind == "real" else swapped)[group] = values
-        baselines = {
-            label: pl.read_parquet(FORWARD / pattern.format(name)).select(
-                "molecule_id", "smiles", column
+                lists["real"].append((group, spectra[mid]))
+                lists["swapped"].append((group, spectra[other]))
+                lists["blind"].append((group, blind(spectra[mid])))
+                lists["blind_no_molecule"].append((group, blind(spectra[mid])))
+        scored, shares, gpu_seconds = {}, None, 0.0
+        for mode in MODES:
+            values, found_shares, seconds = self.score_lists(
+                model, lists[mode], device, mode == "blind_no_molecule"
             )
-            for label, (pattern, column) in BASELINES.items()
-        }
+            scored[mode] = values
+            if mode == "real":
+                shares, gpu_seconds = found_shares, seconds
         baseline_maps = {
             label: {
-                (str(mid), smiles): value for mid, smiles, value in frame.iter_rows()
+                (str(mid), smiles): value
+                for mid, smiles, value in pl.read_parquet(
+                    FORWARD / pattern.format(name)
+                )
+                .select("molecule_id", "smiles", column)
+                .iter_rows()
             }
-            for label, frame in baselines.items()
+            for label, (pattern, column) in BASELINES.items()
         }
-        rows = []
         truth_keys = {
-            str(r["molecule_id"]): r.get("metric_key_rdkit26") or keys.get(r["smiles"])
+            r["molecule_id"]: r.get("metric_key_rdkit26") or keys.get(r["smiles"])
             for r in meta.iter_rows(named=True)
         }
+        records = []
         for index, (mid, seats) in enumerate(groups):
             seat_keys = [keys.get(guesses[mid][s]) for s in seats]
-            answer = truth_keys[mid]
-            if answer not in seat_keys:
-                continue
-            truth = seat_keys.index(answer)
-            size = len(seats)
-            record = {"molecule_id": mid, "size": size}
+            truth = (
+                seat_keys.index(truth_keys[mid]) if truth_keys[mid] in seat_keys else -1
+            )
+            records.append(
+                {
+                    "bench": name,
+                    "molecule_id": mid,
+                    "seats": seats,
+                    "size": len(seats),
+                    "truth": truth,
+                    **{mode: scored[mode][index].tolist() for mode in MODES},
+                    "explained_share": shares[index].tolist(),
+                    "s98_logprob": [s98_score(logprobs[mid], key) for key in seat_keys],
+                    **{
+                        label: [
+                            baseline_value(mapping, mid, guesses[mid][s]) for s in seats
+                        ]
+                        for label, mapping in baseline_maps.items()
+                    },
+                }
+            )
+        frame = pl.DataFrame(records).join(
+            meta.select("molecule_id", "true_zero_leak", "coconut", "stratum"),
+            on="molecule_id",
+        )
+        molecules = meta.select(
+            "molecule_id", "true_zero_leak", "coconut", "stratum"
+        ).with_columns(
+            listed=pl.Series([list(guesses.get(m, [])) for m in order]),
+            keys=pl.Series([[keys.get(s) for s in guesses.get(m, [])] for m in order]),
+            truth_key=pl.Series([truth_keys[m] for m in order]),
+        )
+        timing = {
+            "candidates": len(cleavages),
+            "cleave_seconds": cleave_seconds,
+            "lists": len(groups),
+            "candidates_scored": int(frame["size"].sum()),
+            "gpu_seconds": gpu_seconds,
+        }
+        return {"groups": frame, "molecules": molecules, "timing": timing}
+
+    def within(self, frame: pl.DataFrame) -> pl.DataFrame:
+        rows = []
+        for record in frame.filter(pl.col("truth") >= 0).iter_rows(named=True):
+            truth = record["truth"]
             systems = {
-                "cleavage": real[index],
-                "s98": -np.arange(size, dtype=np.float64),
-                **{
-                    label: np.array(
-                        [baseline_value(mapping, mid, guesses[mid][s]) for s in seats]
-                    )
-                    for label, mapping in baseline_maps.items()
-                },
+                "cleavage": record["real"],
+                "s98": -np.arange(record["size"], dtype=np.float64),
+                "s98_logprob": record["s98_logprob"],
+                **{label: record[label] for label in BASELINES},
+                **{mode: record[mode] for mode in MODES[1:]},
+            }
+            row = {
+                "molecule_id": record["molecule_id"],
+                "size": record["size"],
+                "spread": float(np.std(record["real"])),
+                "truth_share": record["explained_share"][truth],
+                "share_margin": record["explained_share"][truth]
+                - max(v for i, v in enumerate(record["explained_share"]) if i != truth),
             }
             for label, scores in systems.items():
                 rank = rank_of(np.asarray(scores, np.float64), truth)
-                record[f"{label}_top1"] = float(rank == 1)
-                record[f"{label}_rr"] = 1.0 / rank
-            if swapped[index] is not None:
-                rank = rank_of(swapped[index].astype(np.float64), truth)
-                record["swapped_top1"] = float(rank == 1)
-            rows.append(record)
-        within = meta.select(
-            pl.col("molecule_id").cast(pl.String),
-            "true_zero_leak",
-            "coconut",
-            "stratum",
-        ).join(pl.DataFrame(rows), on="molecule_id")
-        fusion = self.fusion(meta, guesses, keys, truth_keys, groups, real, logprobs)
-        return {"within_group": self.within_report(within), "fusion": fusion}
+                row[f"{label}_top1"] = float(rank == 1)
+                row[f"{label}_rr"] = 1.0 / rank
+            rows.append(row)
+        return (
+            frame.select("molecule_id", "true_zero_leak", "coconut", "stratum")
+            .unique("molecule_id")
+            .join(pl.DataFrame(rows), on="molecule_id")
+        )
 
     def within_report(self, frame: pl.DataFrame) -> dict:
-        slices = {
-            "all": frame,
-            "true_zero_leak": frame.filter(pl.col("true_zero_leak")),
-            "true_zero_leak_coconut": frame.filter(
-                pl.col("true_zero_leak") & pl.col("coconut")
-            ),
-        }
         report = {}
-        for label, part in slices.items():
+        for label, mask in slice_masks(frame).items():
+            part = frame.filter(mask)
             if part.height == 0:
                 continue
             entry = {
@@ -266,81 +367,268 @@ class EvalCleavageRanker(CLISettings):
             }
             for column in part.columns:
                 if column.endswith(("_top1", "_rr")):
-                    entry[column] = float(part[column].drop_nulls().mean())
-            entry["swapped_flag"] = entry.get("swapped_top1", 0.0) > SWAP_FLAG
+                    entry[column] = float(part[column].mean())
+            for mode in MODES[1:]:
+                entry[f"{mode}_minus_chance"] = (
+                    entry[f"{mode}_top1"] - entry["chance_top1"]
+                )
+            entry["swapped_flag"] = entry["swapped_top1"] > SWAP_FLAG
             report[label] = entry
         return report
 
-    def fusion(self, meta, guesses, keys, truth_keys, groups, real, logprobs) -> dict:
-        by_molecule: dict[str, list[tuple[list[int], np.ndarray]]] = {}
-        for (mid, seats), values in zip(groups, real, strict=True):
-            by_molecule.setdefault(mid, []).append((seats, values))
-        strata = meta.select(
-            pl.col("molecule_id").cast(pl.String),
-            "true_zero_leak",
-            "coconut",
-            "stratum",
-        )
-        results = {}
-        for family, weight in [
-            (family, weight)
-            for family in ("rank", "logprob")
-            for weight in (0.0, *self.lambdas)
-        ]:
-            rr = []
-            for mid in strata["molecule_id"].to_list():
-                listed = list(guesses.get(mid, []))
-                reordered = list(listed)
-                for seats, values in by_molecule.get(mid, []):
-                    centred = values.astype(np.float64) - values.mean()
-                    if family == "rank":
-                        base = -self.alpha * np.log(np.array(seats) + 1.0)
-                    else:
-                        base = np.array(
-                            [
-                                s98_score(logprobs[mid], keys.get(listed[s]))
-                                for s in seats
-                            ]
-                        )
-                    fused = base + weight * centred
-                    order = np.argsort(-fused, kind="stable")
-                    for seat, chosen in zip(seats, order.tolist(), strict=True):
-                        reordered[seat] = listed[seats[chosen]]
-                rr.append(
-                    reciprocal_rank([keys.get(s) for s in reordered], truth_keys[mid])
+    def fused_rr(
+        self,
+        data: dict,
+        family: str,
+        weight: float,
+        iceberg: float,
+        iceberg_scale: float,
+    ) -> pl.DataFrame:
+        groups: dict[str, list[dict]] = {}
+        for record in data["groups"].iter_rows(named=True):
+            groups.setdefault(record["molecule_id"], []).append(record)
+        rr = []
+        for record in data["molecules"].iter_rows(named=True):
+            listed = record["listed"]
+            reordered = list(range(len(listed)))
+            for group in groups.get(record["molecule_id"], []):
+                seats = group["seats"]
+                if family == "rank":
+                    base = -self.alpha * np.log(np.array(seats) + 1.0)
+                else:
+                    base = np.array(group["s98_logprob"])
+                fused = (
+                    base
+                    + weight * centred(np.array(group["real"]))
+                    + iceberg
+                    * centred(np.array(group["iceberg_hybrid"]))
+                    / iceberg_scale
                 )
-            frame = strata.with_columns(rr=pl.Series(rr))
-            results[f"{family}_lambda_{weight}"] = {
-                "all": float(frame["rr"].mean()),
-                "true_zero_leak": float(
-                    frame.filter(pl.col("true_zero_leak"))["rr"].mean()
-                ),
-                "true_zero_leak_coconut": float(
-                    frame.filter(pl.col("true_zero_leak") & pl.col("coconut"))[
-                        "rr"
-                    ].mean()
-                ),
-                "class1": float(
-                    frame.filter(pl.col("stratum").str.starts_with("class1"))[
-                        "rr"
-                    ].mean()
-                ),
-                "molecules": frame.height,
+                order = np.argsort(-fused, kind="stable")
+                for seat, chosen in zip(seats, order.tolist(), strict=True):
+                    reordered[seat] = seats[chosen]
+            rr.append(
+                reciprocal_rank(
+                    [record["keys"][i] for i in reordered], record["truth_key"]
+                )
+            )
+        return (
+            data["molecules"]
+            .select("true_zero_leak", "coconut", "stratum")
+            .with_columns(rr=pl.Series(rr))
+        )
+
+    def fusion_table(self, data: dict, scale: float) -> list[dict]:
+        rows = []
+        grid = product(("rank", "logprob"), (0.0, *self.lambdas), ICEBERG_WEIGHTS)
+        for family, weight, iceberg in grid:
+            frame = self.fused_rr(data, family, weight, iceberg, scale)
+            rows.append(
+                {
+                    "family": family,
+                    "lambda": weight,
+                    "mu": iceberg,
+                    **{
+                        label: float(frame.filter(mask)["rr"].mean())
+                        for label, mask in slice_masks(frame).items()
+                    },
+                }
+            )
+        return rows
+
+    def correlations(self, frame: pl.DataFrame, within: pl.DataFrame) -> dict:
+        names = {"cleavage": "real", "s98": "s98_logprob", "iceberg": "iceberg_hybrid"}
+        found = {}
+        for (a, column_a), (b, column_b) in combinations(names.items(), 2):
+            values = []
+            for record in frame.filter(pl.col("size") >= 3).iter_rows(named=True):
+                x, y = np.array(record[column_a]), np.array(record[column_b])
+                keep = np.isfinite(x) & np.isfinite(y)
+                if keep.sum() >= 3 and np.ptp(x[keep]) > 0 and np.ptp(y[keep]) > 0:
+                    values.append(spearmanr(x[keep], y[keep]).statistic)
+            found[f"spearman_{a}_{b}"] = {
+                "mean": float(np.mean(values)),
+                "groups": len(values),
             }
-        return results
+        tops = {
+            "cleavage": within["cleavage_top1"].to_numpy(),
+            "s98": within["s98_top1"].to_numpy(),
+            "iceberg": within["iceberg_hybrid_top1"].to_numpy(),
+        }
+        for a, b in combinations(tops, 2):
+            x, y = tops[a], tops[b]
+            found[f"top1_{a}_{b}"] = {
+                "both_right": float((x * y).mean()),
+                "only_" + a: float((x * (1 - y)).mean()),
+                "only_" + b: float(((1 - x) * y).mean()),
+                "phi": float(np.corrcoef(x, y)[0, 1]),
+            }
+        return found
+
+    def breakdown(self, within: pl.DataFrame) -> dict:
+        frame = within.with_columns(
+            delta=pl.col("cleavage_rr") - pl.col("s98_rr"),
+            size_bin=pl.col("size").cut([2, 4, 9], labels=["2", "3-4", "5-9", "10+"]),
+            spread_bin=pl.col("spread").qcut(3, labels=["low", "mid", "high"]),
+            share_bin=pl.col("truth_share").cut(
+                [0.25, 0.5], labels=["<.25", ".25-.5", ">=.5"]
+            ),
+            margin_sign=pl.when(pl.col("share_margin") > 0)
+            .then(pl.lit("truth explains most"))
+            .otherwise(pl.lit("a rival explains as much or more")),
+        )
+        found = {}
+        for column in (
+            "stratum",
+            "coconut",
+            "size_bin",
+            "spread_bin",
+            "share_bin",
+            "margin_sign",
+        ):
+            found[column] = (
+                frame.group_by(column)
+                .agg(
+                    molecules=pl.len(),
+                    cleavage_top1=pl.col("cleavage_top1").mean(),
+                    s98_top1=pl.col("s98_top1").mean(),
+                    wins=(pl.col("delta") > 0).sum(),
+                    losses=(pl.col("delta") < 0).sum(),
+                    mean_rr_delta=pl.col("delta").mean(),
+                    swapped_top1=pl.col("swapped_top1").mean(),
+                    blind_top1=pl.col("blind_top1").mean(),
+                    chance=(1 / pl.col("size")).mean(),
+                )
+                .sort(column)
+                .with_columns(pl.col(column).cast(pl.String))
+                .to_dicts()
+            )
+        return found
+
+    def decision(self, benches: dict, report: dict) -> dict:
+        scale = float(
+            np.std(
+                np.concatenate(
+                    [
+                        centred(np.array(v))
+                        for v in benches["main"]["groups"]["iceberg_hybrid"]
+                    ]
+                )
+            )
+        )
+        tables = {
+            name: self.fusion_table(data, scale) for name, data in benches.items()
+        }
+
+        def pick(rows: list[dict], allowed) -> dict:
+            return max((r for r in rows if allowed(r)), key=lambda r: r["all"])
+
+        def lookup(rows: list[dict], chosen: dict) -> dict:
+            return next(
+                r
+                for r in rows
+                if (r["family"], r["lambda"], r["mu"])
+                == (chosen["family"], chosen["lambda"], chosen["mu"])
+            )
+
+        picks = {
+            "s98_cleavage": pick(
+                tables["main"], lambda r: r["lambda"] > 0 and r["mu"] == 0
+            ),
+            "s98_iceberg": pick(
+                tables["main"], lambda r: r["lambda"] == 0 and r["mu"] > 0
+            ),
+            "s98_cleavage_iceberg": pick(
+                tables["main"], lambda r: r["lambda"] > 0 and r["mu"] > 0
+            ),
+        }
+        bases = {
+            label: {"family": chosen["family"], "lambda": 0.0, "mu": 0.0}
+            for label, chosen in picks.items()
+        }
+        bases["s98_cleavage_iceberg"]["mu"] = picks["s98_cleavage_iceberg"]["mu"]
+        fusion = {
+            "iceberg_scale": scale,
+            **{
+                f"s98_{family}": {
+                    name: lookup(rows, {"family": family, "lambda": 0.0, "mu": 0.0})
+                    for name, rows in tables.items()
+                }
+                for family in ("rank", "logprob")
+            },
+            **{
+                label: {
+                    "weights": {k: chosen[k] for k in ("family", "lambda", "mu")},
+                    "compared_with": bases[label],
+                    **{name: lookup(rows, chosen) for name, rows in tables.items()},
+                }
+                for label, chosen in picks.items()
+            },
+            "grid": tables,
+        }
+        gains = {
+            label: {
+                name: {
+                    k: fusion[label][name][k] - lookup(rows, bases[label])[k]
+                    for k in SLICES
+                }
+                for name, rows in tables.items()
+            }
+            for label in picks
+        }
+        go = {
+            "top1": {
+                name: {
+                    "cleavage_true_zero_leak_top1": report[name]["within_group"][
+                        "true_zero_leak"
+                    ]["cleavage_top1"],
+                    "bar": GO_TOP1[name],
+                    "pass": report[name]["within_group"]["true_zero_leak"][
+                        "cleavage_top1"
+                    ]
+                    >= GO_TOP1[name],
+                }
+                for name in benches
+            },
+            "swapped_minus_chance": {
+                name: report[name]["within_group"]["all"]["swapped_minus_chance"]
+                for name in benches
+            },
+            "fusion_positive_both": all(
+                gains["s98_cleavage"][name]["all"] > 0 for name in benches
+            ),
+        }
+        return {
+            "fusion": fusion,
+            "gains": gains,
+            "go_bar": go,
+        }
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda")
         model = self.model(device)
-        report = {
+        benches = {name: self.bench(name, model, device) for name in BENCHES}
+        report: dict = {
             "weights": str(self.weights),
+            "checkpoint_mb": self.weights.stat().st_size / 2**20,
             "alpha": self.alpha,
             "lambdas": list(self.lambdas),
-            **{name: self.bench(name, model, device) for name in BENCHES},
         }
+        for name, data in benches.items():
+            within = self.within(data["groups"])
+            report[name] = {
+                "within_group": self.within_report(within),
+                "correlations": self.correlations(data["groups"], within),
+                "breakdown": self.breakdown(within),
+                "timing": data["timing"],
+            }
+        report |= self.decision(benches, report)
         self.output.parent.mkdir(parents=True, exist_ok=True)
         self.output.write_text(json.dumps(report, indent=2) + "\n")
-        print(json.dumps(report, indent=2))
+        pl.concat([data["groups"] for data in benches.values()]).write_parquet(
+            self.output.with_name(self.output.stem + "-groups.parquet")
+        )
+        print(json.dumps({k: v for k, v in report.items() if k != "fusion"}, indent=2))
 
 
 if __name__ == "__main__":

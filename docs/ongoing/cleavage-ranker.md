@@ -2,8 +2,8 @@
 
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
-`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: training, run `outputs/training/cleavage-ranker-data-v3` ([Launch](#launch)); the first launch
-(data-v2) crashed at step ~247 on one truth with no graph (fixed in data-v3). Kaggle inference is out of scope.
+`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: trained and evaluated 2026-12-08; fails every go bar ([Results](#results-2026-12-08)); awaiting the user's
+decision. Kaggle inference is out of scope.
 
 ## Cleavage engine
 
@@ -90,6 +90,53 @@ chance is reported beside it). Two fusion families over the cleavage logits cent
 before any read: −α ln(seat + 1) + λ c (α 1; λ 0 reproduces S98's order) and S98's mean unit log-probability
 (`scored-{0..4}.parquet`, score − logsumexp, a unit's lowest value for a structure it did not score) + λ c. Ties rank
 pessimistically everywhere.
+
+## Results (2026-12-08)
+
+Run `outputs/training/cleavage-ranker-data-v3` (commit `b7b9fe5`, data-v3, seed 0): constant phase to step 12,000
+(best step 8,000, val/loss 1.468; 10,000 and 12,000 did not improve), cooldown 1,200 steps from it; the cooldown won
+(`export.json`: 1.438 vs 1.468), so `cleavage-ranker.pt` (128 MB) is `cooldown-best.ckpt`.
+
+| Fold-0 validation (2,048 lists of 25) | Constant best (step 8,000) | Exported (cooldown) |
+|---|---|---|
+| val/loss ↓ | 1.468 | 1.438 |
+| top-1 ↑ (chance .04) | .519 | .536 |
+| COCONUT top-1 ↑ | .396 | .423 |
+| MRR@25 ↑ | .660 | .672 |
+| swapped top-1 | .073 | .083 |
+| lability ↓ | .407 | .398 |
+
+**Bench, within the truth's same-formula group of S98's top 25** (`eval-data-v3.json`, groups in
+`eval-data-v3-groups.parquet`; `scripts/adhoc/eval_cleavage_ranker.py`):
+
+| Top-1 ↑ | Molecules | Chance | Cleavage | S98 order | ICEBERG hybrid | GS-EGNN | MetFrag-lite | Swapped | Blind |
+|---|---|---|---|---|---|---|---|---|---|
+| main, all | 370 | .062 | .246 | .773 | .265 | .243 | .108 | .065 | .038 |
+| main, true-zero-leak | 119 | .045 | .126 | .563 | .235 | .185 | .050 | .076 | .042 |
+| Gate 4, all | 143 | .060 | .189 | .720 | .119 | .133 | .028 | .063 | .063 |
+| Gate 4, true-zero-leak | 31 | .050 | .129 | .645 | .129 | .194 | .000 | .065 | .065 |
+
+- **Go bar, standalone:** true-zero-leak top-1 .126 (bar .30) on main and .129 (bar .28) on Gate 4: fail, below
+  ICEBERG and GS-EGNN on main.
+- **Structure-only shortcut:** none on the benches. Swapped top-1 is chance + .003 on both; spectrum-blind top-1 is
+  at or below chance (.038 vs .062 on main), and with the molecule embedding also removed every candidate ties. The
+  fold-0 swapped excess (.083 vs .04) does not carry over.
+- **Fusion with S98 (λ and μ picked on main, checked on Gate 4), MRR@25 change against the same S98 base:**
+  S98 log-probability + .25 × centred cleavage logits: main −.002 all, −.004 true-zero-leak; Gate 4 ±.000 all, −.015
+  true-zero-leak. Every λ > 0 lowers main; with S98's rank order as the base, λ .25 is −.008 on main. Adding cleavage
+  on top of S98 + ICEBERG (μ .25): main +.002 all but −.006 true-zero-leak, Gate 4 −.004 all. Fail. (Ordering by
+  S98's mean unit log-probability rather than its rank is itself +.005 main, +.018 Gate 4, with λ 0.)
+- **Why:** the cleavage ranker is right where S98 is wrong in only 2.2% of main groups (S98 alone 55%, both 22%);
+  wins/losses against S98 per molecule are 20/255 on main and 12/101 on Gate 4, in every stratum. Its order tracks
+  ICEBERG's (within-group Spearman .37) more than S98's (.16). The engine barely separates the truth: in 342 of 370
+  main groups a rival explains at least as much peak intensity as the truth; where the truth explains the most
+  (28 groups) cleavage top-1 is .75.
+- **Validation-to-bench gap:** fold-0 top-1 .536 against .246 on bench-main. Bench groups are S98's own top 25 (92%
+  have 10 or more members), the hardest same-formula isomers, on timsTOF and EAD spectra, while fold-0 lists are the
+  definitive ranker's bernoulli rivals.
+- **Inference cost (for the record):** 0.66 ms CPU per candidate for `cleavage_of`, 18 ms per list (eager, bf16, RTX
+  3090); a T4 has no bf16 (fp16 untested), so roughly 60-70 ms per list: 2,000 molecules (~1.9 lists each) is ~4 min
+  GPU plus ~35 s CPU.
 
 ## Profile
 
