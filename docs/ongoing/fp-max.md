@@ -61,8 +61,8 @@ together for fingerprints only, with no decoder in the graph. A learned `Calibra
     drawn.
   - `export_joint.py` cannot take `best.ckpt` or `final_cooldown.ckpt` (no union head, no Kaggle bank); packaging a
     winner needs its own step.
-  - MIST's prediction heads run in the weights' dtype with autocast off (fp32 under bf16 or fp16 autocast), so the
-    calibrator sees unquantised probabilities near 1.
+  - MIST's prediction heads keep bf16 matmuls but take their sigmoids and products in fp32, so the calibrator sees
+    unquantised probabilities near 1.
   - Compilation: the loss is compiled as one graph except `candidate_fingerprints`, which runs MIST's own compiled
     module outside it. Inside the outer graph, the gradient from the formula softmax through MIST's checkpointed
     outputs crashed Inductor's partitioner (`Node fma_32 was invalid, but is output`).
@@ -129,9 +129,11 @@ machine), `cooldown-smoke/` (20 cooldown steps from `profile-200`'s `best.ckpt`,
 - 200 steps: no non-finite loss or gradient; union novel COCONUT .6034 → .6051, 133 .6740 → .6787 (new best at step
   200). Every MIST and formula-chain tensor and 94 of 97 encoder tensors changed; the gate's zero-initialised output
   layer reached .023, `mist_shift` −.60 → −.587.
-- Speed: 904 ms a step after warm-up with the GPU at 99% (compute-bound), peak 10.2 GiB. Bank refresh 46-49 s, read
-  35 s. The joint-definitive pipeline ran 713 ms a step with its decoder; the rebalanced draws favour larger
-  natural products.
+- Speed: 892-909 ms a step after warm-up with the GPU at 99% (compute-bound), peak 10.2 GiB. Bank refresh 46-49 s, read
+  35 s. The joint-definitive pipeline ran 700-740 ms a step on this 3090 with its decoder; the gap is unexplained.
+  MIST takes about 60% of a step. Tried without gain: MIST compiled as its own graph, larger MIST chunks (900k pairs),
+  uniform draws; MIST unchunked runs out of memory. The GPU showed 30-40% use from another (Windows-side) client
+  during several timings.
 - Cooldown branch and the gate's eval of a trainer checkpoint both run (`final_cooldown.ckpt` → union arm read).
 
 ## Launch
