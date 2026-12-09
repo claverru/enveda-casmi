@@ -9,7 +9,6 @@ from torch import nn
 from enveda_casmi.chemistry import TEST_ADDUCT_IDS
 from enveda_casmi.mist.annotation import prepared_peaks
 from enveda_casmi.mist.model import FINAL_BITS, PREDICT_PAIRS
-from enveda_casmi.modeling.tokens import SpectrumTokens
 from enveda_casmi.modular.fingerprints import (
     MoleculeSpectra,
     filter_mist_spectra,
@@ -27,36 +26,23 @@ ALPHA = 0.60
 GAMMA = 0.25
 ADDUCT_SHARES = len(TEST_ADDUCT_IDS)
 CONTEXT_FEATURES = ADDUCT_SHARES + 7
-BRIDGE_SCALARS = 3
 MASS_SCALE = 500.0
 COSINE_WEIGHT = 1.0
 TANIMOTO_WEIGHT = 0.25
 BCE_WEIGHT = 0.5
-ITERATIVE_WEIGHT = 0.4
 FULL_UNION = 0
 DROP_MIST = 1
-DROP_ENCODER = 2
-MIST_HIDDEN = 1024
-SPECTRUM_WIDTH = 512
 FORMULA_WIDTH = 10
-BRIDGE_WIDTH = 256
-BRIDGE_SLOTS = 8
-BRIDGE_HEADS = 4
-BRIDGE_DROPOUT = 0.2
-BRIDGE_FEED = 512
-BRIDGE_HIDDEN = 128
-BRIDGE_HEAD_DROPOUT = 0.25
 GATE_HIDDEN = 32
 GATE_ALPHA = 0.65
 GATE_GAMMA = 0.25
-GATE_BETA_MAX = 2.0
 CONTEXT_CLIP = 5.0
 REFINED_BITS = 256
 REFINER_WIDTH = 256
 REFINER_HEADS = 4
 REFINER_LAYERS = 2
 REFINER_DROPOUT = 0.2
-REFINER_FEATURES = 6
+REFINER_FEATURES = 5
 
 
 @dataclass(frozen=True)
@@ -66,7 +52,6 @@ class EncoderPass:
     votes: list | None
     retrieval: torch.Tensor
     similarity: torch.Tensor
-    spectrum: SpectrumTokens
 
 
 def encoder_pass(
@@ -102,7 +87,6 @@ def encoder_pass(
         votes,
         retrieval,
         similarity,
-        spectrum,
     )
 
 
@@ -124,7 +108,6 @@ def mixed_mist(
 @dataclass(frozen=True)
 class MistStates:
     probabilities: np.ndarray
-    hidden: np.ndarray
     has_mist: np.ndarray
     explained: np.ndarray
     fragments: np.ndarray
@@ -161,23 +144,21 @@ def mist_states(
     if rows is None:
         return MistStates(
             np.zeros((molecules, FINAL_BITS), np.float32),
-            np.zeros((molecules, MIST_HIDDEN), np.float32),
             has_adduct & has_formulas,
             np.zeros((molecules, FORMULA_TOP), np.float32),
             np.zeros((molecules, FORMULA_TOP), np.float32),
         )
     size = min(batch, max(1, PREDICT_PAIRS // rows.forms.shape[1] ** 2))
-    finals, hidden = [], []
+    finals = []
     with torch.autocast(device.type, dtype=torch.bfloat16):
         for start in range(0, len(rows.forms), size):
             part = slice(start, start + size)
-            outputs = model.states(
+            outputs = model(
                 torch.from_numpy(rows.forms[part]).to(device),
                 torch.from_numpy(rows.intensities[part].astype(np.float32)).to(device),
                 torch.from_numpy(rows.adducts[part].astype(np.int64)).to(device),
             )
-            finals.append(outputs[-2].float().cpu().numpy())
-            hidden.append(outputs[-1].float().cpu().numpy())
+            finals.append(outputs[-1].float().cpu().numpy())
     annotated = np.zeros(
         (len(filtered.owners), FORMULA_TOP, rows.annotated.shape[-1]), np.float32
     )
@@ -190,7 +171,6 @@ def mist_states(
     )
     return MistStates(
         molecule_sums(np.concatenate(finals), rows, molecules),
-        molecule_sums(np.concatenate(hidden), rows, molecules),
         has_adduct & has_formulas,
         explained,
         fragments,
@@ -234,12 +214,6 @@ def spectrum_context(batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return shares / sizes.unsqueeze(1), mean_peaks / sizes
 
 
-def bridge_scalars(similarity: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-    weights = weights.float()
-    entropy = -(weights * weights.clamp_min(1e-12).log()).sum(dim=1)
-    return torch.stack([similarity.float(), weights.max(dim=1).values, entropy], dim=1)
-
-
 def context_features(
     adduct_shares: torch.Tensor,
     masses: torch.Tensor,
@@ -250,28 +224,26 @@ def context_features(
     weights: torch.Tensor,
 ) -> torch.Tensor:
     weights = weights.float()
+    entropy = -(weights * weights.clamp_min(1e-12).log()).sum(dim=1)
     scalars = torch.stack(
         [
             (masses.float() / MASS_SCALE).log(),
             peaks.float().log1p(),
             (weights * explained.float()).sum(dim=1),
             (weights * fragments.float()).sum(dim=1).log1p(),
+            similarity.float(),
+            weights.max(dim=1).values,
+            entropy,
         ],
         dim=1,
     )
-    return torch.cat(
-        [adduct_shares.float(), scalars, bridge_scalars(similarity, weights)], dim=1
-    )
+    return torch.cat([adduct_shares.float(), scalars], dim=1)
 
 
 def clipped_logit(probabilities: torch.Tensor) -> torch.Tensor:
     return torch.logit(
         probabilities.float().clamp(PROBABILITY_CLIP, 1 - PROBABILITY_CLIP)
     )
-
-
-def formula_mixture(weights: torch.Tensor, formulas: torch.Tensor) -> torch.Tensor:
-    return (weights.float().unsqueeze(-1) * formulas.float()).sum(dim=1)
 
 
 def fragment_dropped(
@@ -306,83 +278,14 @@ def base_logits(
     mist_probabilities: torch.Tensor,
     has_mist: torch.Tensor,
     modes: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     encoder = ENCODER_SCALE * encoder_logits.float() + ENCODER_SHIFT
     mist = MIST_SCALE * clipped_logit(mist_probabilities) + MIST_SHIFT
     union = dual_space(encoder, mist, ALPHA, GAMMA)
     only_encoder = ~has_mist
-    only_mist = torch.zeros_like(has_mist)
     if modes is not None:
         only_encoder = only_encoder | (modes == DROP_MIST)
-        only_mist = has_mist & (modes == DROP_ENCODER)
-    logits = torch.where(
-        only_encoder[:, None],
-        encoder,
-        torch.where(only_mist[:, None], mist, union),
-    )
-    return logits, ~(only_encoder | only_mist)
-
-
-class CrossModalBridge(nn.Module):
-    def __init__(self, bits: int = FINAL_BITS):
-        super().__init__()
-        self.hidden_norm = nn.LayerNorm(MIST_HIDDEN)
-        self.condition = nn.Linear(MIST_HIDDEN + FORMULA_WIDTH, BRIDGE_WIDTH)
-        self.queries = nn.Parameter(torch.randn(1, BRIDGE_SLOTS, BRIDGE_WIDTH) * 0.02)
-        self.memory_norm = nn.LayerNorm(SPECTRUM_WIDTH)
-        self.memory = nn.Linear(SPECTRUM_WIDTH, 2 * BRIDGE_WIDTH)
-        self.query_norm = nn.LayerNorm(BRIDGE_WIDTH)
-        self.query = nn.Linear(BRIDGE_WIDTH, BRIDGE_WIDTH)
-        self.attended = nn.Linear(BRIDGE_WIDTH, BRIDGE_WIDTH)
-        self.feed_norm = nn.LayerNorm(BRIDGE_WIDTH)
-        self.feed = nn.Sequential(
-            nn.Linear(BRIDGE_WIDTH, BRIDGE_FEED),
-            nn.GELU(),
-            nn.Dropout(BRIDGE_DROPOUT),
-            nn.Linear(BRIDGE_FEED, BRIDGE_WIDTH),
-        )
-        self.dropout = nn.Dropout(BRIDGE_DROPOUT)
-        self.head = nn.Sequential(
-            nn.LayerNorm(BRIDGE_WIDTH + BRIDGE_SCALARS),
-            nn.Linear(BRIDGE_WIDTH + BRIDGE_SCALARS, BRIDGE_HIDDEN),
-            nn.GELU(),
-            nn.Dropout(BRIDGE_HEAD_DROPOUT),
-            nn.Linear(BRIDGE_HIDDEN, bits),
-        )
-        nn.init.zeros_(self.head[-1].weight)
-        nn.init.zeros_(self.head[-1].bias)
-
-    def split(self, values: torch.Tensor) -> torch.Tensor:
-        return values.unflatten(-1, (BRIDGE_HEADS, -1)).transpose(1, 2)
-
-    def forward(
-        self,
-        hidden: torch.Tensor,
-        formula: torch.Tensor,
-        spectrum: SpectrumTokens,
-        scalars: torch.Tensor,
-    ) -> torch.Tensor:
-        condition = self.condition(
-            torch.cat(
-                [self.hidden_norm(hidden.float()), formula.float().log1p()], dim=1
-            )
-        )
-        slots = self.queries + condition[:, None]
-        keys, values = self.memory(self.memory_norm(spectrum.values.float())).chunk(
-            2, dim=-1
-        )
-        queries = self.query(self.query_norm(slots))
-        attended = F.scaled_dot_product_attention(
-            self.split(queries),
-            self.split(keys),
-            self.split(values),
-            attn_mask=~spectrum.padding[:, None, None, :],
-            dropout_p=BRIDGE_DROPOUT if self.training else 0.0,
-        )
-        slots = slots + self.dropout(self.attended(attended.transpose(1, 2).flatten(2)))
-        slots = slots + self.dropout(self.feed(self.feed_norm(slots)))
-        pooled = torch.cat([slots.mean(dim=1), scalars.float()], dim=1)
-        return self.head(pooled).float()
+    return torch.where(only_encoder[:, None], encoder, union)
 
 
 class ContextGate(nn.Module):
@@ -397,7 +300,7 @@ class ContextGate(nn.Module):
         self.gate = nn.Sequential(
             nn.Linear(CONTEXT_FEATURES, GATE_HIDDEN),
             nn.GELU(),
-            nn.Linear(GATE_HIDDEN, 3),
+            nn.Linear(GATE_HIDDEN, 2),
         )
         nn.init.zeros_(self.gate[-1].weight)
         with torch.no_grad():
@@ -406,7 +309,6 @@ class ContextGate(nn.Module):
                     [
                         math.log(GATE_ALPHA / (1 - GATE_ALPHA)),
                         math.log(GATE_GAMMA / (1 - GATE_GAMMA)),
-                        0.0,
                     ]
                 )
             )
@@ -420,7 +322,6 @@ class ContextGate(nn.Module):
         self,
         encoder_logits: torch.Tensor,
         mist_probabilities: torch.Tensor,
-        delta: torch.Tensor,
         context: torch.Tensor,
         has_mist: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -429,9 +330,8 @@ class ContextGate(nn.Module):
         gated = self.gate(self.normalized(context))
         alpha = torch.sigmoid(gated[:, :1])
         gamma = torch.sigmoid(gated[:, 1:2])
-        beta = GATE_BETA_MAX * torch.sigmoid(gated[:, 2:])
         present = has_mist[:, None]
-        union = dual_space(encoder, mist, alpha, gamma) + beta * delta.float()
+        union = dual_space(encoder, mist, alpha, gamma)
         return (
             torch.where(present, union, encoder),
             encoder,
@@ -473,7 +373,6 @@ class BitRefiner(nn.Module):
         logits: torch.Tensor,
         encoder: torch.Tensor,
         mist: torch.Tensor,
-        delta: torch.Tensor,
         formula: torch.Tensor,
         context: torch.Tensor,
     ) -> torch.Tensor:
@@ -483,7 +382,6 @@ class BitRefiner(nn.Module):
                 encoder.float().gather(1, index),
                 mist.float().gather(1, index),
                 logits.float().gather(1, index),
-                delta.float().gather(1, index),
                 self.shares[index],
                 self.marginal[index],
             ],
@@ -515,25 +413,3 @@ def fingerprint_terms(
     return (
         COSINE_WEIGHT * cosine + TANIMOTO_WEIGHT * tanimoto + BCE_WEIGHT * bce
     ).mean()
-
-
-def folded_cosine(levels: list[torch.Tensor], target: torch.Tensor) -> torch.Tensor:
-    return sum(
-        (
-            1
-            - F.cosine_similarity(
-                level.float(),
-                target.view(len(target), -1, level.shape[-1]).amax(dim=1),
-                dim=-1,
-                eps=1e-8,
-            )
-        ).mean()
-        for level in levels[:-1]
-    )
-
-
-def mist_terms(levels: list[torch.Tensor], target: torch.Tensor) -> torch.Tensor:
-    final = levels[-1]
-    return fingerprint_terms(
-        final, clipped_logit(final), target
-    ) + ITERATIVE_WEIGHT * folded_cosine(levels, target)

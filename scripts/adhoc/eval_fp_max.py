@@ -29,7 +29,6 @@ from enveda_casmi.data.dataset import (
     token_layout,
 )
 from enveda_casmi.data.spectra import PEAK_COLUMNS, spectrum_arrays, spectrum_features
-from enveda_casmi.mist.model import FINAL_BITS
 from enveda_casmi.modular.bundles import bank_memory
 from enveda_casmi.modular.fingerprints import group_spectra
 from enveda_casmi.modular.formulas import FORMULA_TOP
@@ -37,9 +36,7 @@ from enveda_casmi.modular.fp_union import (
     FORMULA_WIDTH,
     BitRefiner,
     ContextGate,
-    CrossModalBridge,
     base_logits,
-    bridge_scalars,
     clipped_logit,
     context_features,
     encoder_pass,
@@ -59,7 +56,6 @@ HOLDOUT = Path("outputs/experiments/one-model-ranker/fold0-definitive-v2/holdout
 TEAM = Path("outputs/experiments/team-merge")
 BENCHES = ("bench-main", "bench-ead-confirm")
 STRUCTURES = Path("data/prepared/structures-v2-8b38dd6ea23b/structures.parquet")
-BRIDGE = "fp_bridge"
 COHORTS = ("out86_tz", "in86_tz_np", "f0_np_ex_clean", "f0_large_np")
 COHORT_SIZE = 133
 MAX_HEAVY = 75
@@ -226,7 +222,6 @@ class Encoded:
     has_mist: torch.Tensor
     context: torch.Tensor
     formula: torch.Tensor
-    delta: torch.Tensor
 
 
 class SpectraSet:
@@ -269,17 +264,13 @@ class SpectraSet:
     def masked_encoded(
         self,
         joint: JointModel,
-        bridge: CrossModalBridge | None,
         device: torch.device,
     ) -> tuple[Encoded, int]:
-        modules = [*joint.modules(), *(bridge.modules() if bridge is not None else ())]
-        modes = [(module, module.training) for module in modules]
+        modes = [(module, module.training) for module in joint.modules()]
         joint.eval()
-        if bridge is not None:
-            bridge.eval()
         saved, masked = self.masked_owners(joint)
         try:
-            encoded = self.encoded(joint, bridge, device)
+            encoded = self.encoded(joint, device)
         finally:
             joint.model.encoder.memory.owners.copy_(saved)
             for module, training in modes:
@@ -290,11 +281,10 @@ class SpectraSet:
     def encoded(
         self,
         joint: JointModel,
-        bridge: CrossModalBridge | None,
         device: torch.device,
     ) -> Encoded:
         parts = [
-            self.encoded_block(joint, bridge, device, start)
+            self.encoded_block(joint, device, start)
             for start in tqdm(
                 range(0, len(self.positions), MIST_BLOCK),
                 desc="encode",
@@ -311,7 +301,6 @@ class SpectraSet:
                     "has_mist",
                     "context",
                     "formula",
-                    "delta",
                 )
             ),
         )
@@ -319,14 +308,13 @@ class SpectraSet:
     def encoded_block(
         self,
         joint: JointModel,
-        bridge: CrossModalBridge | None,
         device: torch.device,
         first: int,
     ) -> Encoded:
         model = joint.model
         tolerance = joint.tolerance_ppm
         last = min(first + MIST_BLOCK, len(self.positions))
-        lists, logits, similarity, shares, peaks, tokens = [], [], [], [], [], []
+        lists, logits, similarity, shares, peaks = [], [], [], [], []
         with torch.autocast(device.type, dtype=torch.bfloat16):
             for start in range(first, last, ENCODE_BATCH):
                 stop = min(start + ENCODE_BATCH, last)
@@ -351,7 +339,6 @@ class SpectraSet:
                 adduct_shares, mean_peaks = spectrum_context(batch)
                 shares.append(adduct_shares)
                 peaks.append(mean_peaks)
-                tokens.append(found.spectrum)
         states = mist_states(
             joint.fingerprint,
             molecule_slice(self.grouped, first, last),
@@ -370,29 +357,13 @@ class SpectraSet:
             torch.cat(similarity),
             weights,
         )
-        has_mist = torch.from_numpy(states.has_mist).to(device)
-        formula = torch.from_numpy(formula).to(device)
-        delta = torch.zeros(len(lists), FINAL_BITS, device=device)
-        if bridge is not None:
-            hidden = torch.from_numpy(states.hidden).to(device)
-            with torch.autocast(device.type, dtype=torch.bfloat16):
-                for index, chunk in enumerate(tokens):
-                    part = slice(index * ENCODE_BATCH, (index + 1) * ENCODE_BATCH)
-                    delta[part] = bridge(
-                        hidden[part],
-                        formula[part],
-                        chunk,
-                        bridge_scalars(torch.cat(similarity)[part], weights[part]),
-                    )
-            delta = delta * has_mist[:, None].float()
         return Encoded(
             lists,
             torch.cat(logits),
             torch.from_numpy(states.probabilities).to(device),
-            has_mist,
+            torch.from_numpy(states.has_mist).to(device),
             context,
-            formula,
-            delta,
+            torch.from_numpy(formula).to(device),
         )
 
 
@@ -503,12 +474,11 @@ class FpSuites(SpectraSet):
     def measure(
         self,
         joint: JointModel,
-        bridge: CrossModalBridge | None,
         device: torch.device,
         arms: tuple[str, ...],
         stage_b: tuple[ContextGate, BitRefiner] | None = None,
     ) -> tuple[dict, dict, Encoded, int]:
-        encoded, masked = self.masked_encoded(joint, bridge, device)
+        encoded, masked = self.masked_encoded(joint, device)
         probabilities = arm_probabilities(encoded, arms, stage_b)
         report = {
             name: self.report(values.float(), encoded.lists)
@@ -549,7 +519,6 @@ def stage_b_logits(
             one, encoder, mist = gate(
                 encoded.encoder_logits[part],
                 encoded.mist[part],
-                encoded.delta[part],
                 encoded.context[part],
                 encoded.has_mist[part],
             )
@@ -559,7 +528,6 @@ def stage_b_logits(
                     one,
                     encoder,
                     mist,
-                    encoded.delta[part],
                     encoded.formula[part],
                     gate.normalized(encoded.context[part]),
                 )
@@ -574,7 +542,7 @@ def arm_probabilities(
 ) -> dict:
     enc = encoded.encoder_logits.float().sigmoid()
     mist = torch.where(encoded.has_mist[:, None], encoded.mist.float(), enc)
-    base, _ = base_logits(encoded.encoder_logits, encoded.mist, encoded.has_mist)
+    base = base_logits(encoded.encoder_logits, encoded.mist, encoded.has_mist)
     found = {}
     for name in arms:
         if name == "enc":
@@ -587,8 +555,6 @@ def arm_probabilities(
             )
         elif name == "base":
             found[name] = base.sigmoid()
-        elif name == "bridge":
-            found[name] = (base + encoded.delta).sigmoid()
     if stage_b is not None:
         one, two = stage_b_logits(stage_b, encoded)
         found["stage_b1"] = one.sigmoid()
@@ -701,15 +667,6 @@ def checkpoint_config(path: Path) -> ExperimentConfig:
     return ExperimentConfig.model_validate(resolved)
 
 
-def load_bridge(path: Path) -> CrossModalBridge | None:
-    saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    if BRIDGE not in saved:
-        return None
-    bridge = CrossModalBridge()
-    bridge.load_state_dict(saved[BRIDGE])
-    return bridge
-
-
 def load_stage_b(path: Path, device: torch.device) -> tuple[ContextGate, BitRefiner]:
     saved = torch.load(path, map_location="cpu", weights_only=False)
     gate = ContextGate(saved["mean"], saved["scale"])
@@ -720,11 +677,14 @@ def load_stage_b(path: Path, device: torch.device) -> tuple[ContextGate, BitRefi
 
 
 def stage_b_winner(report: dict) -> str:
-    better = all(
-        report["stage_b2"][suite][metric] > report["stage_b1"][suite][metric]
-        for suite, metric in WINNER_SLICES
-    )
-    return "stage_b2" if better else "stage_b1"
+    winner = "base"
+    for arm in ("stage_b1", "stage_b2"):
+        if all(
+            report[arm][suite][metric] > report[winner][suite][metric]
+            for suite, metric in WINNER_SLICES
+        ):
+            winner = arm
+    return winner
 
 
 def bench_dump(path: Path, suites: FpSuites, encoded: Encoded, arms: dict) -> None:
@@ -752,24 +712,24 @@ def bench_dump(path: Path, suites: FpSuites, encoded: Encoded, arms: dict) -> No
 
 class EvalFpMax(CLISettings):
     model_config = describe(
-        "Fingerprint read of an encoder + MIST (+ FP-Max v2 bridge, + Stage B) "
-        "checkpoint on three bank-masked suites: fold-0 strictly novel COCONUT (novel, "
-        "not MassSpecGym training; one molecule per structure, most spectra) with "
-        "with_N / N_free / hard_knn (nearest < .65) / mass > 500 / non-[M+H]+ slices, "
-        "2,000 seeded strictly novel non-COCONUT, and the 133 zero-leak class-3 rows by "
-        "cohort. Raw hold-out and bench spectra through the Kaggle path on a strict "
-        "bank: every fold-0 hold-out structure and every labelled structure whose "
-        "metric key or raw-key block is in the hold-out, bench-main, bench-ead-confirm "
-        "or the 133 is masked out of the exported bank, or left out of bank_memory's "
+        "Fingerprint read of an encoder + MIST (+ Stage B) checkpoint on three "
+        "bank-masked suites: fold-0 strictly novel COCONUT (novel, not MassSpecGym "
+        "training; one molecule per structure, most spectra) with with_N / N_free / "
+        "hard_knn (nearest < .65) / mass > 500 / non-[M+H]+ slices, 2,000 seeded "
+        "strictly novel non-COCONUT, and the 133 zero-leak class-3 rows by cohort. "
+        "Raw hold-out and bench spectra through the Kaggle path on a strict bank: "
+        "every fold-0 hold-out structure and every labelled structure whose metric "
+        "key or raw-key block is in the hold-out, bench-main, bench-ead-confirm or "
+        "the 133 is masked out of the exported bank, or left out of bank_memory's "
         "rebuild for a train_fp_max.py checkpoint; cosine (mean, median), top-64 and "
         "top-128 bit recall, BCE, formula top-1. Arms: enc, mist, 0.5/0.5 blend, base "
         "(the frozen dual-space union), the static Platt + blend control (cross-fitted "
         "on two structure halves of the non-133 rows, the 133 scored with the full "
-        "fit), bridge (base + the cross-modal bridge's delta) for a train_fp_max.py "
-        "checkpoint, and stage_b1 / stage_b2 with --stage-b; stage_b2 wins only if it "
-        "beats stage_b1 on novel COCONUT hard_knn and bench133 cosine (report.json "
-        "winner). Writes report.json and bench133.npz (each arm's 133 fingerprints and "
-        "formula lists for decode_fp_max_bench.py)"
+        "fit), and stage_b1 / stage_b2 with --stage-b; stage_b1 beats base and "
+        "stage_b2 beats the current winner only if it improves both novel COCONUT "
+        "hard_knn and bench133 cosine (report.json winner). Writes report.json and "
+        "bench133.npz (each arm's 133 fingerprints and formula lists for "
+        "decode_fp_max_bench.py)"
     )
 
     checkpoint: Path = Field(
@@ -796,15 +756,10 @@ class EvalFpMax(CLISettings):
             load_memory(joint, self.checkpoint, path, device)
         else:
             bank_memory(joint, config, device, suites.excluded)
-        bridge = load_bridge(path)
-        if bridge is not None:
-            bridge.to(device).eval()
         stage_b = None if self.stage_b is None else load_stage_b(self.stage_b, device)
-        arms = ("enc", "mist", "blend", "base") + (
-            ("bridge",) if bridge is not None else ()
-        )
+        arms = ("enc", "mist", "blend", "base")
         report, probabilities, encoded, masked = suites.measure(
-            joint, bridge, device, arms, stage_b
+            joint, device, arms, stage_b
         )
         static, params = static_arm(suites, encoded)
         probabilities["static"] = static

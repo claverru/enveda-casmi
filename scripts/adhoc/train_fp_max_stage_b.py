@@ -30,7 +30,6 @@ from eval_fp_max import (
     SpectraSet,
     bench_blocks,
     checkpoint_config,
-    load_bridge,
 )
 from train_fp_max import leak_free, training_rows
 
@@ -48,30 +47,30 @@ REFINER_EPOCHS = 30
 REFINER_PATIENCE = 3
 SCALE_FLOOR = 0.1
 CACHE = "cache.npz"
-HALF = ("encoder_logits", "delta")
+HALF = ("encoder_logits",)
 
 
 class StageB(CLISettings):
     model_config = describe(
-        "FP-Max v2 Stage B: strictly out-of-sample calibration and a top-256 bit "
+        "FP-Max v3 Stage B: strictly out-of-sample calibration and a top-256 bit "
         "refiner on a frozen Stage-A checkpoint. Stage-B molecules are fold-0 hold-out "
         "strictly novel molecules (novel, not MassSpecGym training; one per structure, "
         "most spectra) whose metric-key or raw-key InChIKey blocks miss every block of "
         "the eval suites (novel COCONUT, 2,000 novel other, the 133 cohort), "
         "bench-main and bench-ead-confirm; 0 block overlap with those and with Stage A's "
         "leak-free training rows is asserted. 90/10 train / inner-validation split by "
-        "metric-key block. The checkpoint's encoder, MIST and bridge run once on the "
-        "strict bank (cache.npz: encoder_logits and delta float16, mist, context and "
-        "formula float32, truth bool). B1: a ContextGate (encoder and MIST scale + "
-        "shift from 1 / 0 / .642 / -.417, context MLP 17 -> 32 -> alpha, gamma, beta "
-        "starting at .65 / .25 / 1) mixes the calibrated logits in probability and "
-        "logit space plus beta x the bridge delta (alpha and beta 0 without MIST); "
-        "AdamW 3e-3, batch 1,024. B2: a BitRefiner on B1's top-256 bits (bit "
-        "embedding + calibrated encoder, MIST, B1 and delta logits, radius-0/1 share, "
-        "bank marginal logit; formula and context tokens; 2 pre-norm transformer "
-        "layers, width 256, zero-initialised residual) on frozen B1; AdamW 3e-4, decay "
-        "1e-2, batch 256. Both minimise cosine + .25 soft Tanimoto + .5 BCE and keep "
-        "the best inner-validation cosine (patience 4 / 3). Writes stage-b.pt "
+        "metric-key block. The checkpoint's encoder and frozen MIST run once on the "
+        "strict bank (cache.npz: encoder_logits float16, mist, context and formula "
+        "float32, truth bool). B1: a ContextGate (encoder and MIST scale + shift from "
+        "1 / 0 / .642 / -.417, context MLP 17 -> 32 -> alpha, gamma starting at .65 / "
+        ".25, adduct shares unscaled and continuous scalars standardised with floor .1 "
+        "and clipped to [-5, 5]) mixes the calibrated logits in probability and logit "
+        "space (encoder alone without MIST); AdamW 3e-3, batch 1,024. B2: a BitRefiner "
+        "on B1's top-256 bits (bit embedding + calibrated encoder, MIST and B1 logits, "
+        "radius-0/1 share, bank marginal logit; formula and context tokens; 2 pre-norm "
+        "transformer layers, width 256, zero-initialised residual) on frozen B1; AdamW "
+        "3e-4, decay 1e-2, batch 256. Both minimise cosine + .25 soft Tanimoto + .5 BCE "
+        "and keep the best inner-validation cosine (patience 4 / 3). Writes stage-b.pt "
         "(eval_fp_max.py --stage-b) and report.json"
     )
 
@@ -189,7 +188,6 @@ def gate_inputs(cache: dict, index: torch.Tensor) -> tuple:
     return (
         cache["encoder_logits"][index].float(),
         cache["mist"][index].float(),
-        cache["delta"][index].float(),
         cache["context"][index].float(),
         cache["has_mist"][index],
     )
@@ -215,7 +213,6 @@ def refiner_logits(
             one,
             encoder,
             mist,
-            cache["delta"][index],
             cache["formula"][index].float(),
             gate.normalized(cache["context"][index].float()),
         )
@@ -290,17 +287,13 @@ def run(cli: StageB) -> None:
     joint.model.denoiser = None
     joint.model.diffusion = None
     joint.to(device).eval()
-    bridge = load_bridge(cli.checkpoint)
-    if bridge is None:
-        raise ValueError(f"{cli.checkpoint} has no bridge")
-    bridge.to(device).eval()
     suites = FpSuites(config)
     kept, stats = stage_b_molecules(config, suites, cli.annotations, cli.limit)
     print(json.dumps(stats), flush=True)
     bank_memory(joint, config, device, suites.excluded)
     molecules = stage_b_set(config, suites, kept)
     encoding = time.perf_counter()
-    encoded, masked = molecules.masked_encoded(joint, bridge, device)
+    encoded, masked = molecules.masked_encoded(joint, device)
     encode_seconds = time.perf_counter() - encoding
     marginal = joint.model.encoder.memory.marginal().float().cpu()
     shares = torch.from_numpy(np.load(SHARES)).float()
@@ -308,13 +301,11 @@ def run(cli: StageB) -> None:
     arrays = {
         "encoder_logits": encoded.encoder_logits,
         "mist": encoded.mist,
-        "delta": encoded.delta,
         "context": encoded.context,
         "formula": encoded.formula,
         "has_mist": encoded.has_mist,
-        "truth": molecules.truth.to(device),
+        "truth": molecules.truth.to(device).bool(),
     }
-    arrays["truth"] = arrays["truth"].bool()
     np.savez(
         cli.output / CACHE,
         validation=kept["validation"].to_numpy(),
@@ -324,7 +315,7 @@ def run(cli: StageB) -> None:
             for name, value in arrays.items()
         },
     )
-    del joint, bridge, encoded
+    del joint, encoded
     torch.cuda.empty_cache()
     cache = {
         name: value.half() if name in HALF else value for name, value in arrays.items()

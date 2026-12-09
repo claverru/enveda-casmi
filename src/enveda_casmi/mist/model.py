@@ -158,7 +158,6 @@ class Mist(nn.Module):
             )
         sizes = [FINAL_BITS // 2**step for step in range(refinements, -1, -1)]
         self.sizes = sizes
-        self.with_hidden = False
         self.initial_predict = nn.Linear(hidden, sizes[0])
         self.predict_bricks = nn.ModuleList(
             nn.Linear(small, large) for small, large in pairwise(sizes)
@@ -254,15 +253,7 @@ class Mist(nn.Module):
     def forward(
         self, forms: torch.Tensor, intensities: torch.Tensor, adducts: torch.Tensor
     ) -> list[torch.Tensor]:
-        hidden = self.encode(forms, intensities, adducts)[0]
-        outputs = self.predicted(hidden)
-        return [*outputs, hidden] if self.with_hidden else outputs
-
-    def states(
-        self, forms: torch.Tensor, intensities: torch.Tensor, adducts: torch.Tensor
-    ) -> list[torch.Tensor]:
-        hidden = self.encode(forms, intensities, adducts)[0]
-        return [*self.predicted(hidden), hidden]
+        return self.predicted(self.encode(forms, intensities, adducts)[0])
 
     def predicted(self, hidden: torch.Tensor) -> list[torch.Tensor]:
         current = torch.sigmoid(self.initial_predict(hidden).float())
