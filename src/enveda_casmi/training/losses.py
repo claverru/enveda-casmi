@@ -10,6 +10,10 @@ from enveda_casmi.modeling.tokens import SpectrumTokens
 FOCUS_STEPS = (5, 26)
 REWIRE_FRACTION = 0.5
 REWIRE_SWAPS = 2
+INPAINT_FRACTION = 0.5
+REFINE_FRACTION = 0.5
+REFINE_FLIP = 0.1
+RELEASE_STEP = 10
 
 
 def chosen_nll(
@@ -63,6 +67,25 @@ def rewired(bonds: torch.Tensor) -> torch.Tensor:
     return bonds
 
 
+def inpainting(
+    bonds: torch.Tensor, scaffold: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    draw = torch.rand(len(bonds), device=bonds.device)
+    refined = draw < INPAINT_FRACTION * REFINE_FRACTION
+    locked = (
+        (draw < INPAINT_FRACTION)[:, None, None]
+        & scaffold[:, :, None]
+        & scaffold[:, None, :]
+    )
+    flips = (torch.rand(bonds.shape, device=bonds.device) < REFINE_FLIP).triu(1)
+    flips = (
+        (flips | flips.transpose(1, 2))
+        & refined[:, None, None]
+        & ((bonds == 1) | (bonds == 2))
+    )
+    return locked, torch.where(flips, 3 - bonds, bonds), refined
+
+
 GRAPH_KEYS = ("atoms", "atom_mask", "bonds", "hydrogens", "formulas")
 
 
@@ -73,8 +96,9 @@ def graph_losses(
     tokens: SpectrumTokens,
     every_graph: bool = False,
 ) -> dict:
+    keys = GRAPH_KEYS + ("scaffold",) if "scaffold" in batch else GRAPH_KEYS
     if every_graph:
-        batch = {key: batch[key] for key in GRAPH_KEYS}
+        batch = {key: batch[key] for key in keys}
     else:
         kept = batch["atom_mask"].any(dim=1).nonzero().squeeze(1)
         if len(kept) == 0:
@@ -82,7 +106,7 @@ def graph_losses(
             return dict.fromkeys(
                 ("graph", "hydrogens", "valence", "hydrogen_total"), zero
             )
-        batch = {key: batch[key][kept] for key in GRAPH_KEYS}
+        batch = {key: batch[key][kept] for key in keys}
         tokens = tokens.select(kept)
     mask = batch["atom_mask"]
     steps = torch.randint(
@@ -91,7 +115,15 @@ def graph_losses(
     focused = torch.randint(*FOCUS_STEPS, (len(mask),), device=mask.device)
     chosen = torch.rand(len(mask), device=mask.device)
     steps = torch.where(chosen < config.diffusion.focus_fraction, focused, steps)
+    if "scaffold" in batch:
+        locked, anchors, refined = inpainting(batch["bonds"], batch["scaffold"])
+        held = torch.randint(
+            RELEASE_STEP, model.diffusion.steps + 1, (len(mask),), device=mask.device
+        )
+        steps = torch.where(locked.any(dim=2).any(dim=1) & ~refined, held, steps)
     noisy = rewired(model.diffusion.noise(batch["bonds"], steps, mask))
+    if "scaffold" in batch:
+        noisy = torch.where(locked, anchors, noisy)
     noisy_hydrogens = model.diffusion.noise_hydrogens(
         batch["hydrogens"], batch["atoms"], steps, mask
     )

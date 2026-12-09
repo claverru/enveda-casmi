@@ -41,10 +41,9 @@ from enveda_casmi.modeling.bits import TOP_BITS
 from enveda_casmi.modular.fingerprints import (
     blended_mist_fingerprints,
     group_spectra,
-    mist_fragments,
 )
 from enveda_casmi.modular.formulas import FORMULA_TOP
-from enveda_casmi.modular.joint import FragmentStates, JointModel, load_memory
+from enveda_casmi.modular.joint import JointModel, load_memory
 from enveda_casmi.training.pretraining import DECODER_PREFIXES
 
 TEAM = Path("outputs/experiments/team-merge")
@@ -425,22 +424,14 @@ def encode(
             lists.extend(out.formula.lists(mass, out.votes, FORMULA_TOP))
             bits.append(out.bits.float())
     grouped_spectra = group_spectra(arrays, pl.Series(positions))
-    probabilities, has_mist = blended_mist_fingerprints(
+    probabilities, _ = blended_mist_fingerprints(
         joint.fingerprint, grouped_spectra, lists, torch.cat(bits), MIST_BATCH, device
     )
-    fragments = None
-    if joint.fragments is not None and has_mist.any():
-        fragments = FragmentStates(
-            *mist_fragments(
-                joint.fingerprint, grouped_spectra, lists, MIST_BATCH, device
-            )
-        )
     return {
         "joint": joint,
         "config": config,
         "lists": lists,
         "probabilities": probabilities.float(),
-        "fragments": fragments,
         "masked": masked,
     }
 
@@ -672,10 +663,6 @@ class EvalDecoderInpaint(CLISettings):
         default=None,
         description="Decoder weights (decoder.pt of a pretraining run) loaded over the fold-0 decoder",
     )
-    fragments: bool = Field(
-        default=True,
-        description="Condition on the MIST fragment tokens as the joint does",
-    )
     reference: Path = Field(
         default=Path("outputs/experiments/decoder-inpaint/reference"),
         description="Folder of the masked reference index, built when absent",
@@ -732,11 +719,10 @@ class EvalDecoderInpaint(CLISettings):
             name: torch.nn.functional.cosine_similarity(values, truth).cpu().numpy()
             for name, values in (("fold0", first["probabilities"]), ("mean", mean))
         }
-        fragments = first["fragments"] if self.fragments else None
 
         def tokens(probabilities: torch.Tensor):
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
-                return first["joint"].tokens(probabilities, fragments)
+                return first["joint"].tokens(probabilities)
 
         formulas = [
             found.formulas[0].astype(np.int16) if len(found.formulas) else c["formula"]
@@ -753,11 +739,16 @@ class EvalDecoderInpaint(CLISettings):
             first, averaged, cohort, scaffolds, DRAWS // 2, device
         )
         arms["mixed-5fold"] = [a + b for a, b in zip(half, inpainted, strict=True)]
+        own_scaffolds = retrieved_scaffolds(first["probabilities"], index, formulas)
+        half = flat_draws(first, own, cohort, DRAWS // 2, device)
+        inpainted, _ = inpaint_draws(
+            first, own, cohort, own_scaffolds, DRAWS // 2, device
+        )
+        arms["mixed-fold0"] = [a + b for a, b in zip(half, inpainted, strict=True)]
         results = {
             "code": enveda_casmi.__file__,
             "top_bits": TOP_BITS,
             "decoder": None if self.decoder is None else str(self.decoder),
-            "fragments": self.fragments,
             "bank_spectra_masked": masked,
             "molecules": [
                 {
@@ -770,6 +761,8 @@ class EvalDecoderInpaint(CLISettings):
                     "scaffolds_used": used[i],
                     "true_scaffold_retrieved": bool(c["scaffold"])
                     and c["scaffold"] in scaffolds[i],
+                    "true_scaffold_retrieved_fold0": bool(c["scaffold"])
+                    and c["scaffold"] in own_scaffolds[i],
                 }
                 for i, (c, units) in enumerate(zip(cohort, trained, strict=True))
             ],

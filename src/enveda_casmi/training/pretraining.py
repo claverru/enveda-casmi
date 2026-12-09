@@ -1,4 +1,5 @@
 import torch
+from torch.utils.data import Dataset
 
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import StructureDataset, data_loader, load_bond_marginals
@@ -23,6 +24,47 @@ DECODER_PREFIXES = (
 )
 
 
+CLEAN_BATCHES = 0.15
+DROP = (0.15, 0.65)
+INJECT = (0.20, 0.80)
+TRUE_WEIGHT = (0.15, 0.84, 0.75)
+FALSE_WEIGHT = (0.15, 0.60, 2.2)
+TAIL_WEIGHT = (0.02, 0.13, 2.0)
+TAIL_MISSED = 0.4
+
+
+def curved(shape: torch.Size, device: torch.device, curve: tuple) -> torch.Tensor:
+    floor, span, power = curve
+    return floor + span * torch.rand(shape, device=device) ** power
+
+
+def encoder_like(fingerprints: torch.Tensor) -> torch.Tensor:
+    shape, device = fingerprints.shape, fingerprints.device
+    on = fingerprints > 0
+    count = on.sum(dim=1, keepdim=True).float()
+    severity = torch.rand(len(fingerprints), 1, device=device)
+    drop = DROP[0] + (DROP[1] - DROP[0]) * severity
+    inject = INJECT[0] + (INJECT[1] - INJECT[0]) * severity
+    missed = on & (torch.rand(shape, device=device) < drop)
+    false = ~on & (
+        torch.rand(shape, device=device) < inject * count / (shape[1] - count)
+    )
+    tail = (missed & (torch.rand(shape, device=device) < TAIL_MISSED)) | (
+        ~on & ~false & (torch.rand(shape, device=device) < TOP_BITS / shape[1])
+    )
+    noised = torch.where(
+        on & ~missed,
+        curved(shape, device, TRUE_WEIGHT),
+        torch.where(
+            false,
+            curved(shape, device, FALSE_WEIGHT),
+            torch.where(tail, curved(shape, device, TAIL_WEIGHT), 0.0),
+        ),
+    )
+    clean = torch.rand((), device=device) < CLEAN_BATCHES
+    return torch.where(clean, fingerprints, noised)
+
+
 def bit_tokens(model: MoleculeModel, fingerprints: torch.Tensor) -> SpectrumTokens:
     predictor = model.encoder.predictor
     ranked = fingerprints.topk(TOP_BITS, dim=1)
@@ -36,7 +78,10 @@ def bit_tokens(model: MoleculeModel, fingerprints: torch.Tensor) -> SpectrumToke
 def pretraining_losses(
     model: MoleculeModel, config: ExperimentConfig, batch: dict
 ) -> tuple[dict, torch.Tensor]:
-    tokens = bit_tokens(model, batch["fingerprints"])
+    if "probabilities" in batch:
+        tokens = bit_tokens(model, batch["probabilities"])
+    else:
+        tokens = bit_tokens(model, encoder_like(batch["fingerprints"]))
     losses = graph_losses(model, config, batch, tokens)
     return losses, sum(losses.values())
 
@@ -51,6 +96,7 @@ class DecoderPretraining(ClippedModule):
             load_bond_marginals(self.config.pretraining_dir)
         )
         self.cooldown: tuple[int, float] | None = None
+        self.dataset: Dataset | None = None
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         saved = checkpoint["state_dict"]
@@ -68,7 +114,7 @@ class DecoderPretraining(ClippedModule):
         )
 
     def train_dataloader(self):
-        dataset = StructureDataset(
+        dataset = self.dataset or StructureDataset(
             self.config.pretraining_dir, self.config.fingerprint.bits
         )
         return data_loader(dataset, self.config, training=True)
@@ -94,7 +140,8 @@ class DecoderPretraining(ClippedModule):
         return total
 
     def on_train_epoch_end(self) -> None:
-        save_pass(self.trainer, self.decoder_state(), "decoder")
+        if self.dataset is None:
+            save_pass(self.trainer, self.decoder_state(), "decoder")
 
     def configure_optimizers(self):
         parameters = [

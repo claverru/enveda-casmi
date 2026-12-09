@@ -50,6 +50,10 @@ INDEX_BITS = 7
 INDEX_MASK = 2**INDEX_BITS - 1
 GAP_STEP = 255
 MANIFEST = "manifest.json"
+SAMPLE_ROWS = "sample_rows.npy"
+MOLECULES = "molecules.parquet"
+PREDICTED_BITS = Path("packs/definitive/probabilities.npy")
+MASKED_WORLD = 1
 MAX_SPECTRA = 16
 SET_SIZE_SUCCESS = 0.25
 BATCHES_PER_POOL = 50
@@ -702,26 +706,99 @@ def graph_tensors(
     }
 
 
+def scaffold_atoms(bonds: np.ndarray) -> np.ndarray:
+    linked = bonds > 0
+    kept = linked.any(axis=2)
+    while True:
+        leaves = kept & ((linked & kept[:, None, :]).sum(axis=2) <= 1)
+        if not leaves.any():
+            break
+        kept &= ~leaves
+    return kept | ((bonds == 2) & kept[:, None, :]).any(axis=2)
+
+
 class StructureDataset(Dataset):
     def __init__(self, directory: Path, bits: int):
         manifest = json.loads((directory / MANIFEST).read_text())
         compact = manifest.get("format") == COMPACT
         self.graphs = (CompactGraphs if compact else OnBitGraphs)(directory, bits)
+        rows = directory / SAMPLE_ROWS
+        self.rows = np.load(rows) if rows.exists() else np.arange(len(self.graphs))
 
     def __len__(self) -> int:
-        return len(self.graphs)
+        return len(self.rows)
 
     def __getitem__(self, index: int) -> int:
         return index
 
     def atom_counts(self) -> np.ndarray:
-        return self.graphs.atom_counts()
+        return self.graphs.atom_counts()[self.rows]
 
     def sample_weights(self) -> np.ndarray:
         return np.ones(len(self))
 
     def collate(self, items: list[int]) -> dict:
-        return self.graphs.tensors(np.array(items))
+        batch = self.graphs.tensors(self.rows[np.array(items)].astype(np.int64))
+        batch["scaffold"] = torch.from_numpy(scaffold_atoms(batch["bonds"].numpy()))
+        return batch
+
+
+class PredictedStructureDataset(Dataset):
+    def __init__(
+        self, structures: Path, holdouts: list[Path], excluded: set[str], bits: int
+    ):
+        self.graphs = load_graphs(structures)
+        self.bits = bits
+        sizes = np.diff(self.graphs.atom_offsets)
+        self.probabilities, owners, rows, members = [], [], [], []
+        for number, holdout in enumerate(holdouts):
+            molecules = pl.read_parquet(
+                holdout / MOLECULES, columns=["structure", "metric_key"]
+            ).with_row_index("row")
+            saved = np.load(holdout / PREDICTED_BITS, mmap_mode="r")
+            if len(saved) != molecules.height or saved.shape[2] != bits:
+                raise ValueError(f"{holdout} predictions do not match its molecules")
+            kept = molecules.filter(~pl.col("metric_key").is_in(list(excluded)))
+            kept = kept.filter(pl.Series(sizes[kept["structure"].to_numpy()] > 0))
+            self.probabilities.append(saved)
+            owners.append(np.full(kept.height, number))
+            rows.append(kept["row"].to_numpy())
+            members.append(kept["structure"].to_numpy())
+        self.owners = np.concatenate(owners)
+        self.rows = np.concatenate(rows).astype(np.int64)
+        self.structures = np.concatenate(members).astype(np.int64)
+        self.sizes = sizes[self.structures]
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> int:
+        return index
+
+    def atom_counts(self) -> np.ndarray:
+        return self.sizes
+
+    def sample_weights(self) -> np.ndarray:
+        return np.ones(len(self))
+
+    def collate(self, items: list[int]) -> dict:
+        items = np.array(items)
+        structures = self.structures[items]
+        batch = graph_tensors(
+            self.graphs, structures, *graph_arrays(self.graphs, structures), self.bits
+        )
+        batch["scaffold"] = torch.from_numpy(scaffold_atoms(batch["bonds"].numpy()))
+        batch["probabilities"] = torch.from_numpy(
+            np.stack(
+                [
+                    self.probabilities[owner][row, MASKED_WORLD]
+                    for owner, row in zip(
+                        self.owners[items], self.rows[items], strict=True
+                    )
+                ]
+            ).astype(np.float32)
+        )
+        return batch
 
 
 class SizeBatchSampler(Sampler):
@@ -775,7 +852,7 @@ class SizeBatchSampler(Sampler):
 
 
 def data_loader(
-    dataset: MoleculeDataset | StructureDataset,
+    dataset: MoleculeDataset | StructureDataset | PredictedStructureDataset,
     config: ExperimentConfig,
     training: bool,
 ) -> DataLoader:
