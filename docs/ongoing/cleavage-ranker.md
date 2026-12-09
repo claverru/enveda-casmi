@@ -1,12 +1,11 @@
 # CleavageRanker: peak-indexed cleavage-grounded top-25 isomer ranker
 
 Ranks the same-formula isomers of a top-25 list from physics: each query peak is tied to the candidate fragment that
-explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
-`idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: v1 trained and read locally 2026-12-08
-([v1 results](#v1-results-2026-12-08)); v2 trained and read locally 2026-12-08
-([v2 results](#v2-results-2026-12-08)); a gated S98 post-step is built and staged for Kaggle, not uploaded or
-submitted ([Kaggle post-step](#kaggle-post-step-on-s98)). Untested on the board: local reads only catch breakage, the
-board decides.
+explains it, and a listwise model reads those peak–fragment pairs. Built in worktree `../enveda-CASMI-cleavage-ranker`,
+branch `idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`), merged to `main` 2026-12-09 after its board score.
+Status: v1 and v2 trained and read locally 2026-12-08 ([v1 results](#v1-results-2026-12-08),
+[v2 results](#v2-results-2026-12-08)). v2 as a gated S98 post-step ([Kaggle post-step](#kaggle-post-step-on-s98)) is
+S117: public .473 against its exact parent S98's .470 (+.003).
 
 ## Cleavage engine
 
