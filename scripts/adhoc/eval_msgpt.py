@@ -670,6 +670,7 @@ def generate(
     device: torch.device,
     adapted: Path | None,
 ) -> pl.DataFrame:
+    output.mkdir(parents=True, exist_ok=True)
     path = output / "samples.parquet"
     frames = [pl.read_parquet(path)] if path.exists() else []
     done = {

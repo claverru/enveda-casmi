@@ -121,7 +121,7 @@ class Conv1D(nn.Module):
         self.bias = nn.Parameter(torch.zeros(outputs))
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return values @ self.weight + self.bias
+        return functional.linear(values, self.weight.t(), self.bias)
 
 
 class Block(nn.Module):

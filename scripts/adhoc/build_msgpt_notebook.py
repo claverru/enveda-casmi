@@ -62,8 +62,14 @@ MSGPT_ADD = """    started = time.perf_counter()
             for part in range(parts)
         ]
         deadline = time.monotonic() + MSGPT_TIMEOUT
-        codes = [process.wait(timeout=max(deadline - time.monotonic(), 1)) for process in msgpt_processes]
-        assert not any(codes), f"msgpt exit codes {codes}"
+        while True:
+            codes = [process.poll() for process in msgpt_processes]
+            assert all(code in (None, 0) for code in codes), f"msgpt exit codes {codes}"
+            if all(code == 0 for code in codes):
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"msgpt exceeded {MSGPT_TIMEOUT} s")
+            time.sleep(2)
         for share, backup in zip(shares, backups):
             before, after = pl.read_parquet(backup), pl.read_parquet(share)
             assert after.schema == before.schema, (after.schema, before.schema)

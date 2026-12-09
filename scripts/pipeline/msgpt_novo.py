@@ -11,8 +11,9 @@ import torch
 from pydantic import Field
 from pydantic_settings import CliApp
 from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors
 
-from enveda_casmi.chemistry import canonical_molecule, molecule_key
+from enveda_casmi.chemistry import canonical_molecule, formula_counts, molecule_key
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.crossencoder.queries import CHECKPOINT, joint_config
 from enveda_casmi.data.dataset import (
@@ -112,7 +113,7 @@ def encode(cli: MsGptNovoCLI, device: torch.device, groups: pl.DataFrame, spectr
     del joint
     gc.collect()
     torch.cuda.empty_cache()
-    return lists, probabilities
+    return lists, probabilities, config.generation.mass_tolerance_ppm
 
 
 def draw(model, tokenizer, fingerprints, formulas, device, dtype) -> list[str]:
@@ -150,13 +151,19 @@ def key_of(smiles: str, cache: dict) -> str | None:
     return cache[smiles]
 
 
-def structure(text: str, cache: dict) -> tuple[str, str] | None:
+def structure(text: str, cache: dict) -> tuple[str, str, Chem.Mol] | None:
     molecule = msgpt.safe_molecule(text)
     if molecule is None or not msgpt.allowed(molecule) or implausible(molecule):
         return None
     smiles = Chem.MolToSmiles(molecule)
     key = key_of(smiles, cache)
-    return None if key is None else (key, smiles)
+    return None if key is None else (key, smiles, molecule)
+
+
+def fits(molecule: Chem.Mol, formulas: set, mass: float, tolerance: float) -> bool:
+    if tuple(formula_counts(molecule).tolist()) in formulas:
+        return True
+    return abs(Descriptors.ExactMolWt(molecule) - mass) <= mass * tolerance * 1e-6
 
 
 def pooled(existing: dict, found: list[tuple[str, str]], cache: dict):
@@ -212,7 +219,7 @@ def run(cli: MsGptNovoCLI) -> None:
         return
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    lists, probabilities = encode(cli, device, groups, spectra)
+    lists, probabilities, tolerance = encode(cli, device, groups, spectra)
     timings["encode"] = time.perf_counter() - started
     if device.type == "cuda":
         report["encode_vram_gib"] = round(
@@ -249,21 +256,34 @@ def run(cli: MsGptNovoCLI) -> None:
     )
     timings["sample"] = time.perf_counter() - started
     started = time.perf_counter()
-    cache, rows, valid, added = {}, [], 0, 0
+    cache, rows, valid, fitting, added = {}, [], 0, 0, 0
     drawn = iter(range(0, len(texts), cli.samples))
-    for row, has in zip(existing.iter_rows(named=True), listed, strict=True):
+    for row, has, found_formulas, mass in zip(
+        existing.iter_rows(named=True),
+        listed,
+        lists,
+        groups["neutral_mass"].to_list(),
+        strict=True,
+    ):
         if not has:
             rows.append(row)
             continue
         start = next(drawn)
-        found = [
+        formulas = {tuple(formula.tolist()) for formula in found_formulas.formulas}
+        parsed = [
             item
             for item in (
                 structure(text, cache) for text in texts[start : start + cli.samples]
             )
             if item is not None
         ]
-        valid += len(found)
+        found = [
+            (key, smiles)
+            for key, smiles, molecule in parsed
+            if fits(molecule, formulas, mass, tolerance)
+        ]
+        valid += len(parsed)
+        fitting += len(found)
         smiles, counts, new = pooled(row, found, cache)
         added += new
         rows.append(
@@ -284,6 +304,7 @@ def run(cli: MsGptNovoCLI) -> None:
         "listed": int(listed.sum()),
         "draws": len(texts),
         "valid": valid,
+        "fitting": fitting,
         "new_structures": added,
         "sample_vram_gib": round(torch.cuda.max_memory_allocated(device) / 2**30, 2)
         if device.type == "cuda"

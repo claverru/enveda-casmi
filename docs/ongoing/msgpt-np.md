@@ -2,7 +2,7 @@
 
 Worktree `../enveda-CASMI-msgpt`, branch `idea/msgpt-np-safe`. Adapts the 150.1M Apache-2.0 SAFE conditional molecule-language model (`data/external/msgpt/ms_gpt_mlm.pt`, zero spectra / zero NIST) to natural products, Class-3 encoder-like bit noise and scaffold-first SAFE ordering, followed by an out-of-fold bank-masked predicted-FP LoRA (`r=16`). Nothing is uploaded or submitted.
 
-Status 2026-12-09: Stage 2B trained on Vast.ai (RTX 4090); `run-np/msgpt.pt` and `run-oof/msgpt.pt` are local and verified. Next: the 133-molecule gate evaluation with `scripts/adhoc/eval_msgpt.py`. S118 (S117 + `run-oof/msgpt.pt` pooled into each unit's `--novo` shares) is built and smoke-checked locally, not uploaded ([S118 Kaggle step](#s118-kaggle-step-2026-12-09)).
+Status 2026-12-09: Stage 2B trained on Vast.ai (RTX 4090); `run-np/msgpt.pt` and `run-oof/msgpt.pt` are local and verified. The 133-molecule gate evaluations with `scripts/adhoc/eval_msgpt.py` ran for both stages (`outputs/experiments/msgpt-np/gate-np/results.json`, `gate-oof/results.json`, and the GraphDenoiser + MS-GPT rank union in `gate-oof/rank_union_gpu.json`; not yet written up here). S118 (S117 + `run-oof/msgpt.pt` pooled into each unit's `--novo` shares) is built and smoke-checked locally, not uploaded ([S118 Kaggle step](#s118-kaggle-step-2026-12-09)).
 
 ## Assets and prior team variants (`data/external/msgpt/ORIGIN.md`)
 
@@ -67,16 +67,15 @@ Vast instance: RTX 4090 24 GB (vetted 4,396 img/s at ~400 W, no SW power cap), E
 
 ## S118 Kaggle step (2026-12-09)
 
-`scripts/pipeline/msgpt_novo.py` runs after each unit's `joint_novo` in the S117 notebook. It re-encodes the share's molecules with the unit's encoder + MIST (the same blended fingerprint and `FORMULA_TOP` lists as `joint_novo`), draws 64 flat soft-query MS-GPT samples per molecule (`adapted/flat-fold0` sampling of `eval_msgpt.py`, seed 42; fp16 on the T4, bf16 on Ampere; non-finite logits abort), and pools the valid structures into the share by molecule key: counts are added, lists reordered by count then first appearance, `samples` 64 + 64. Molecules without a formula list keep their row. The notebook overlays `msgpt.py` and `msgpt_novo.py` onto each unit's own joint code, since the five joint snapshots differ from the worktree in the spectra, encoder and joint modules. On the 10-molecule visible slice, worktree and snapshot code give the same fingerprints (max |Δ| 1.2e-7) and formula lists. Any exit code, a 1,500 s per-unit timeout or an invalid share restores the `joint_novo` shares (`scripts/adhoc/build_msgpt_notebook.py`). Dataset `outputs/kaggle/msgpt-np-v1`, notebook `outputs/kaggle/ranker-roles/notebook-wt-blind-inner-rrfk0-cleavage-msgpt`.
+`scripts/pipeline/msgpt_novo.py` runs after each unit's `joint_novo` in the S117 notebook. It re-encodes the share's molecules with the unit's encoder + MIST (the same blended fingerprint and `FORMULA_TOP` lists as `joint_novo`), draws 64 flat soft-query MS-GPT samples per molecule (`adapted/flat-fold0` sampling of `eval_msgpt.py`, seed 42; fp16 on the T4, bf16 on Ampere; non-finite logits abort), and pools the valid structures whose formula is in the molecule's `FORMULA_TOP` list or whose exact mass is within the joint's 10 ppm `mass_tolerance_ppm` (MS-GPT is only softly formula-conditioned; 24.4% of its `gate-oof` top-25 rows had another formula) into the share by molecule key: counts are added, lists reordered by count then first appearance, `samples` 64 + 64. Molecules without a formula list keep their row. The notebook overlays `msgpt.py` and `msgpt_novo.py` onto each unit's own joint code, since the five joint snapshots differ from the worktree in the spectra, encoder and joint modules. On the 10-molecule visible slice, worktree and snapshot code give the same fingerprints (max |Δ| 1.2e-7) and formula lists. Any exit code, a 1,500 s per-unit timeout or an invalid share restores the `joint_novo` shares (`scripts/adhoc/build_msgpt_notebook.py`). Dataset `outputs/kaggle/msgpt-np-v1`, notebook `outputs/kaggle/ranker-roles/notebook-wt-blind-inner-rrfk0-cleavage-msgpt`.
 
-10-molecule visible-slice smoke (fold-0 joint, RTX 3090):
+10-molecule visible-slice smoke (fold-0 joint, RTX 3090, after `Conv1D` was made autocast-native so attention and KV caches stay fp16; before it they ran fp32 at 5.81 GiB):
 
 | Run | Draws | Valid | New structures | S117 top-25 entries dropped / new / moved | Encode VRAM | Sample VRAM | Encode s | Sample s |
 |---|---|---|---|---|---|---|---|---|
-| fp16 | 640 | 632 | 98 | 15 / 55 / 59 | 5.34 GiB | 5.81 GiB | 6–8 | 5–8 |
-| bf16 | 640 | 633 | 101–103 | 14 / 55 / 60 | 5.34 GiB | 5.81 GiB | 6–9 | 7 |
+| fp16 | 640 | 632 (626 fit formula or mass) | 92 | 15 / 54 / – | 5.34 GiB | 3.56 GiB | 8 | 8 |
 
-In both precisions the merged shares keep the `joint_novo` schema (`group` UInt32), have `samples` 128 and no nulls, keep every `joint_novo` SMILES, and pass `predict_ranker.stage_novo` from S117's ranker code. The notebook block, run locally, pools in 23.8 s; with a 5 s timeout it kills the process and restores the share byte-identical. Only two of the ten molecules had `joint_novo` lists longer than 25, so drops happen there; elsewhere MS-GPT fills empty seats.
+The merged shares keep the `joint_novo` schema (`group` UInt32), have `samples` 128 and no nulls, keep every `joint_novo` SMILES, and pass `predict_ranker.stage_novo` from S117's ranker code. The notebook block, run locally, pools in 23.8 s; with a 5 s timeout it kills the process and restores the share byte-identical. Only two of the ten molecules had `joint_novo` lists longer than 25, so drops happen there; elsewhere MS-GPT fills empty seats.
 
 ## Stage 2B Vast.ai runbook (as planned)
 
