@@ -606,6 +606,42 @@ def one_product(reaction, molecule: Chem.Mol, generator) -> Chem.Mol | None:
     return None
 
 
+def molecule_spectra(
+    test: Path, molecules: list[str] | None = None
+) -> dict[str, dict[str, np.ndarray]]:
+    frame = pl.scan_parquet(test)
+    if molecules is not None:
+        frame = frame.filter(pl.col("molecule_id").cast(pl.String).is_in(molecules))
+    frame = spectrum_features(
+        frame.collect().with_columns(pl.col("molecule_id").cast(pl.String))
+    )
+    mzs, intensities, counts = clean_peaks(frame, SPECTRA)
+    arrays = {
+        "mzs": mzs,
+        "intensities": intensities,
+        "precursors": np.nan_to_num(
+            frame["precursor_mz"].to_numpy().astype(np.float32)
+        ),
+        "adducts": frame["adduct_id"].to_numpy().astype(np.int8),
+        "energies": frame["energy"].to_numpy().astype(np.float32),
+        "spans": frame["energy_span"].to_numpy().astype(np.float32),
+    }
+    found = {}
+    ids = frame["molecule_id"].to_list()
+    rows: dict[str, list[int]] = {}
+    for row, molecule in enumerate(ids):
+        if counts[row] > 0:
+            rows.setdefault(molecule, []).append(row)
+    for molecule, picked in rows.items():
+        picked = np.array(picked[:MAX_SPECTRA])
+        part = {name: values[picked] for name, values in arrays.items()}
+        width = max(1, int((part["mzs"] > 0).sum(axis=1).max()))
+        part["mzs"] = part["mzs"][:, :width]
+        part["intensities"] = part["intensities"][:, :width]
+        found[molecule] = part
+    return found
+
+
 def heavy_signature(graph) -> tuple:
     return (
         *np.bincount(graph.atoms, minlength=len(ELEMENTS)).tolist(),

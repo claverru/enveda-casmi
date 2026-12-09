@@ -4,8 +4,9 @@ Ranks the same-formula isomers of a top-25 list from physics: each query peak is
 explains it, and a listwise model reads those peak–fragment pairs. Worktree `../enveda-CASMI-cleavage-ranker`, branch
 `idea/cleavage-ranker` (off `idea/graph-isomer-pretrain`). Status: v1 trained and read locally 2026-12-08
 ([v1 results](#v1-results-2026-12-08)); v2 trained and read locally 2026-12-08
-([v2 results](#v2-results-2026-12-08)). Untested on the board: local reads only catch breakage, the board decides. Kaggle inference is out
-of scope.
+([v2 results](#v2-results-2026-12-08)); a gated S98 post-step is built and staged for Kaggle, not uploaded or
+submitted ([Kaggle post-step](#kaggle-post-step-on-s98)). Untested on the board: local reads only catch breakage, the
+board decides.
 
 ## Cleavage engine
 
@@ -293,14 +294,54 @@ The evaluator ran end to end on the smoke weights (`profile-v4/eval-smoke.json`,
 from smoke weights): 370 bench-main, 143 Gate 4, 391 fold-0 class-2 and 109 fold-0 class-3 derivative-truth molecules
 inside same-formula groups of at least 2. At λ 0 the rank family reproduces S98's bench-main MRR@25 (.7517).
 
+## Kaggle post-step on S98
+
+`scripts/pipeline/cleavage_rerank.py`, run after `merge_units` on the original S98 notebook
+(`build_cleavage_notebook.py` → `outputs/kaggle/ranker-roles/notebook-wt-blind-inner-rrfk0-cleavage`). It reorders the
+members of each same-formula group (`heavy_signature`, size ≥ 2) among the group's own seats inside S98's top 25. The
+score is −ln(seat + 1) + λ × raw-centred cleavage logits, so λ 0 is the identity (byte-identical on both benches).
+A log-probability base was dropped: at λ 0 it re-sorts S98's RRF order and loses (bench-main TZ-COCONUT −.011,
+class 3 −.010), the probability-merge regression already closed.
+
+- **Library lock:** the molecule is skipped when its best spectral score over non-Enveda-180-only candidates is ≥ .85.
+  A molecule with no pack rows or an unkeyed SMILES is also skipped.
+- **Rank-1 lock:** when all 5 units' top key is the merged rank 1 and the mean-log-probability margin is ≥ 2, only
+  ranks 2-25 move.
+- **Pairwise guards over the whole final list:** an Enveda-180-only training key (`inchikey14` whose only
+  `ingest_lib` is `enveda-180`, 180,653 keys) never ends above a non-E180 candidate S98 had ahead of it. An
+  undocumented candidate (not COCONUT, not labelled, not in train) never ends above a documented one S98 had ahead.
+  Groups are placed seat by seat; a candidate is allowed only if the rest, kept in S98 order, still satisfies every
+  pair, so no group dead-ends.
+- **Derivative exception:** a derivative ranked #1 by the cleavage logits, ≥ τ above the best non-derivative of its
+  group, is exempt from the tier guard.
+- **Fail-closed:** fp32, one list per forward (peak 0.6-1.4 GiB). With no open molecule it still runs a one-group
+  probe forward. It raises on any guard breach or a changed-row count mismatch. The notebook keeps the base
+  submission on any exception and asserts unchanged molecule order and list membership.
+
+**Replay** (`eval_cleavage_rerank.py` → `eval-rerank-v2.json`, 36 points: λ .10/.15/.25 × τ .5/1/1.5 × locked keep/tail ×
+centred/z-score). The point was picked on bench-main + fold-0 class 3 and checked on bench-ead untuned. Chosen: λ .25,
+τ 1.5, tail, centred.
+
+| MRR@25 change ↑ (S98 base) | bench-main | bench-ead-confirm | fold-0 class-3 derivative truth |
+|---|---|---|---|
+| all | +.0001 (.7517) | +.0215 (.7710) | +.0472 (.4362) |
+| true-zero-leak | +.0002 | +.0357 | +.0472 |
+| true-zero-leak COCONUT | +.0004 | +.0280 | – |
+| class 1 | .0000 | +.0209 | – |
+| class 2 | +.0003 | +.0245 | – |
+| class 3 | .0000 | +.0208 | +.0472 |
+| molecules gained / lost | 5 / 8 | 15 / 1 | 50 / 5 |
+| rank-1 wins / losses | 1 / 1 | 5 / 0 | 5 / 0 |
+| class-1 regressions, E180 promotions, tier breaches | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
+
+The library lock leaves 118 of 450 bench-main molecules in play (33 of 153 locked on bench-ead), so bench-main barely
+moves. λ .25 is the edge of the grid, and the gain still rose with λ there. The standalone staged run (only
+`dataset/code` on `PYTHONPATH`) writes the same lists. Scored from its CSVs: bench-main .75166 → .75175, bench-ead
+.77096 → .79245, hit@1 .686 → .719. It takes 15 s and 0.77 GiB on bench-main (RTX 3090).
+
 ## Launch
 
-Not launched; the user launches it. ETA: 0.62 s per step measured with the loader and GPU together (~31 lists a
-step), plus ~40 s of validation every 2,000 steps: ~21 min per 2,000 steps. An epoch of 198k lists is ~6.4k steps
-(~68 min). Early stopping needs 4,000 steps past the best. If the best lands between 6k and 16k steps (v1: 8k), the
-constant phase runs 10k-20k steps and the cooldown 1k-4k, so 11k-24k steps or about 2.0-4.3 h, plus ~2 min of
-compilation and validation build at the start. RAM: main ~10 GB plus under ~7 GB of worker PSS; VRAM ≤ 9.2 GB.
-
+v2 was launched with:
 ```bash
 cd ../enveda-CASMI-cleavage-ranker && PYTHONPATH=src:. setsid nohup .venv/bin/python -m scripts.pipeline.train_cleavage_ranker fit --run-id cleavage-ranker-v2 > outputs/experiments/cleavage-ranker/logs/fit-v2.log 2>&1 &
 ```

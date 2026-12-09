@@ -11,19 +11,17 @@ from pydantic_settings import CliApp
 from scipy.stats import spearmanr
 
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.data.spectra import clean_peaks, spectrum_features
 from enveda_casmi.evaluation.metrics import MAX_GUESSES, parse_guesses, reciprocal_rank
 from enveda_casmi.ranking.cleavage import cleavage_of
 from enveda_casmi.ranking.dataset import (
     KEY_LENGTH,
     LIST_SIZE,
-    MAX_SPECTRA,
     NO_RANK,
-    SPECTRA,
     VALIDATION_ROOT,
     assemble,
     collate,
     heavy_signature,
+    molecule_spectra,
 )
 from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
 from scripts.adhoc.eval_merge import _warm_key_cache
@@ -60,42 +58,6 @@ SLICES = (
     "class2",
     "class3",
 )
-
-
-def bench_spectra(
-    test: Path, molecules: list[str] | None = None
-) -> dict[str, dict[str, np.ndarray]]:
-    frame = pl.scan_parquet(test)
-    if molecules is not None:
-        frame = frame.filter(pl.col("molecule_id").cast(pl.String).is_in(molecules))
-    frame = spectrum_features(
-        frame.collect().with_columns(pl.col("molecule_id").cast(pl.String))
-    )
-    mzs, intensities, counts = clean_peaks(frame, SPECTRA)
-    arrays = {
-        "mzs": mzs,
-        "intensities": intensities,
-        "precursors": np.nan_to_num(
-            frame["precursor_mz"].to_numpy().astype(np.float32)
-        ),
-        "adducts": frame["adduct_id"].to_numpy().astype(np.int8),
-        "energies": frame["energy"].to_numpy().astype(np.float32),
-        "spans": frame["energy_span"].to_numpy().astype(np.float32),
-    }
-    found = {}
-    ids = frame["molecule_id"].to_list()
-    rows: dict[str, list[int]] = {}
-    for row, molecule in enumerate(ids):
-        if counts[row] > 0:
-            rows.setdefault(molecule, []).append(row)
-    for molecule, picked in rows.items():
-        picked = np.array(picked[:MAX_SPECTRA])
-        part = {name: values[picked] for name, values in arrays.items()}
-        width = max(1, int((part["mzs"] > 0).sum(axis=1).max()))
-        part["mzs"] = part["mzs"][:, :width]
-        part["intensities"] = part["intensities"][:, :width]
-        found[molecule] = part
-    return found
 
 
 def blind(spectra: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -255,7 +217,7 @@ class EvalCleavageRanker(CLISettings):
         meta = pl.read_parquet(folder / "metadata.parquet").with_columns(
             pl.col("molecule_id").cast(pl.String)
         )
-        spectra = bench_spectra(folder / "test.parquet")
+        spectra = molecule_spectra(folder / "test.parquet")
         guesses = {
             str(mid): parse_guesses(smiles or "")[:MAX_GUESSES]
             for mid, smiles in pl.read_csv(
@@ -366,7 +328,7 @@ class EvalCleavageRanker(CLISettings):
             true_zero_leak=pl.lit(True),
             stratum=pl.lit(stratum),
         )
-        spectra = bench_spectra(VALIDATION_ROOT / "test.parquet", list(guesses))
+        spectra = molecule_spectra(VALIDATION_ROOT / "test.parquet", list(guesses))
         return self.suite(
             name,
             model,
