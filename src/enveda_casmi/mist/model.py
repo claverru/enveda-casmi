@@ -256,11 +256,15 @@ class Mist(nn.Module):
         return self.predicted(self.encode(forms, intensities, adducts)[0])
 
     def predicted(self, hidden: torch.Tensor) -> list[torch.Tensor]:
-        current = torch.sigmoid(self.initial_predict(hidden))
-        outputs = [current]
-        for predict, gate in zip(self.predict_bricks, self.gate_bricks, strict=True):
-            current = torch.sigmoid(gate(hidden)) * torch.sigmoid(predict(current))
-            outputs.append(current)
+        with torch.autocast(hidden.device.type, enabled=False):
+            hidden = hidden.to(self.initial_predict.weight.dtype)
+            current = torch.sigmoid(self.initial_predict(hidden))
+            outputs = [current]
+            for predict, gate in zip(
+                self.predict_bricks, self.gate_bricks, strict=True
+            ):
+                current = torch.sigmoid(gate(hidden)) * torch.sigmoid(predict(current))
+                outputs.append(current)
         return outputs
 
     def checkpoint(self) -> dict:

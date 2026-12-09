@@ -1,3 +1,4 @@
+import json
 import multiprocessing
 import shutil
 import sys
@@ -29,8 +30,18 @@ from enveda_casmi.data.spectra import mass_corrections
 from enveda_casmi.mist.annotation import FRAGMENTS, annotate
 from enveda_casmi.modeling.model import MoleculeModel
 from enveda_casmi.modular.formulas import formula_state
-from enveda_casmi.modular.joint import strip_removed_config
-from enveda_casmi.provenance import require_inputs, write_manifest
+from enveda_casmi.modular.joint import (
+    MEMORY_EMBEDDINGS,
+    MEMORY_OWNERS,
+    REBUILT_BUFFERS,
+    strip_removed_config,
+)
+from enveda_casmi.provenance import (
+    MANIFEST,
+    require_inputs,
+    sha256_file,
+    write_manifest,
+)
 from enveda_casmi.training.lightning import multiplex_rows, role_rows, spare_row
 from enveda_casmi.training.pretraining import DECODER_PREFIXES
 
@@ -39,6 +50,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 KIND = "joint-annotations"
 WIDTH = len(FORMULA_ELEMENTS)
 ENCODER_BATCH = 64
+JOINT_CHECKPOINT = "joint.pt"
+JOINT_PREFIX = "joint."
 
 
 class JointAnnotationCLI(CLISettings):
@@ -59,7 +72,10 @@ class JointAnnotationCLI(CLISettings):
         "valid.npy, mist_tokens.npy, mist_intensities.npy and manifest.json"
     )
 
-    encoder: Path = Field(description="Encoder screen checkpoint")
+    encoder: Path = Field(
+        description="Encoder screen checkpoint, or an export_joint.py folder (its "
+        "joint.pt encoder and formula chain, its bank memory)"
+    )
     annotations: Path = Field(description="MIST annotation cache folder")
     output: Path = Field(description="Directory to write")
     candidates: int = Field(default=4, description="Formulas per structure")
@@ -79,10 +95,25 @@ class JointAnnotationCLI(CLISettings):
 
 
 def encoder_config(path: Path) -> tuple[ExperimentConfig, dict]:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    source = path / JOINT_CHECKPOINT if path.is_dir() else path
+    checkpoint = torch.load(source, map_location="cpu", weights_only=False, mmap=True)
     resolved = strip_removed_config(checkpoint["hyper_parameters"]["config"])
     resolved["trainer"] = resolved["trainer"] | {"num_workers": 0}
-    return ExperimentConfig.model_validate(resolved), checkpoint["state_dict"]
+    state = {
+        name.removeprefix(JOINT_PREFIX): value
+        for name, value in checkpoint["state_dict"].items()
+        if name.startswith(f"{JOINT_PREFIX}model.") or not path.is_dir()
+    }
+    return ExperimentConfig.model_validate(resolved), state
+
+
+def exported_memory(model: MoleculeModel, folder: Path) -> None:
+    built_from = json.loads((folder / MANIFEST).read_text())["checkpoint_sha256"]
+    if sha256_file(folder / JOINT_CHECKPOINT) != built_from:
+        raise ValueError(f"{folder} holds the bank memory of another checkpoint")
+    memory = model.encoder.memory
+    memory.embeddings = torch.from_numpy(np.load(folder / MEMORY_EMBEDDINGS))
+    memory.owners.copy_(torch.from_numpy(np.load(folder / MEMORY_OWNERS)))
 
 
 def joint_rows(
@@ -155,7 +186,7 @@ def rejoined_rows(earlier: pl.DataFrame, annotations: Path) -> pl.DataFrame:
 
 def shortlist(cli, config, state, rows) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     model = MoleculeModel(config)
-    model.load_state_dict(
+    loaded = model.load_state_dict(
         {
             name.removeprefix("model."): value
             for name, value in state.items()
@@ -163,10 +194,19 @@ def shortlist(cli, config, state, rows) -> tuple[np.ndarray, np.ndarray, np.ndar
         },
         strict=False,
     )
+    missing = [
+        name
+        for name in loaded.missing_keys
+        if not name.startswith(DECODER_PREFIXES) and not name.endswith(REBUILT_BUFFERS)
+    ]
+    if missing or loaded.unexpected_keys:
+        raise ValueError(f"weights differ: {missing[:5]} {loaded.unexpected_keys[:5]}")
     model.encoder.memory.load_structures(config.structures_dir)
     model.encoder.memory.load_side(
         config.multiplex_dir / SIDE_STRUCTURES, spare_row(role_rows(config)[1])
     )
+    if cli.encoder.is_dir():
+        exported_memory(model, cli.encoder)
     device = torch.device("cuda")
     model.to(device).eval()
     dataset = MoleculeDataset(rows.drop("position"), config, training=False, side=True)

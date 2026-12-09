@@ -1,0 +1,706 @@
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import torch
+from enveda_casmi.modular.fp_union import (
+    CalibratedUnionHead,
+    candidate_diagnostics,
+    clipped_logit,
+    context_features,
+    encoder_pass,
+    spectrum_context,
+    spectrum_totals,
+)
+from pydantic import Field
+from pydantic_settings import CliApp
+from rdkit import Chem, RDLogger
+
+from enveda_casmi.chemistry import (
+    ELEMENT_IDS,
+    canonical_molecule,
+    formula_counts,
+    molecule_key,
+    packed_fingerprint,
+)
+from enveda_casmi.cli import CLISettings, describe
+from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.data.dataset import (
+    FINGERPRINTS,
+    FORMULAS,
+    MAX_SPECTRA,
+    batch_to,
+    spectrum_tensors,
+    token_layout,
+)
+from enveda_casmi.data.spectra import PEAK_COLUMNS, spectrum_arrays, spectrum_features
+from enveda_casmi.mist.annotation import annotate
+from enveda_casmi.modular.bundles import bank_memory
+from enveda_casmi.modular.fingerprints import (
+    filter_mist_spectra,
+    filtered_mist_fingerprints,
+    group_spectra,
+)
+from enveda_casmi.modular.formulas import FORMULA_TOP
+from enveda_casmi.modular.joint import JointModel, load_memory, strip_removed_config
+from enveda_casmi.training.splits import (
+    HOLD_OUT_ROLE,
+    LABELLED_SOURCE,
+    fold_blocks,
+    fold_roles,
+)
+
+HOLDOUT = Path("outputs/experiments/one-model-ranker/fold0-definitive-v2/holdout")
+TEAM = Path("outputs/experiments/team-merge")
+BENCHES = ("bench-main", "bench-ead-confirm")
+STRUCTURES = Path("data/prepared/structures-v2-8b38dd6ea23b/structures.parquet")
+UNION_HEAD = "union_head"
+COHORTS = ("out86_tz", "in86_tz_np", "f0_np_ex_clean", "f0_large_np")
+COHORT_SIZE = 133
+MAX_HEAVY = 75
+OTHER_SAMPLE = 2000
+SAMPLE_SEED = 20261209
+HARD_KNN = 0.65
+HEAVY_MASS = 500.0
+NITROGEN = 2
+MIST_BATCH = 256
+ENCODE_BATCH = 16
+TOP_BITS = (64, 128)
+CANDIDATES = FORMULA_TOP
+BLEND_GRID = np.round(np.arange(0.0, 1.0001, 0.05), 2)
+PLATT_STEPS = 200
+SUITES = ("novel_coconut", "novel_other", "bench133")
+
+
+def allowed(molecule: Chem.Mol) -> bool:
+    if molecule.GetNumHeavyAtoms() > MAX_HEAVY or len(Chem.GetMolFrags(molecule)) != 1:
+        return False
+    return not any(
+        a.GetSymbol() not in ELEMENT_IDS
+        or a.GetFormalCharge()
+        or a.GetNumRadicalElectrons()
+        or a.GetIsotope()
+        for a in molecule.GetAtoms()
+    )
+
+
+def load_cohort() -> tuple[list[dict], pl.DataFrame]:
+    def table(path: Path) -> pl.DataFrame:
+        return pl.read_parquet(path).with_columns(pl.col("molecule_id").cast(pl.String))
+
+    main, main_spectra = (
+        table(TEAM / "bench-main/metadata.parquet"),
+        table(TEAM / "bench-main/test.parquet"),
+    )
+    ead, ead_spectra = (
+        table(TEAM / "bench-ead-confirm/metadata.parquet"),
+        table(TEAM / "bench-ead-confirm/test.parquet"),
+    )
+    structures = pl.read_parquet(
+        STRUCTURES, columns=["structure", "smiles", "metric_key"]
+    )
+    fold0 = table(HOLDOUT / "molecules.parquet").join(structures, on="structure")
+    outside = pl.col("true_zero_leak") & ~pl.col("in_86m_pool_rdkit26")
+    inside = (
+        pl.col("true_zero_leak") & pl.col("coconut") & pl.col("in_86m_pool_rdkit26")
+    )
+    examples = (
+        fold0.filter(pl.col("np_examples"))
+        .unique("metric_key", maintain_order=True)
+        .head(40)
+    )
+    coconut = fold0.filter(
+        pl.col("novel") & pl.col("coconut") & ~pl.col("np_examples")
+    ).unique("metric_key", maintain_order=True)
+    large = []
+    for row in coconut.iter_rows(named=True):
+        molecule = canonical_molecule(row["smiles"])
+        if molecule is not None and 35 <= molecule.GetNumHeavyAtoms() <= 68:
+            large.append(row["molecule_id"])
+            if len(large) >= 35:
+                break
+    large = coconut.filter(pl.col("molecule_id").is_in(large))
+    wanted = examples["molecule_id"].to_list() + large["molecule_id"].to_list()
+    fold0_spectra = (
+        pl.scan_parquet(HOLDOUT / "test.parquet")
+        .with_columns(pl.col("molecule_id").cast(pl.String))
+        .filter(pl.col("molecule_id").is_in(wanted))
+        .collect()
+    )
+    cohort, frames, seen = [], [], set()
+    for tag, rows, spectra in (
+        ("out86_tz", main.filter(outside), main_spectra),
+        ("out86_tz", ead.filter(outside), ead_spectra),
+        ("in86_tz_np", main.filter(inside), main_spectra),
+        ("in86_tz_np", ead.filter(inside), ead_spectra),
+        ("f0_np_ex_clean", examples, fold0_spectra),
+        ("f0_large_np", large, fold0_spectra),
+    ):
+        kept = []
+        for row in rows.iter_rows(named=True):
+            molecule = canonical_molecule(row["smiles"])
+            if molecule is None or not allowed(molecule):
+                continue
+            key = molecule_key(molecule)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            cohort.append(
+                {
+                    "mid": f"{tag}::{row['molecule_id']}",
+                    "tag": tag,
+                    "smiles": Chem.MolToSmiles(molecule),
+                    "key": key,
+                    "ik14": Chem.MolToInchiKey(molecule)[:14],
+                    "formula": formula_counts(molecule).astype(np.int16),
+                }
+            )
+            kept.append(str(row["molecule_id"]))
+        if kept:
+            frames.append(
+                spectra.filter(pl.col("molecule_id").is_in(kept))
+                .select(["molecule_id", *PEAK_COLUMNS])
+                .with_columns(
+                    (pl.lit(f"{tag}::") + pl.col("molecule_id")).alias("molecule_id")
+                )
+            )
+    return cohort, pl.concat(frames, how="vertical_relaxed")
+
+
+def bench_blocks() -> set[str]:
+    blocks = set()
+    for name in BENCHES:
+        meta = pl.read_parquet(TEAM / name / "metadata.parquet")
+        for column in ("metric_key", "raw_ik14", "metric_key_rdkit26"):
+            blocks |= set(meta[column].drop_nulls().str.slice(0, 14).to_list())
+    return blocks
+
+
+def banned_blocks(config: ExperimentConfig, cohort: set[str]) -> set[str]:
+    held = fold_roles(config).filter(
+        pl.col("source") == LABELLED_SOURCE, pl.col("role") == HOLD_OUT_ROLE
+    )
+    return set(fold_blocks(held).to_list()) | bench_blocks() | cohort
+
+
+def excluded_structures(config: ExperimentConfig, banned: set[str]) -> pl.DataFrame:
+    roles = fold_roles(config).filter(pl.col("source") == LABELLED_SOURCE)
+    blocks = pl.concat_list(pl.col("metric_key").str.slice(0, 14), "raw_keys")
+    hit = (pl.col("role") == HOLD_OUT_ROLE) | blocks.list.eval(
+        pl.element().is_in(pl.Series(sorted(banned)).implode())
+    ).list.any().fill_null(False)
+    return roles.filter(hit).select(pl.col("structure").cast(pl.Int32)).unique()
+
+
+def holdout_suites() -> pl.DataFrame:
+    molecules = pl.read_parquet(HOLDOUT / "molecules.parquet").filter(
+        pl.col("novel") & ~pl.col("massspecgym_train")
+    )
+    picked = molecules.sort(
+        ["structure", "spectra", "molecule_id"], descending=[False, True, False]
+    ).unique("structure", keep="first", maintain_order=True)
+    coconut = picked.filter("coconut").with_columns(suite=pl.lit(SUITES[0]))
+    other = (
+        picked.filter(~pl.col("coconut"))
+        .sample(OTHER_SAMPLE, seed=SAMPLE_SEED)
+        .with_columns(suite=pl.lit(SUITES[1]))
+    )
+    return pl.concat([coconut, other]).with_columns(
+        mid=pl.col("suite") + "::" + pl.col("molecule_id")
+    )
+
+
+@dataclass
+class Encoded:
+    lists: list
+    encoder_logits: torch.Tensor
+    mist: torch.Tensor
+    has_mist: torch.Tensor
+    context: torch.Tensor
+
+
+class FpSuites:
+    def __init__(self, config: ExperimentConfig):
+        RDLogger.DisableLog("rdApp.*")
+        self.config = config
+        cohort, cohort_spectra = load_cohort()
+        if len(cohort) != COHORT_SIZE:
+            raise ValueError(f"cohort has {len(cohort)} molecules, not {COHORT_SIZE}")
+        suites = holdout_suites()
+        held = (
+            pl.scan_parquet(HOLDOUT / "test.parquet")
+            .select("molecule_id", *PEAK_COLUMNS)
+            .with_columns(pl.col("molecule_id").cast(pl.String))
+            .join(
+                suites.lazy().select("molecule_id", "mid"),
+                on="molecule_id",
+                maintain_order="left",
+            )
+            .with_columns(molecule_id=pl.col("mid"))
+            .drop("mid")
+            .collect()
+        )
+        spectra = spectrum_features(
+            pl.concat(
+                [
+                    held,
+                    cohort_spectra.select(held.columns),
+                ],
+                how="vertical_relaxed",
+            )
+        )
+        self.arrays = spectrum_arrays(spectra, config.spectra)
+        grouped = (
+            spectra.with_row_index("position")
+            .group_by("molecule_id", maintain_order=True)
+            .agg(pl.col("position").head(MAX_SPECTRA), pl.col("neutral_mass").median())
+        )
+        places = {
+            row["molecule_id"]: (np.asarray(row["position"]), row["neutral_mass"])
+            for row in grouped.iter_rows(named=True)
+        }
+        fingerprints = np.load(config.structures_dir / FINGERPRINTS, mmap_mode="r")
+        formulas = np.load(config.structures_dir / FORMULAS, mmap_mode="r")
+        structures = suites["structure"].to_numpy()
+        bits = config.fingerprint.bits
+        truth = [
+            np.unpackbits(np.asarray(fingerprints[structures]), axis=1)[:, :bits],
+            np.stack(
+                [
+                    np.unpackbits(
+                        packed_fingerprint(
+                            Chem.MolFromSmiles(c["smiles"]), config.fingerprint
+                        )
+                    )[:bits]
+                    for c in cohort
+                ]
+            ),
+        ]
+        keys = pl.read_parquet(STRUCTURES, columns=["structure", "metric_key"])
+        suite_keys = suites.join(keys, on="structure", how="left")["metric_key"]
+        self.mids = suites["mid"].to_list() + [c["mid"] for c in cohort]
+        self.suite = np.array(
+            suites["suite"].to_list() + ["bench133"] * len(cohort), dtype=object
+        )
+        self.tags = [None] * suites.height + [c["tag"] for c in cohort]
+        self.positions = [places[mid][0] for mid in self.mids]
+        self.masses = np.array([places[mid][1] for mid in self.mids], np.float64)
+        self.truth = torch.from_numpy(np.concatenate(truth).astype(np.float32))
+        self.formulas = np.concatenate(
+            [
+                np.asarray(formulas[structures]).astype(np.int64),
+                np.stack([c["formula"] for c in cohort]).astype(np.int64),
+            ]
+        )
+        self.blocks = np.array(
+            [key[:14] for key in suite_keys.to_list()] + [c["ik14"] for c in cohort],
+            dtype=object,
+        )
+        self.cohort_blocks = {c["key"][:14] for c in cohort} | {
+            c["ik14"] for c in cohort
+        }
+        self.slices = {
+            "with_N": self.formulas[:, NITROGEN] > 0,
+            "N_free": self.formulas[:, NITROGEN] == 0,
+            "hard_knn": np.concatenate(
+                [
+                    suites["nearest"].fill_null(0.0).to_numpy() < HARD_KNN,
+                    np.zeros(len(cohort), bool),
+                ]
+            ),
+            "mass_gt_500": self.masses > HEAVY_MASS,
+            "non_MH_adduct": np.concatenate(
+                [
+                    suites["non_protonated"].fill_null(0.0).to_numpy() > 0,
+                    np.zeros(len(cohort), bool),
+                ]
+            ),
+        }
+        self.cohort_tags = np.array(self.tags, dtype=object)
+        self.grouped = group_spectra(self.arrays, self.positions)
+        self.banned = banned_blocks(config, self.cohort_blocks)
+        self.excluded = excluded_structures(config, self.banned)
+        self.masked_structures = self.excluded["structure"].to_numpy()
+
+    def counts(self) -> dict:
+        return {suite: int((self.suite == suite).sum()) for suite in SUITES}
+
+    def masked_owners(self, joint: JointModel) -> tuple[torch.Tensor, int]:
+        owners = joint.model.encoder.memory.owners
+        saved = owners.clone()
+        hit = torch.isin(
+            owners.long(),
+            torch.from_numpy(self.masked_structures.copy()).to(owners.device).long(),
+        )
+        owners.masked_fill_(hit, -1)
+        return saved, int(hit.sum())
+
+    @torch.no_grad()
+    def encoded(self, joint: JointModel, device: torch.device) -> Encoded:
+        model = joint.model
+        tolerance = joint.tolerance_ppm
+        lists, logits, similarity, shares, peaks = [], [], [], [], []
+        with torch.autocast(device.type, dtype=torch.float16):
+            for start in range(0, len(self.positions), ENCODE_BATCH):
+                part = self.positions[start : start + ENCODE_BATCH]
+                indices = np.concatenate(part)
+                raw = spectrum_tensors(self.arrays, indices, indices)
+                counts = (raw["mzs"] > 0).sum(dim=1).numpy()
+                batch = batch_to(raw, device)
+                owners = np.repeat(np.arange(len(part)), [len(p) for p in part])
+                batch["spectrum_molecule"] = torch.from_numpy(owners).to(device)
+                batch |= token_layout(counts, owners, len(part))
+                batch["spectrum_structures"] = torch.full(
+                    (len(owners),), -2, dtype=torch.long, device=device
+                )
+                found = encoder_pass(model, batch, tolerance)
+                mass = torch.tensor(
+                    self.masses[start : start + ENCODE_BATCH],
+                    dtype=torch.float64,
+                    device=device,
+                )
+                lists.extend(found.formula.lists(mass, found.votes, FORMULA_TOP))
+                logits.append(found.logits.float())
+                similarity.append(found.similarity.float())
+                adduct_shares, mean_peaks = spectrum_context(batch)
+                shares.append(adduct_shares)
+                peaks.append(mean_peaks)
+        mist, has_mist = filtered_mist_fingerprints(
+            joint.fingerprint, self.grouped, lists, MIST_BATCH, device
+        )
+        explained, fragments, weights = self.mist_diagnostics(lists)
+        context = context_features(
+            torch.cat(shares),
+            torch.from_numpy(self.masses).to(device),
+            torch.cat(peaks),
+            torch.from_numpy(explained).to(device),
+            torch.from_numpy(fragments).to(device),
+            torch.cat(similarity),
+            torch.from_numpy(weights).to(device),
+        )
+        return Encoded(
+            lists,
+            torch.cat(logits),
+            torch.from_numpy(mist).to(device),
+            torch.from_numpy(has_mist).to(device),
+            context,
+        )
+
+    def mist_diagnostics(self, lists: list) -> tuple[np.ndarray, ...]:
+        spectra = filter_mist_spectra(self.grouped)
+        molecules = len(lists)
+        weights = np.zeros((molecules, CANDIDATES), np.float32)
+        for index, found in enumerate(lists):
+            weights[index, : len(found.probabilities)] = found.probabilities
+        rows, slots, formulas = [], [], []
+        for spectrum, owner in enumerate(spectra.owners):
+            for slot, formula in enumerate(lists[owner].formulas[:CANDIDATES]):
+                rows.append(spectrum)
+                slots.append(slot)
+                formulas.append(formula)
+        intensities = np.zeros((len(spectra.owners), CANDIDATES, 65), np.float32)
+        if rows:
+            rows, slots = np.array(rows), np.array(slots)
+            _, values = annotate(
+                np.stack(formulas),
+                spectra.adducts[rows],
+                spectra.mzs[rows],
+                spectra.heights[rows],
+                spectra.counts[rows],
+                spectra.precursors[rows],
+                64,
+            )
+            intensities[rows, slots] = values
+        totals = spectrum_totals(
+            spectra.mzs, spectra.heights, spectra.counts, spectra.precursors
+        )
+        explained, fragments = candidate_diagnostics(
+            intensities, totals, spectra.owners, molecules
+        )
+        return explained, fragments, weights
+
+    def measure(
+        self,
+        joint: JointModel,
+        head: CalibratedUnionHead | None,
+        device: torch.device,
+        arms: tuple[str, ...] = ("union", "enc", "mist"),
+    ) -> tuple[dict, dict, Encoded, int]:
+        modes = [(module, module.training) for module in joint.modules()]
+        joint.eval()
+        saved, masked = self.masked_owners(joint)
+        try:
+            encoded = self.encoded(joint, device)
+        finally:
+            joint.model.encoder.memory.owners.copy_(saved)
+            for module, training in modes:
+                module.train(training)
+        probabilities = arm_probabilities(encoded, head, arms)
+        report = {
+            name: self.report(values.float(), encoded.lists)
+            for name, values in probabilities.items()
+        }
+        return report, probabilities, encoded, masked
+
+    def report(self, probabilities: torch.Tensor, lists: list) -> dict:
+        rows = row_metrics(probabilities, self.truth.to(probabilities.device))
+        rows["formula_top1"] = np.array(
+            [
+                len(found.formulas) > 0 and bool((found.formulas[0] == truth).all())
+                for found, truth in zip(lists, self.formulas, strict=True)
+            ]
+        )
+        out = {}
+        for suite in SUITES:
+            chosen = self.suite == suite
+            out[suite] = summary(rows, chosen)
+            if suite == SUITES[0]:
+                for name, mask in self.slices.items():
+                    out[f"{suite}/{name}"] = summary(rows, chosen & mask)
+            if suite == "bench133":
+                for tag in COHORTS:
+                    out[f"{suite}/{tag}"] = summary(rows, self.cohort_tags == tag)
+        return out
+
+
+def arm_probabilities(
+    encoded: Encoded, head: CalibratedUnionHead | None, arms: tuple[str, ...]
+) -> dict:
+    enc = encoded.encoder_logits.float().sigmoid()
+    mist = torch.where(encoded.has_mist[:, None], encoded.mist.float(), enc)
+    found = {}
+    for name in arms:
+        if name == "enc":
+            found[name] = enc
+        elif name == "mist":
+            found[name] = mist
+        elif name == "blend":
+            found[name] = torch.where(
+                encoded.has_mist[:, None], 0.5 * enc + 0.5 * encoded.mist.float(), enc
+            )
+        elif name in ("union", "head_init"):
+            used = CalibratedUnionHead().to(enc.device) if name == "head_init" else head
+            with torch.inference_mode():
+                found[name] = used(
+                    encoded.encoder_logits,
+                    encoded.mist,
+                    encoded.context,
+                    encoded.has_mist,
+                ).logits.sigmoid()
+    return found
+
+
+def row_metrics(probabilities: torch.Tensor, truth: torch.Tensor) -> dict:
+    cosine = torch.nn.functional.cosine_similarity(probabilities, truth, dim=1)
+    clipped = probabilities.clamp(1e-4, 1 - 1e-4)
+    bce = -(truth * clipped.log() + (1 - truth) * (1 - clipped).log()).mean(dim=1)
+    rows = {"cosine": cosine.cpu().numpy(), "bce": bce.cpu().numpy()}
+    on = truth.sum(dim=1).clamp(min=1)
+    for top in TOP_BITS:
+        chosen = probabilities.topk(top, dim=1).indices
+        rows[f"recall{top}"] = (truth.gather(1, chosen).sum(dim=1) / on).cpu().numpy()
+    return rows
+
+
+def summary(rows: dict, chosen: np.ndarray) -> dict:
+    if not chosen.any():
+        return {"n": 0}
+    return {
+        "n": int(chosen.sum()),
+        "cos": round(float(rows["cosine"][chosen].mean()), 4),
+        "cos_median": round(float(np.median(rows["cosine"][chosen])), 4),
+        **{
+            f"recall{top}": round(float(rows[f"recall{top}"][chosen].mean()), 4)
+            for top in TOP_BITS
+        },
+        "bce": round(float(rows["bce"][chosen].mean()), 5),
+        "formula_top1": round(float(rows["formula_top1"][chosen].mean()), 4),
+    }
+
+
+def platt(mist: torch.Tensor, truth: torch.Tensor) -> tuple[float, float]:
+    logits = clipped_logit(mist)
+    scale = torch.tensor(1.0, device=mist.device, requires_grad=True)
+    shift = torch.tensor(0.0, device=mist.device, requires_grad=True)
+    optimizer = torch.optim.LBFGS([scale, shift], max_iter=PLATT_STEPS)
+
+    def closure():
+        optimizer.zero_grad()
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(
+            scale * logits + shift, truth
+        )
+        loss.backward()
+        return loss
+
+    with torch.enable_grad():
+        optimizer.step(closure)
+    return scale.item(), shift.item()
+
+
+def calibrated(
+    enc: torch.Tensor, mist: torch.Tensor, has_mist: torch.Tensor, params: tuple
+) -> torch.Tensor:
+    scale, shift, weight = params
+    fitted = torch.sigmoid(scale * clipped_logit(mist) + shift)
+    return torch.where(has_mist[:, None], (1 - weight) * enc + weight * fitted, enc)
+
+
+def fit_static(
+    enc: torch.Tensor, mist: torch.Tensor, has_mist: torch.Tensor, truth: torch.Tensor
+) -> tuple[float, float, float]:
+    scale, shift = platt(mist[has_mist], truth[has_mist])
+    scores = [
+        torch.nn.functional.cosine_similarity(
+            calibrated(enc, mist, has_mist, (scale, shift, weight)), truth, dim=1
+        )
+        .mean()
+        .item()
+        for weight in BLEND_GRID
+    ]
+    return scale, shift, float(BLEND_GRID[int(np.argmax(scores))])
+
+
+def static_arm(suites: FpSuites, encoded: Encoded) -> tuple[torch.Tensor, dict]:
+    enc = encoded.encoder_logits.float().sigmoid()
+    mist, has_mist = encoded.mist.float(), encoded.has_mist
+    truth = suites.truth.to(enc.device)
+    fittable = (suites.suite != "bench133") & ~np.isin(
+        suites.blocks, list(suites.cohort_blocks)
+    )
+    halves = np.array(
+        [int.from_bytes(block.encode()[-2:], "little") % 2 for block in suites.blocks]
+    )
+    out = torch.empty_like(enc)
+    params = {}
+    for half in (0, 1):
+        fit = torch.from_numpy(fittable & (halves == half)).to(enc.device)
+        found = fit_static(enc[fit], mist[fit], has_mist[fit], truth[fit])
+        params[f"half{half}"] = found
+        scored = torch.from_numpy(fittable & (halves != half)).to(enc.device)
+        out[scored] = calibrated(enc[scored], mist[scored], has_mist[scored], found)
+    fit = torch.from_numpy(fittable).to(enc.device)
+    full = fit_static(enc[fit], mist[fit], has_mist[fit], truth[fit])
+    params["full"] = full
+    rest = torch.from_numpy(~fittable).to(enc.device)
+    out[rest] = calibrated(enc[rest], mist[rest], has_mist[rest], full)
+    params["fit_rows"] = int(fittable.sum())
+    params["full_fit_scored_rows"] = int((~fittable).sum())
+    return out, params
+
+
+def checkpoint_config(path: Path) -> ExperimentConfig:
+    saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    resolved = strip_removed_config(saved["hyper_parameters"]["config"])
+    resolved["trainer"]["num_workers"] = 0
+    return ExperimentConfig.model_validate(resolved)
+
+
+def load_head(path: Path) -> CalibratedUnionHead | None:
+    saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if UNION_HEAD not in saved:
+        return None
+    head = CalibratedUnionHead()
+    head.load_state_dict(saved[UNION_HEAD])
+    return head
+
+
+def bench_dump(path: Path, suites: FpSuites, encoded: Encoded, arms: dict) -> None:
+    chosen = np.flatnonzero(suites.suite == "bench133")
+    formulas = np.zeros((len(chosen), CANDIDATES, suites.formulas.shape[1]), np.int64)
+    weights = np.zeros((len(chosen), CANDIDATES), np.float64)
+    sizes = np.zeros(len(chosen), np.int64)
+    for row, index in enumerate(chosen):
+        found = encoded.lists[index]
+        sizes[row] = len(found.formulas)
+        formulas[row, : sizes[row]] = found.formulas
+        weights[row, : sizes[row]] = found.probabilities
+    np.savez(
+        path,
+        mids=np.array([suites.mids[i] for i in chosen]),
+        formulas=formulas,
+        weights=weights,
+        sizes=sizes,
+        **{
+            f"arm_{name}": values[chosen].float().cpu().numpy()
+            for name, values in arms.items()
+        },
+    )
+
+
+class EvalFpMax(CLISettings):
+    model_config = describe(
+        "Fingerprint read of an encoder + MIST (+ union head) checkpoint on three "
+        "bank-masked suites: fold-0 strictly novel COCONUT (novel, not MassSpecGym "
+        "training; one molecule per structure, most spectra) with with_N / N_free / "
+        "hard_knn (nearest < .65) / mass > 500 / non-[M+H]+ slices, 2,000 seeded "
+        "strictly novel non-COCONUT, and the 133 zero-leak class-3 rows by cohort. "
+        "Raw hold-out and bench spectra through the Kaggle path on a strict bank: "
+        "every fold-0 hold-out structure and every labelled structure whose metric key "
+        "or raw-key block is in the hold-out, bench-main, bench-ead-confirm or the 133 "
+        "is masked out of the exported bank, or left out of bank_memory's rebuild for a "
+        "train_fp_max.py checkpoint; cosine (mean, "
+        "median), top-64 and top-128 bit recall, BCE, formula top-1. Arms: enc, "
+        "mist, 0.5/0.5 blend, the head at init and the static Platt + blend control "
+        "(cross-fitted on two structure halves of the non-133 rows, the 133 scored "
+        "with the full fit), plus the trained union for a train_fp_max.py checkpoint. "
+        "Writes report.json and bench133.npz (each arm's 133 fingerprints and "
+        "formula lists for decode_fp_max_bench.py)"
+    )
+
+    checkpoint: Path = Field(
+        description="export_joint.py folder (joint.pt and its bank) or a "
+        "train_fp_max.py checkpoint (strict bank rebuilt by its encoder)"
+    )
+    output: Path = Field(description="Folder to write")
+
+    def cli_cmd(self) -> None:
+        started = time.perf_counter()
+        device = torch.device("cuda")
+        exported = self.checkpoint.is_dir()
+        path = self.checkpoint / "joint.pt" if exported else self.checkpoint
+        config = checkpoint_config(path)
+        joint = JointModel.load(path, config, False)
+        joint.model.denoiser = None
+        joint.model.diffusion = None
+        joint.to(device).eval()
+        suites = FpSuites(config)
+        if exported:
+            load_memory(joint, self.checkpoint, path, device)
+        else:
+            bank_memory(joint, config, device, suites.excluded)
+        head = load_head(path)
+        if head is not None:
+            head.to(device).eval()
+        arms = ("enc", "mist", "blend", "head_init") + (
+            ("union",) if head is not None else ()
+        )
+        report, probabilities, encoded, masked = suites.measure(
+            joint, head, device, arms
+        )
+        static, params = static_arm(suites, encoded)
+        probabilities["static"] = static
+        report["static"] = suites.report(static, encoded.lists)
+        self.output.mkdir(parents=True, exist_ok=True)
+        result = {
+            "checkpoint": str(self.checkpoint),
+            "counts": suites.counts(),
+            "bank_spectra_masked": masked,
+            "static_params": params,
+            "arms": report,
+        }
+        (self.output / "report.json").write_text(json.dumps(result, indent=1))
+        bench_dump(self.output / "bench133.npz", suites, encoded, probabilities)
+        for name, suites_report in report.items():
+            for suite, values in suites_report.items():
+                if "/" in suite and not suite.startswith("bench133/"):
+                    continue
+                print(f"{name:10s} {suite:28s} {json.dumps(values)}", flush=True)
+        print(json.dumps({"static": params, "masked": masked}), flush=True)
+        print(f"done in {time.perf_counter() - started:.0f}s", flush=True)
+
+
+if __name__ == "__main__":
+    CliApp.run(EvalFpMax)
