@@ -266,8 +266,6 @@ def build(
     counts = {
         name: sum(part["counts"][name] for part in parts) for name in parts[0]["counts"]
     }
-    if counts["key_only"]:
-        raise ValueError(f"{counts['key_only']} excluded keys escaped the graph hash")
     places = np.concatenate(
         [
             np.asarray(part["place"], dtype=np.int64) + part["number"] * CHUNK

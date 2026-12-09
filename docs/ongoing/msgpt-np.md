@@ -1,8 +1,8 @@
 # MS-GPT natural-product SAFE adaptation (`E-289`)
 
-Worktree `../enveda-CASMI-msgpt`, branch `idea/msgpt-np-safe`. Adapts the 150.1M Apache-2.0 SAFE conditional molecule-language model (`data/external/msgpt/ms_gpt_mlm.pt`, zero spectra / zero NIST) to natural products, Class-3 encoder-like bit noise and scaffold-first SAFE ordering, followed by an out-of-fold bank-masked predicted-FP LoRA (`r=16`). Local reads only; nothing is rented, trained, uploaded or submitted.
+Worktree `../enveda-CASMI-msgpt`, branch `idea/msgpt-np-safe`. Adapts the 150.1M Apache-2.0 SAFE conditional molecule-language model (`data/external/msgpt/ms_gpt_mlm.pt`, zero spectra / zero NIST) to natural products, Class-3 encoder-like bit noise and scaffold-first SAFE ordering, followed by an out-of-fold bank-masked predicted-FP LoRA (`r=16`). Nothing is uploaded or submitted.
 
-Status 2026-12-09: Stage 2A complete (stock Phase 1 benchmark on all 133 zero-leak NPs, large-molecule `>500 Da` and `>800 Da` SAFE encoding verification, Stage 1 and Stage 2 training smoke checks). Stage 2B waits for the user's go to rent a Vast.ai GPU.
+Status 2026-12-09: Stage 2B trained on Vast.ai (RTX 4090); `run-np/msgpt.pt` and `run-oof/msgpt.pt` are local and verified. Next: the 133-molecule gate evaluation with `scripts/adhoc/eval_msgpt.py`.
 
 ## Assets and prior team variants (`data/external/msgpt/ORIGIN.md`)
 
@@ -54,7 +54,18 @@ Exact same 133 bank-masked zero-leak natural products, dual-key-masked reference
   - Stage 2 (`oof`): `r=16, alpha=32` LoRA (1.39M params across the 38 conditioning-path linear layers), lr `2e-4`, 256-step warmup, linear decay to 0, merged back into standard `msgpt.pt` layout.
   - **Smoke (`outputs/experiments/msgpt-np/smoke/check.json`):** Both stages ran 3 steps end-to-end and wrote valid `msgpt.pt` checkpoints: `np` 286/286 trainable params with finite nonzero grads (norm 12.28), all 262 saved tensors changed and finite; `oof` 76/76 LoRA params finite, 26 packed conditioning tensors changed (corresponding to all 38 split linears), `changed_outside_lora: []`.
 
-## Stage 2B Vast.ai runbook (awaits user go)
+## Stage 2B training run (2026-12-09, `outputs/experiments/msgpt-np/`)
+
+Vast instance: RTX 4090 24 GB (vetted 4,396 img/s at ~400 W, no SW power cap), EPYC 7642 96 vCPU, $0.49/h; about 4.6 h and $2.25 to the end of training. Code at `662536d` plus the builder change below (the remote copy had no `.git`, so the manifests' `git_revision` is null).
+
+- **Stores (`data/{np,oof}/manifest.json`, 32 workers):** `np` 5,245,847 molecules (COCONUT 431,370, described-NP 1,460,914, np67m 3,353,563) → 8,000,871 rows in 22.9 min; `oof` 251,015 molecules → 1,004,060 rows in 3.8 min. `excluded_overlap` 0 in both, 0 unencodable, 0 long; 630 and 28 round-trip drops.
+- **Builder change:** the first build stopped on `17 excluded keys escaped the graph hash`. These molecules are dropped by their key anyway, so `build_msgpt_safe_data.py` now records them in `dropped.key_only` (17 in `np`, 28 in `oof`) and keeps the final key-overlap check.
+- **Batch 128, not 256:** batch 256 ran out of memory on the 24 GB card at step ~30. Batch 128 peaks at 18.5 GiB on the longest rows (199 tokens, 256 active bits). Same learning rates and warmups, so Stage 1 took 62,507 updates instead of 31,254.
+- **Stage 1 `np` (`run-np`):** 62,507 steps in 2.68 h (6.49 steps/s, 99% GPU). Mean loss per 2,000 steps: .94 (first 1,000) → .38 (2k) → .25 (10k) → .21 (30k) → .20 (last 12k); no NaNs.
+- **Stage 2 `oof` (`run-oof`):** 7,845 steps in 14 min (9.26 steps/s), 1.4M LoRA parameters. Mean loss per 1,000 steps .261 → .233; no NaNs.
+- **Checkpoints:** both load with `weights_only=True` and `MsGpt.from_checkpoint`, with 262/262 finite tensors. `run-np` changes all 262 tensors against `ms_gpt_mlm.pt`; `run-oof` changes the 26 packed conditioning tensors against `run-np`. The remote log is in `logs/stage2b-remote.log`.
+
+## Stage 2B Vast.ai runbook (as planned)
 
 Target host per `.agents/skills/gpu-vast/SKILL.md`: **`1× RTX PRO 6000 WS/S` (96 GB VRAM, 600 W stock power, >= 32 vCPUs, >= 100 GB disk, ~$1.73/hr)** with PyTorch template `cd01fef018f5123708641836aaedffc7`.
 
