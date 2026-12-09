@@ -14,9 +14,10 @@ FUSION_EPS = 1e-5
 
 
 class OwnBitHead(nn.Module):
-    def __init__(self, bits: int, dim: int, heads: int):
+    def __init__(self, bits: int, dim: int, heads: int, hidden_dropout: float = 0.0):
         super().__init__()
         self.heads = heads
+        self.hidden_dropout = hidden_dropout
         head_dim = dim // heads
         self.norm_kv = nn.LayerNorm(dim)
         self.kv_proj = nn.Linear(dim, 2 * dim)
@@ -42,21 +43,21 @@ class OwnBitHead(nn.Module):
         )
         keys, values = kv.permute(2, 0, 3, 1, 4).unbind(0)
         queries = (
-            self.q_norm(self.seed_queries)
-            .expand(batch, -1, -1, -1)
-            .to(values.dtype)
+            self.q_norm(self.seed_queries).expand(batch, -1, -1, -1).to(values.dtype)
         )
         keys = self.k_norm(keys).to(values.dtype)
         mask = (~padding)[:, None, None, :]
         attended = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
         slots = attended.permute(0, 2, 1, 3).reshape(batch, OWN_SLOTS, dim)
         compressed = (
-            torch.bmm(slots.transpose(0, 1), self.slot_weight.to(slots.dtype)).transpose(
-                0, 1
-            )
+            torch.bmm(
+                slots.transpose(0, 1), self.slot_weight.to(slots.dtype)
+            ).transpose(0, 1)
             + self.slot_bias.to(slots.dtype)
         ).reshape(batch, OWN_SLOTS * OWN_SLOT_DIM)
         hidden = F.gelu(self.mid_norm(compressed))
+        if self.hidden_dropout > 0.0:
+            hidden = F.dropout(hidden, p=self.hidden_dropout, training=self.training)
         return self.head(hidden).float()
 
     def molecule_logits(
