@@ -29,6 +29,7 @@ from enveda_casmi.data.dataset import (
     token_layout,
 )
 from enveda_casmi.data.spectra import PEAK_COLUMNS, spectrum_arrays, spectrum_features
+from enveda_casmi.mist.model import Mist
 from enveda_casmi.modular.bundles import bank_memory
 from enveda_casmi.modular.fingerprints import group_spectra
 from enveda_casmi.modular.formulas import FORMULA_TOP
@@ -737,6 +738,10 @@ class EvalFpMax(CLISettings):
         "train_fp_max.py checkpoint (strict bank rebuilt by its encoder)"
     )
     output: Path = Field(description="Folder to write")
+    mist: Path | None = Field(
+        default=None,
+        description="Standalone Mist.load checkpoint to replace joint.fingerprint",
+    )
     stage_b: Path | None = Field(
         default=None, description="train_fp_max_stage_b.py stage-b.pt to add its arms"
     )
@@ -750,6 +755,8 @@ class EvalFpMax(CLISettings):
         joint = JointModel.load(path, config, False)
         joint.model.denoiser = None
         joint.model.diffusion = None
+        if self.mist is not None:
+            joint.fingerprint = Mist.load(self.mist, device)
         joint.to(device).eval()
         suites = FpSuites(config)
         if exported:
@@ -767,6 +774,7 @@ class EvalFpMax(CLISettings):
         self.output.mkdir(parents=True, exist_ok=True)
         result = {
             "checkpoint": str(self.checkpoint),
+            "mist": None if self.mist is None else str(self.mist),
             "stage_b": None if self.stage_b is None else str(self.stage_b),
             "counts": suites.counts(),
             "bank_spectra_masked": masked,

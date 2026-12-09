@@ -13,6 +13,7 @@ from tqdm import tqdm
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.data.dataset import FINGERPRINTS, FORMULAS
 from enveda_casmi.data.spectra import PEAK_COLUMNS
+from enveda_casmi.mist.model import Mist
 from enveda_casmi.modular.bundles import bank_memory
 from enveda_casmi.modular.fp_union import (
     ADDUCT_SHARES,
@@ -79,6 +80,10 @@ class StageB(CLISettings):
         description="build_joint_annotations.py folder of the Stage-A run"
     )
     output: Path = Field(description="Folder to write")
+    mist: Path | None = Field(
+        default=None,
+        description="Standalone Mist.load checkpoint to replace joint.fingerprint",
+    )
     limit: int | None = Field(
         default=None, description="Use this many Stage-B molecules (smoke)"
     )
@@ -286,6 +291,8 @@ def run(cli: StageB) -> None:
     joint = JointModel.load(cli.checkpoint, config, False)
     joint.model.denoiser = None
     joint.model.diffusion = None
+    if cli.mist is not None:
+        joint.fingerprint = Mist.load(cli.mist, device)
     joint.to(device).eval()
     suites = FpSuites(config)
     kept, stats = stage_b_molecules(config, suites, cli.annotations, cli.limit)
@@ -376,6 +383,7 @@ def run(cli: StageB) -> None:
     )
     report = {
         "checkpoint": str(cli.checkpoint),
+        "mist": None if cli.mist is None else str(cli.mist),
         "molecules": stats,
         "train_rows": len(train_rows),
         "validation_rows": len(validation_rows),
