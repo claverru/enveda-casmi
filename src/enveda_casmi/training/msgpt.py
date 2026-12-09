@@ -192,7 +192,7 @@ class Adaptation(ClippedModule):
     def training_step(self, batch: dict, _: int) -> torch.Tensor:
         fingerprints = torch.zeros(
             (len(batch["bits"]), msgpt.FINGERPRINT_BITS), device=self.device
-        ).scatter_(1, batch["bits"], batch["values"])
+        ).scatter_add_(1, batch["bits"], batch["values"])
         if self.noise:
             fingerprints = encoder_like(fingerprints)
         bits, values, mask = msgpt.active_bits(fingerprints)
