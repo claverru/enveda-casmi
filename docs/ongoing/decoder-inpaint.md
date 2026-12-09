@@ -150,13 +150,18 @@ diffusion tensors load from `joint-definitive-fold0/dataset/joint.pt` with an ex
 | Non-finite gradients, 50 steps × three `DECODER_PREFIXES` ↓ | 0 | 0 |
 | Loss, first step → mean of the last 20 | .117 → .094 (2,000 steps) | .127 → .103 (300 steps) |
 | Steps a second, last third ↑ | 14.7 (2,000 steps, idle machine) | 11.7 (300 steps, 16 other busy CPU workers) |
-| Steps | 140,822 a pass | 20,000 (253,157 molecules, 2,214 a pass) |
+| Steps | 140,822 a pass | 20,000 (253,060 molecules, 2,214 a pass) |
 | Wall clock | 2 h 40 | about 28 min |
 | Peak VRAM, allocated / reserved (limit 10 GiB) ↓ | 8.2 / 8.4 GiB | 8.3 / 8.5 GiB |
 | Peak RAM with 8 workers, anonymous + file-backed (limit 14 GiB) ↓ | 5.9 + 1.3 GiB | 6.1 GiB |
 
 - The weights of all three prefixes move. 18 tensors never receive a gradient: the global-state update of the last
-  denoiser layer (`denoiser.layers.4.global_*`), which nothing reads. They are in the joint's decoder as well.
+  denoiser layer (`denoiser.layers.4.global_*`), whose output no later layer reads. The denoiser's code is main's.
+- The cooldown set on data: 253,060 molecules of hold-outs 1-4 after 99 excluded keys; 0 benchmark, bench or fold-0
+  keys remain. Its stored fingerprints match their structures (cosine to the true bits 10 / 50 / 90%: .60 / .82 / .93).
+- The pass runs at 2e-4, the joint's rate (the decoder's last training stage), not pretraining's 4e-4. The profile's
+  2,000 steps are the warmup, so the first steps at the full rate are the launch's: watch the loss there.
+- The 50-step smoke test was repeated under the launch's exact environment: same losses, 8.2 GiB.
 - The launch sets the justfile's environment by hand, because `just` and `uv run` must not be used in a worktree
   that shares the main checkout's `.venv` (uv re-points the editable install at the worktree).
   `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`: without it the allocator reserves 16.4 GiB for the same 7.8 GiB.
@@ -188,4 +193,5 @@ A pass that dies resumes from its last 20,000-step checkpoint with `--resume` ad
 **Gate** (hits of 133, `gate-oof-cooldown/results.json`): go at 10 points or more over flat 30.8% (41) and
 retrieved-scaffold 32.3% (43), so 55 hits on `flat-fold0` and 57 on `mixed-fold0`, with `out86_tz` from 0 of 19 to
 3-5 and `f0_large_np` from 4 of 35 to 9-12. Those two arms are clean on all 133; the five-unit arms count on the 59
-bench molecules only (16 at 64 bits).
+bench molecules only (16 at 64 bits). `mixed-fold0` is 32 flat + 4 × 8 inpainting draws and has no 64-bit run, while
+the 43 is exp4's 4 × 16 design, so its matched floor is the untrained 128-bit control: 42.
