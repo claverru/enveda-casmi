@@ -9,10 +9,14 @@ from rdkit import Chem
 from torch import nn
 from torch.nn import functional
 
+from enveda_casmi.chemistry import ELEMENT_IDS, FORMULA_ELEMENTS
+
 ELEMENTS = ("C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I", "B", "Si", "Se", "As")
 FINGERPRINT_BITS = 4096
 MAX_ACTIVE_BITS = 256
 MAX_LENGTH = 256
+MAX_HEAVY = 75
+MIN_PROBABILITY = 0.02
 PROJECTIONS = ("q_proj", "k_proj", "v_proj")
 
 
@@ -246,6 +250,7 @@ class MsGpt(nn.Module):
             )
         tokens = prefix
         unfinished = torch.ones(len(tokens), dtype=torch.bool, device=device)
+        self.nonfinite = torch.zeros((), dtype=torch.int64, device=device)
         caches = [[] for _ in self.h]
         fed = 0
         while tokens.shape[1] < MAX_LENGTH and unfinished.any():
@@ -260,6 +265,7 @@ class MsGpt(nn.Module):
             logits = functional.linear(
                 self.ln_f(hidden[:, -1]), self.wte.weight
             ).float()
+            self.nonfinite += (~torch.isfinite(logits)).sum()
             logits[logits < logits.topk(top_k).values[:, -1:]] = -torch.inf
             ordered, order = logits.sort(descending=True)
             drop = ordered.softmax(-1).cumsum(-1) > top_p
@@ -317,6 +323,30 @@ class Tokenizer:
             if token not in self.special:
                 out.append(self.tokens.get(int(token), ""))
         return "".join(out).replace("</w>", "")
+
+
+def formula_vectors(formulas: np.ndarray) -> np.ndarray:
+    out = np.zeros((len(formulas), len(ELEMENTS)), dtype=np.float32)
+    for place, element in enumerate(FORMULA_ELEMENTS):
+        out[:, ELEMENTS.index(element)] = formulas[:, place]
+    return out
+
+
+def soft_queries(probabilities: np.ndarray, draws: int) -> np.ndarray:
+    kept = np.where(probabilities >= MIN_PROBABILITY, probabilities, 0.0)
+    return np.repeat(kept.astype(np.float32)[:, None], draws, axis=1)
+
+
+def allowed(molecule: Chem.Mol) -> bool:
+    if molecule.GetNumHeavyAtoms() > MAX_HEAVY or len(Chem.GetMolFrags(molecule)) != 1:
+        return False
+    return not any(
+        a.GetSymbol() not in ELEMENT_IDS
+        or a.GetFormalCharge()
+        or a.GetNumRadicalElectrons()
+        or a.GetIsotope()
+        for a in molecule.GetAtoms()
+    )
 
 
 def formula_vector(counts: dict[str, int]) -> np.ndarray:

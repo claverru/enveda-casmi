@@ -74,24 +74,10 @@ QUERIES = 16
 BAND = (1.25, 0.85)
 ORACLE_DRAWS = 16
 SITES = 4
-MAX_HEAVY = 75
 MIST_BATCH = 256
 ENCODE_BATCH = 16
 SAMPLE_BATCH = 256
-MIN_PROBABILITY = 0.02
 ADAPTERS = ("nplib1-adapter", "mist-oof-adapter")
-
-
-def allowed(molecule: Chem.Mol) -> bool:
-    if molecule.GetNumHeavyAtoms() > MAX_HEAVY or len(Chem.GetMolFrags(molecule)) != 1:
-        return False
-    return not any(
-        a.GetSymbol() not in ELEMENT_IDS
-        or a.GetFormalCharge()
-        or a.GetNumRadicalElectrons()
-        or a.GetIsotope()
-        for a in molecule.GetAtoms()
-    )
 
 
 def murcko(molecule: Chem.Mol, least: int) -> str:
@@ -184,7 +170,7 @@ def load_cohort() -> tuple[list[dict], pl.DataFrame]:
         kept = []
         for row in rows.iter_rows(named=True):
             molecule = canonical_molecule(row["smiles"])
-            if molecule is None or not allowed(molecule):
+            if molecule is None or not msgpt.allowed(molecule):
                 continue
             key = molecule_key(molecule)
             if key is None or key in seen:
@@ -241,7 +227,7 @@ def describe_reference(smiles: list[str]) -> list[tuple]:
     found = []
     for text in smiles:
         molecule = Chem.MolFromSmiles(text)
-        if molecule is None or not allowed(molecule):
+        if molecule is None or not msgpt.allowed(molecule):
             continue
         scaffold, scaffold_formula = scaffold_smiles(molecule), None
         parsed = Chem.MolFromSmiles(scaffold) if scaffold else None
@@ -490,13 +476,6 @@ def encoded(
     return values
 
 
-def formula_vectors(formulas: np.ndarray) -> np.ndarray:
-    out = np.zeros((len(formulas), len(msgpt.ELEMENTS)), dtype=np.float32)
-    for place, element in enumerate(FORMULA_ELEMENTS):
-        out[:, msgpt.ELEMENTS.index(element)] = formulas[:, place]
-    return out
-
-
 def band_queries(probabilities: np.ndarray, draws: int) -> np.ndarray:
     expected = probabilities.sum(axis=1)
     order = np.argsort(-probabilities, axis=1, kind="stable")
@@ -508,11 +487,6 @@ def band_queries(probabilities: np.ndarray, draws: int) -> np.ndarray:
         for query, count in enumerate(counts):
             queries[row, query * each : (query + 1) * each, order[row, :count]] = 1.0
     return queries
-
-
-def soft_queries(probabilities: np.ndarray, draws: int) -> np.ndarray:
-    kept = np.where(probabilities >= MIN_PROBABILITY, probabilities, 0.0)
-    return np.repeat(kept.astype(np.float32)[:, None], draws, axis=1)
 
 
 def open_scaffold(scaffold: str, spare: int, random: np.random.Generator) -> str | None:
@@ -728,7 +702,7 @@ def generate(
             model,
             tokenizer,
             fingerprints[keep].reshape(-1, fingerprints.shape[2]),
-            formula_vectors(formulas[keep].reshape(-1, formulas.shape[2])),
+            msgpt.formula_vectors(formulas[keep].reshape(-1, formulas.shape[2])),
             [p for row, kept in zip(prefixes, keep, strict=True) if kept for p in row],
             device,
             f"{checkpoint} {arm} {kind}",
@@ -763,7 +737,7 @@ def generate(
     queries = {
         (name, draws): band_queries(values[name], draws)
         if adapted is None
-        else soft_queries(values[name], draws)
+        else msgpt.soft_queries(values[name], draws)
         for name in ("fold0", "mean")
         for draws in (DRAWS, DRAWS // 2)
     }
