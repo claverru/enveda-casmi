@@ -63,9 +63,10 @@ together for fingerprints only, with no decoder in the graph. A learned `Calibra
     winner needs its own step.
   - MIST's prediction heads keep bf16 matmuls but take their sigmoids and products in fp32, so the calibrator sees
     unquantised probabilities near 1.
-  - Compilation: the loss is compiled as one graph except `candidate_fingerprints`, which runs MIST's own compiled
-    module outside it. Inside the outer graph, the gradient from the formula softmax through MIST's checkpointed
-    outputs crashed Inductor's partitioner (`Node fma_32 was invalid, but is output`).
+  - MIST stays in eval mode (dropout off) while it trains, as in `train_joint_pipeline.py`, whose `Mist.load()` returns
+    it in eval mode. Train mode runs the dense 65×65 pair MLP instead of the nested-pair path and crashes Inductor's
+    partitioner on the checkpointed dropout (`Node fma_32 was invalid, but is output`). The whole loss, MIST included,
+    compiles as one graph.
 
 ## Evaluation harness
 
@@ -129,11 +130,8 @@ machine), `cooldown-smoke/` (20 cooldown steps from `profile-200`'s `best.ckpt`,
 - 200 steps: no non-finite loss or gradient; union novel COCONUT .6034 → .6051, 133 .6740 → .6787 (new best at step
   200). Every MIST and formula-chain tensor and 94 of 97 encoder tensors changed; the gate's zero-initialised output
   layer reached .023, `mist_shift` −.60 → −.587.
-- Speed: 892-909 ms a step after warm-up with the GPU at 99% (compute-bound), peak 10.2 GiB. Bank refresh 46-49 s, read
-  35 s. The joint-definitive pipeline ran 700-740 ms a step on this 3090 with its decoder; the gap is unexplained.
-  MIST takes about 60% of a step. Tried without gain: MIST compiled as its own graph, larger MIST chunks (900k pairs),
-  uniform draws; MIST unchunked runs out of memory. The GPU showed 30-40% use from another (Windows-side) client
-  during several timings.
+- Speed: 570 ms a step after warm-up, peak 8.6 GiB, all 84 MIST tensors moving in 160 steps (MIST in train mode
+  outside the compiled graph: 904-930 ms, 10.2 GiB; fully eager: 1,297 ms). Bank refresh 46-49 s, read 35 s.
 - Cooldown branch and the gate's eval of a trainer checkpoint both run (`final_cooldown.ckpt` → union arm read).
 
 ## Launch
@@ -144,6 +142,6 @@ It trains into `outputs/experiments/fp-max/run/` (resuming from `last.ckpt` on a
 `best.ckpt` into `run/cooldown/`, reads it with `eval_fp_max.py`, runs the decoder and CRv2 gate, and, if
 `msgpt-np/run-oof/msgpt.pt` exists by then, stages the union arm for `eval_msgpt.py` and ranks its draws.
 
-ETA: about 36.5 min an epoch (2,335 × .904 s + refresh + read). Early stopping ends the constant phase after 3 to 8
-epochs (1.8-4.9 h); the cooldown adds about 21 min and the gate about 16 min (plus MSGPT if present): 2.4-5.5 h in
+ETA: about 24 min an epoch (2,335 × .570 s + refresh + read). Early stopping ends the constant phase after 3 to 8
+epochs (1.2-3.2 h); the cooldown adds about 12 min and the gate about 16 min (plus MSGPT if present): 1.7-3.7 h in
 all.

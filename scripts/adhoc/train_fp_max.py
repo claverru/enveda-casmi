@@ -309,6 +309,7 @@ class FpMaxModule(ClippedModule):
         self.joint.model.denoiser = None
         self.joint.model.diffusion = None
         self.joint.fingerprint.require_annotation_rule()
+        self.joint.fingerprint.eval()
         self.head = CalibratedUnionHead()
         kept = set(self.joint.state_dict())
         self.load_report = {
@@ -335,6 +336,11 @@ class FpMaxModule(ClippedModule):
         self.paused = 0.0
         self.marks = {}
         self.speed_mark = None
+
+    def train(self, mode: bool = True) -> "FpMaxModule":
+        super().train(mode)
+        self.joint.fingerprint.eval()
+        return self
 
     def on_fit_start(self) -> None:
         _, val_rows, _ = role_rows(self.config)
@@ -396,7 +402,7 @@ class FpMaxModule(ClippedModule):
             batch["candidates"], batch["candidate_valid"], batch["neutral_masses"]
         )
         weights = scores.softmax(dim=1)
-        outputs = torch.compiler.disable(self.joint.candidate_fingerprints)(
+        outputs = self.joint.candidate_fingerprints(
             batch["mist_tokens"], batch["mist_intensities"], batch["mist_adducts"]
         )
         levels = mixed_mist(
