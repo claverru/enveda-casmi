@@ -113,7 +113,7 @@ class BuildMsGptNotebook(CLISettings):
     )
     samples: int = Field(default=64, description="MS-GPT samples per molecule")
     timeout: int = Field(
-        default=3600, description="Seconds allowed for one unit's MS-GPT step"
+        default=1500, description="Seconds allowed for one unit's MS-GPT step"
     )
 
     def cli_cmd(self) -> None:
