@@ -19,7 +19,7 @@ class StageFpMaxMsgpt(CLISettings):
     )
 
     bench: Path = Field(description="bench133.npz of eval_fp_max.py")
-    arm: str = Field(default="union", description="Arm of bench133.npz")
+    arm: str = Field(default="stage_b1", description="Arm of bench133.npz")
     output: Path = Field(description="Folder to write")
 
     def cli_cmd(self) -> None:

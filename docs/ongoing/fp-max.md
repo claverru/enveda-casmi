@@ -1,72 +1,84 @@
 # FP-Max fold-0 pilot
 
-Status (2026-12-09): built, Phase 0 read in the strict bank, smoke-tested and profiled; waiting for the go to launch. Worktree
-`enveda-CASMI-fp-max`, branch `idea/fp-max-union`.
+Status (2026-12-09): v1 stopped after one epoch and archived; v2 (two-stage) passed the smoke and profile gate and is ready to launch.
+Worktree `enveda-CASMI-fp-max`, branch `idea/fp-max-union`.
 
 FP-Max fine-tunes the joint-definitive fold-0 encoder (formula chain and kNN memory included) and its merged-64 MIST
-together for fingerprints only, with no decoder in the graph. A learned `CalibratedUnionHead` replaces the fixed
-0.5/0.5 probability blend.
+together for fingerprints only, with no decoder in the graph, and learns how to combine them.
 
-## Design
+## v1 result (archived)
+
+`outputs/experiments/fp-max/run-v1-archived/` (launched 20:26, stopped after the epoch-1 read). v1 trained an
+in-sample `CalibratedUnionHead` (per-branch calibration, a context gate with a rank-16 per-bit term, a per-bit bias)
+with the backbones.
+
+| Novel COCONUT cos ↑ | Step 0 | Epoch 1 |
+|---|---|---|
+| union head | .6034 | .5835 |
+| blend 0.5/0.5 | .6043 | .6093 |
+| MIST | .5814 | .5837 |
+| encoder | .5381 | .5592 |
+
+The encoder gained 2.1–2.4 points on every suite and the fixed blend rose .6043 → .6093, but the union head collapsed
+to MIST's level: on training molecules MIST is memorised, so the head undid the out-of-fold Platt scaling
+(MIST scale plus its mean per-bit residual .55 → 1.04) and moved its MIST weight from .70 to about .81. Any gate or calibration fitted on Stage A's
+own training molecules repeats this; v2 freezes them in Stage A and fits them out of sample in Stage B.
+
+## v2 design
 
 - **Start**: `outputs/kaggle/joint-definitive-fold0/dataset/joint.pt` (`JointModel.load`). The denoiser and the
-  diffusion are set to `None`, so they carry no parameters and no gradients.
-- **Union head** (`src/enveda_casmi/modular/fp_union.py`):
-  - Calibrated branches: `z_enc' = (a_enc + r_enc) z_enc + b_enc` and `z_mist' = (a_mist + r_mist) logit(clip(p_mist, 1e-4)) + b_mist`.
-    The scalars start at 1 / 0 and .55 / −.60. The 4,096-bit residuals `r` act on the scale and start at zero.
-  - Per-bit bias: `b_union` (4,096, zero) is the head's only one.
-  - Gate: an MLP (17 → 64 GELU → 1 + 16) gives `α_base` and rank-16 coefficients on a random 16 × 4,096 basis.
-    `α = σ(α_base + coefficients · basis)`. The output layer starts at zero with bias logit(.70), so α starts at .70 for
-    every bit and the basis still gets gradients. α is 0 without MIST.
-  - Gate inputs: the ten test-adduct shares of the molecule's spectra, log(mass / 500), log1p of the mean peaks per spectrum,
-    MIST's explained intensity, log1p of MIST's assigned fragments, the mean kNN top-1 cosine and the formula top-1
-    probability and entropy. Explained intensity is the assigned fragment intensity over the spectrum's prepared
-    intensity. Fragments are counted per spectrum, averaged per molecule and per candidate, then weighted by the
-    formula weights.
-  - Shared code: `candidate_diagnostics`, `spectrum_context` and `context_features` build these inputs in training
-    and evaluation. Training weights the candidates by the softmax over the cached four (truth + top 3). Evaluation
-    uses the formula list's probabilities, which include kNN votes. Known mismatch: training lists always hold the
-    truth and carry no votes, so the formula features and the weighted explained intensity are more confident in
-    training than at evaluation (formula top-1 is .89 on novel COCONUT). Noted, not changed.
-  - Union: `z = (1 − α) z_enc' + α z_mist' + b_union`.
-- **Loss**: L_fp(p, y) = (1 − cos) + .25 (1 − soft Tanimoto) + .5 BCE (float32, from logits). The total is
-  L_fp(union) + .35 L_fp(encoder fused logits) + .35 [L_fp(MIST's formula mixture) + .4 folded intermediate cosine]
-  + .1 formula NLL + .025 retrieval (the config's weight). Unset values were taken from the joint-definitive recipe:
-  formula .1, retrieval .025, 16 MIST spectra a molecule, merged 64 fragments.
-- **Guards**:
-  - kNN bank dropout (.25 a molecule): the molecule's spectra are marked `empty` before `BitFusion`, so its fused
-    logits are its own logits. Its kNN similarity feature is 0. The retrieval loss and `memory.update` still run.
-  - Modality dropout per molecule: 15% α = 0 (MIST dropped), 15% α = 1 (encoder dropped), 70% full union.
-  - kNN memory: rebuilt at the start of every epoch from the strict bank (below), as `train_joint_pipeline.py`
-    does. Own structures are excluded from search in training.
-  - Abort on a non-finite loss or gradient norm.
-- **Data**:
-  - Spectra: `joint-annot-f0-64` rows, real spectra only.
-  - Leaks: training rows whose metric key, or any raw-key block of their role-table entry, is a banned block (fold-0
-    hold-out, bench-main, bench-ead-confirm, the 133) are dropped at row selection. An independent recount of the kept
-    rows' blocks must find no banned one, or the run stops.
-  - Draws: fresh per-structure draws each epoch through `sample_weights()` → `SizeBatchSampler`. Weights are
-    enveda-180 non-NP .25, COCONUT / np-examples 4, other 1; × 2.5 N-free, × 1.5 any non-[M+H]+ spectrum,
-    × 1.5 mass > 450; clamped to [.25, 10].
-- **Optimisation**:
-  - AdamW: backbones (encoder + formula chain + MIST) 3e-5, head 3e-4, weight decay 1e-4, fused; bf16-mixed, clip 2.
-  - Schedule: 300 linear warm-up steps, then a constant rate for up to 8 epochs.
-  - Reads: `eval_fp_max.py`'s read (union, enc, mist, blend) at step 0 and every epoch end, on the freshly refreshed
-    strict bank (`fp-reads.jsonl`). A new best union novel COCONUT cosine saves a full resumable `best.ckpt`; the
-    step-0 read seeds it. Two reads in a row without a new best stop the run (patience 2). The best, the stale count
-    and the last read step are stored in every checkpoint.
-  - Cooldown: `--cooldown-from best.ckpt` branches a 0.5-epoch linear decay to 0 (AdamW moments from best.ckpt,
-    sampler seed + 1000, no in-run reads) into `final_cooldown.ckpt`, which the full gate then reads.
-  - Resume: `--resume` takes a full checkpoint; the sampler restarts at the saved epoch and skips the batches already
-    drawn.
-  - `export_joint.py` cannot take `best.ckpt` or `final_cooldown.ckpt` (no union head, no Kaggle bank); packaging a
-    winner needs its own step.
-  - MIST's prediction heads keep bf16 matmuls but take their sigmoids and products in fp32, so the calibrator sees
-    unquantised probabilities near 1.
-  - MIST stays in eval mode (dropout off) while it trains, as in `train_joint_pipeline.py`, whose `Mist.load()` returns
-    it in eval mode. Train mode runs the dense 65×65 pair MLP instead of the nested-pair path and crashes Inductor's
-    partitioner on the checkpointed dropout (`Node fma_32 was invalid, but is output`). The whole loss, MIST included,
-    compiles as one graph.
+  diffusion are set to `None`. MIST stays in eval mode (dropout off) while it trains, as in `train_joint_pipeline.py`,
+  whose `Mist.load()` returns it in eval mode; train mode runs the dense 65×65 pair MLP and crashes Inductor's
+  partitioner (`Node fma_32 was invalid, but is output`). The whole loss, MIST included, compiles as one graph. MIST's
+  prediction heads keep bf16 matmuls but take their sigmoids and products in fp32.
+- **Piece 1, dual-space union** (`src/enveda_casmi/modular/fp_union.py`, frozen in Stage A):
+  `z_enc' = z_enc`, `z_mist' = .642 logit(clip(p_mist, 1e-4)) − .417` (the Phase 0 out-of-fold Platt fit);
+  `z_prob = logit((1 − α) σ(z_enc') + α σ(z_mist'))` (OR-like), `z_log = (1 − α) z_enc' + α z_mist'` (AND-like);
+  `z_base = (1 − γ) z_prob + γ z_log` with α .60, γ .25. No trainable parameter, so the in-sample collapse cannot happen.
+- **Piece 2, `CrossModalBridge`** (trained in Stage A, about 1.5 M parameters, output starts at exactly zero):
+  `Mist.with_hidden = True` returns MIST's hidden state with its four levels through the compiled `nn.Module`
+  `candidate_fingerprints` path (`Mist.states` stays uncompiled for evaluation), and the hidden states are formula-mixed with the same weights and shares as the levels.
+  Eight learned slots, conditioned on `Linear(LN(hidden) ⊕ log1p(formula mixture))`, cross-attend once (pre-norm, 4
+  heads, dropout .2, residual FFN 256 → 512 → 256) to the encoder's spectrum tokens (512 → 256). The mean slot plus
+  kNN top-1 similarity, formula top-1 and formula entropy go through LN → 259 → 128 → GELU → dropout .25 → a
+  zero-initialised 128 → 4,096 layer: `Δ`. `z_bridge = z_base + Δ` on full-union rows; `Δ = 0` when a modality is
+  dropped or MIST is absent. The formula mixture is the softmax over the cached candidates in training and the formula
+  list's probabilities at evaluation, never the truth alone.
+- **Loss**: L_fp(p, y) = (1 − cos) + .25 (1 − soft Tanimoto) + .5 BCE (float32, from logits). Stage A minimises
+  L_fp(bridge) + .5 L_fp(base) + .35 L_fp(encoder) + .35 [L_fp(MIST mixture) + .4 folded intermediate cosine]
+  + .1 formula NLL + .025 retrieval.
+- **Guards**: kNN bank dropout .25 a molecule; modality dropout 15% MIST dropped (`z_base = z_enc'`), 15% encoder
+  dropped (`z_base = z_mist'`), 70% full; MIST fragment drop on 35% of molecules, independent of modality dropout
+  (after the MIST intensity augmentation, each non-precursor token zeroed with a per-molecule rate drawn in
+  [.50, .85]; the encoder's peaks untouched); kNN memory rebuilt every epoch from the strict bank; abort on a
+  non-finite loss or gradient norm.
+- **Data**: `joint-annot-f0-64` rows; training rows whose metric key or raw-key block is banned (fold-0 hold-out,
+  bench-main, bench-ead-confirm, the 133) dropped, with an independent recount. Fresh per-structure draws each epoch
+  (enveda-180 non-NP .25, COCONUT / np-examples 4, other 1; × 2.5 N-free, × 1.5 non-[M+H]+, × 1.5 mass > 450; clamped
+  to [.25, 10]).
+- **Stage A optimisation** (`scripts/adhoc/train_fp_max.py`): AdamW fused, decay 1e-4, bf16-mixed, clip 2; encoder
+  and formula chain 3e-5, MIST 1e-5, bridge 3e-4; 300 warm-up steps, then constant for up to 8 epochs. Reads (bridge,
+  base, blend, enc, mist) at step 0 and every epoch end on the strict bank; a new best bridge novel COCONUT cosine
+  saves a full resumable `best.ckpt`, two reads without one stop the run. `--cooldown-from best.ckpt` branches a
+  0.5-epoch linear decay to zero into `final_cooldown.ckpt`. `export_joint.py` cannot take these checkpoints.
+- **Stage B** (`scripts/adhoc/train_fp_max_stage_b.py`), strictly out of sample on the frozen Stage-A checkpoint:
+  - Molecules: fold-0 hold-out `novel & ~massspecgym_train`, one per structure (most spectra), minus every structure
+    whose metric-key or raw-key block is a block of the eval suites (their structures' role blocks and the 133's keys),
+    bench-main or bench-ead-confirm. Zero block overlap with those and with Stage A's leak-free training rows is
+    asserted. 90/10 train / inner validation by metric-key block.
+  - Cache: the checkpoint's encoder, MIST and bridge run once on the strict bank (`cache.npz`: `encoder_logits` and
+    `delta` float16; `mist`, `context` and `formula` float32; `truth` bool).
+  - B1 `ContextGate`: four calibration scalars (from 1 / 0 / .642 / −.417) and a context MLP (17 → 32 GELU → α, γ, β,
+    starting at .65 / .25 / 1 with β ∈ (0, 2); adduct shares left in [0, 1], continuous scalars standardised on B-train
+    with floor .1 and clipped to [−5, 5]): `z_b1 = (1 − γ) z_prob + γ z_log + β Δ`, α and β 0 without MIST. AdamW 3e-3,
+    batch 1,024.
+  - B2 `BitRefiner`: B1's top-256 bits as tokens (bit embedding + calibrated encoder, MIST, B1 and Δ logits, the
+    radius-0/1 share from `outputs/experiments/mist/bit-radii/shares.npy`, the bank marginal logit) plus a formula and
+    a context token; 2 pre-norm transformer layers (width 256, 4 heads, dropout .2); a zero-initialised residual on the
+    top-256 logits. B1 frozen; AdamW 3e-4, decay 1e-2, batch 256.
+  - Both minimise L_fp and keep the best inner-validation cosine (patience 4 / 3).
+  - Selection: `eval_fp_max.py --stage-b` adds `stage_b1` and `stage_b2`; `stage_b2` wins only if it beats `stage_b1`
+    on novel COCONUT hard_knn and on bench133 cosine (`report.json` `winner`).
 
 ## Evaluation harness
 
@@ -82,8 +94,9 @@ together for fingerprints only, with no decoder in the graph. A learned `Calibra
 - The 133 zero-leak class-3 rows (`out86_tz` 19, `in86_tz_np` 40, `f0_np_ex_clean` 39, `f0_large_np` 35), built
   with the decoder-inpaint gate's cohort code.
 
-It reports mean and median cosine, top-64 and top-128 bit recall, BCE and formula top-1, and writes each arm's 133
-fingerprints and formula lists to `bench133.npz`.
+Arms: enc, mist, blend 0.5/0.5, base (Piece 1), the static Platt + blend control, bridge for a trained checkpoint,
+stage_b1 / stage_b2 with `--stage-b`. It reports mean and median cosine, top-64 and top-128 bit recall, BCE and
+formula top-1, and writes each arm's 133 fingerprints and formula lists to `bench133.npz`.
 
 **End-count gate** (`decode_fp_max_bench.py`): the frozen `decoder-inpaint-oof-cooldown` decoder (128 condition
 bits, graph-inpaint worktree first on `PYTHONPATH`) draws the gate's mixed-fold0 arm (32 flat + 32 retrieved-scaffold
@@ -117,31 +130,21 @@ The strict bank costs the encoder about .01 cosine against the gate's world (ble
 27 / 3, mist 0 / 16 / 28 / 3, static 0 / 16 / 27 / 4. Decoder draws are sampled, so arms within about 3 hits are
 not separable.
 
-## Smoke test and profile
+## v2 smoke test and profile
 
-`outputs/experiments/fp-max/profile-200/` (200 steps with reads), `compile-check/` (160 steps, no reads, quiet
-machine), `cooldown-smoke/` (20 cooldown steps from `profile-200`'s `best.ckpt`, then the gate's `eval_fp_max.py`).
+Verified in `outputs/experiments/fp-max/v2-smoke/` (step-0 and step-160 reads) and `outputs/experiments/fp-max/v2-smoke-fixed/` (post-compile fix, Stage B 500-row smoke, `eval_fp_max.py --stage-b`, `stage_fp_max_msgpt.py`).
 
-- Load: 195 tensors loaded, 362 decoder tensors skipped, 0 unmatched; head new (12 tensors, 80,085 parameters).
-- Leaks: 40 structures (809 spectra) dropped, 223,685 kept; recount overlap 0. Bank: 54,688 structures excluded.
-- Draws: 2,335 steps an epoch; weighted shares NP .50, N-free .41, non-[M+H]+ .68, heavy .31, enveda-180-only .15
-  (uniform .08 / .07 / .47 / .08 / .63).
-- Step 0: the in-run read matches strict Phase 0 within .0006 on every arm (union = head at init .6034).
-- 200 steps: no non-finite loss or gradient; union novel COCONUT .6034 → .6051, 133 .6740 → .6787 (new best at step
-  200). Every MIST and formula-chain tensor and 94 of 97 encoder tensors changed; the gate's zero-initialised output
-  layer reached .023, `mist_shift` −.60 → −.587.
-- Speed: 570 ms a step after warm-up, peak 8.6 GiB, all 84 MIST tensors moving in 160 steps (MIST in train mode
-  outside the compiled graph: 904-930 ms, 10.2 GiB; fully eager: 1,297 ms). Bank refresh 46-49 s, read 35 s.
-- Cooldown branch and the gate's eval of a trainer checkpoint both run (`final_cooldown.ckpt` → union arm read).
+- **Speed and memory** (`v2-smoke-fixed`, 160 steps, `Mist.with_hidden = True` + `joint.fingerprint.compile(dynamic=True)`): **`600.9 ms/step`** after warmup, **`8.59 GiB`** peak VRAM, **`48.2 s`** strict-bank refresh, **`19–31 s`** suite read → **`~24.6 min/epoch`** (`2,335` steps). Compiling `Mist.states` as a bound method was ignored inside `checkpoint` (`915 ms/step`); switching to `nn.Module.compile` via `Mist.with_hidden = True` cut step time by 34%.
+- **Weights and leaks**: strict load from `joint.pt` (195 loaded, 362 decoder tensors skipped, 0 unmatched; 27 bridge tensors, 1.49 M params); 0 non-finite losses or gradients; after 160 steps all branches updated (`enc` 108/111, `mist` 84/84, `bridge` 27/27 nonzero); Stage A kept 223,685 structures / 1,548,268 spectra (40 banned structures dropped, `remaining_overlap: 0`).
+- **Stage-A 160-step read** (`v2-smoke`, strict bank, 0 masked): step-0 `bridge == base` (`novel_coconut .6076`, `novel_other .7747`, `bench133 .6784`, `out86_tz .4989`); by step 160 `enc` moved `.5382 → .5461`, `base` `.6076 → .6093`, `bridge` `novel_other .7747 → .7808` and `bench133 .6784 → .6806`.
+- **Stage-B 500-row smoke + eval + MS-GPT staging** (`v2-smoke-fixed`): `32,610` candidates − `2,896` dropped for eval/bench blocks = **`29,714`** clean Stage-B structures (`suite_block_overlap: 0`, `stage_a_block_overlap: 0`); 500 rows encoded in **`4.4 s`** (`~4.4 min` extrapolated to all 29,714); B1 (`val_cos .7686 → .7687`, `bench133 .6812`, `f0_np_ex_clean .8084`) and B2 (`val_cos .7687 → .7710`, `novel_other .7873`, `f0_np_ex_clean .8106`) ran cleanly; `eval_fp_max.py --stage-b` finished in `88 s` and selected `stage_b1`; `stage_fp_max_msgpt.py` verified 133/133 cohort alignment.
 
 ## Launch
 
-`outputs/experiments/fp-max/chain.sh`, detached:
-`setsid nohup outputs/experiments/fp-max/chain.sh > outputs/experiments/fp-max/chain.out 2>&1 &`.
-It trains into `outputs/experiments/fp-max/run/` (resuming from `last.ckpt` on a rerun), branches the cooldown from
-`best.ckpt` into `run/cooldown/`, reads it with `eval_fp_max.py`, runs the decoder and CRv2 gate, and, if
-`msgpt-np/run-oof/msgpt.pt` exists by then, stages the union arm for `eval_msgpt.py` and ranks its draws.
-
-ETA: about 24 min an epoch (2,335 × .570 s + refresh + read). Early stopping ends the constant phase after 3 to 8
-epochs (1.2-3.2 h); the cooldown adds about 12 min and the gate about 16 min (plus MSGPT if present): 1.7-3.7 h in
-all.
+Ready to run: `outputs/experiments/fp-max/chain-v2.sh`, detached:
+`setsid nohup outputs/experiments/fp-max/chain-v2.sh > outputs/experiments/fp-max/chain-v2.out 2>&1 &`.
+ETA: **`~1.9–4.0 h` total** (Stage A 3–8 epochs at `~24.6 min/epoch` = `1.2–3.3 h`, 0.5-epoch cooldown `~13 min`, Stage B 29,714 rows `~7 min`, `eval_fp_max.py` `~1.5 min`, 5-arm E-288 decode + CRv2 `~15 min`, E-289 MS-GPT + CRv2 `~5 min`).
+It trains Stage A into `outputs/experiments/fp-max/run-v2/` (resuming from `last.ckpt` on a rerun), branches the
+cooldown from `best.ckpt` into `run-v2/cooldown/`, trains Stage B into `run-v2/cooldown/stage-b/`, reads all arms with
+`eval_fp_max.py --stage-b` into `run-v2/cooldown/gate/`, runs the decoder and CRv2 gate on `blend`, `base`, `bridge`,
+`stage_b1` and `stage_b2` (E-288), and stages the Stage-B winner for `eval_msgpt.py` and ranks its draws (E-289).

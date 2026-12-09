@@ -7,22 +7,6 @@ import numpy as np
 import polars as pl
 import pytorch_lightning as L
 import torch
-from enveda_casmi.modular.fp_union import (
-    BRANCH_WEIGHT,
-    DROP_ENCODER,
-    DROP_MIST,
-    FULL_UNION,
-    UNION_WEIGHT,
-    CalibratedUnionHead,
-    candidate_diagnostics,
-    context_features,
-    encoder_pass,
-    fingerprint_terms,
-    mist_terms,
-    mixed_mist,
-    spectrum_context,
-    spectrum_totals,
-)
 from pydantic import Field
 from pydantic_settings import CliApp
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -32,6 +16,20 @@ from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.data.dataset import SIDE_STRUCTURES, MoleculeDataset, data_loader
 from enveda_casmi.modeling.memory import refresh_memory
+from enveda_casmi.modular.fp_union import (
+    DROP_ENCODER,
+    DROP_MIST,
+    FULL_UNION,
+    CrossModalBridge,
+    base_logits,
+    bridge_scalars,
+    encoder_pass,
+    fingerprint_terms,
+    formula_mixture,
+    fragment_dropped,
+    mist_terms,
+    mixed_mist,
+)
 from enveda_casmi.modular.joint import REBUILT_BUFFERS, JointModel
 from enveda_casmi.provenance import require_inputs
 from enveda_casmi.training.lightning import (
@@ -57,28 +55,32 @@ from enveda_casmi.training.runs import (
 from enveda_casmi.training.splits import fold_blocks, fold_roles
 
 sys.path.insert(0, str(Path(__file__).parent))
-from eval_fp_max import SUITES, UNION_HEAD, FpSuites, checkpoint_config
+from eval_fp_max import BRIDGE, SUITES, FpSuites, checkpoint_config
 from finetune_mist import augmented
 from train_joint_pipeline import (
     EpochSampler,
     JointDataset,
-    drawn_spectra,
-    merged_inputs,
     training_rows,
 )
 
 JOINT = Path("outputs/kaggle/joint-definitive-fold0/dataset")
 CHECKPOINT = "joint.pt"
 DECODER_PARTS = ("model.denoiser.", "model.diffusion.")
-BACKBONE_LEARNING_RATE = 3e-5
-HEAD_LEARNING_RATE = 3e-4
+ENCODER_LEARNING_RATE = 3e-5
+MIST_LEARNING_RATE = 1e-5
+BRIDGE_LEARNING_RATE = 3e-4
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP = 2.0
 WARMUP_STEPS = 300
 MAX_EPOCHS = 8
 PATIENCE = 2
 COOLDOWN_FRACTION = 0.5
+BRIDGE_WEIGHT = 1.0
+BASE_WEIGHT = 0.5
+BRANCH_WEIGHT = 0.35
 FORMULA_WEIGHT = 0.1
+FRAGMENT_DROP_SHARE = 0.35
+FRAGMENT_DROP_RANGE = (0.50, 0.85)
 SPECTRA_PER_MOLECULE = 16
 KNN_DROPOUT = 0.25
 DROP_MIST_SHARE = 0.15
@@ -97,37 +99,41 @@ TIMING_START = 50
 SPEED_STEPS = 100
 READS = "fp-reads.jsonl"
 FLAGS = ("is_np", "n_free", "non_protonated", "heavy", "e180_only")
-SELECTION = ("union", "novel_coconut", "cos")
-READ_ARMS = ("union", "enc", "mist", "blend")
+SELECTION = ("bridge", "novel_coconut", "cos")
+READ_ARMS = ("bridge", "base", "blend", "enc", "mist")
 STATE = "fp_max_state"
 
 
 class FpMaxCLI(CLISettings):
     model_config = describe(
-        "FP-Max fold-0 pilot: joint pure-fingerprint fine-tune of the joint-definitive "
-        "encoder (formula chain and kNN memory included) and merged-64 MIST with a "
-        "CalibratedUnionHead, no decoder. Encoder logits and formula-mixed MIST "
-        "probabilities are calibrated per branch (scalar + per-bit scale, shift) and "
-        "mixed in logit space by a context gate (adduct shares, mass, peaks, MIST "
-        "explained intensity and fragments, kNN top-1 similarity, formula top-1 and "
-        "entropy) with a rank-16 per-bit term, plus a per-bit bias. Loss: union "
-        "fingerprint loss (cosine + .25 soft Tanimoto + .5 BCE) + .35 x the encoder's + "
-        ".35 x MIST's (+ .4 folded cosine) + .1 formula NLL + the config's retrieval "
-        "weight. kNN dropout .25 per molecule; modality dropout .15 MIST / .15 encoder. "
-        "Rebalanced fresh per-structure draws (enveda-180 non-NP .25, NP 4, N-free x2.5, "
-        "non-[M+H]+ x1.5, mass > 450 x1.5, clamped to [.25, 10]); training structures "
-        "whose InChIKey block is in the fold-0 hold-out, bench-main, bench-ead-confirm "
-        "or the 133 cohort (their metric key or raw-key blocks) are dropped. AdamW "
-        "(backbones 3e-5, head 3e-4, decay 1e-4), bf16, clip 2, 300 warm-up steps, then "
-        "a constant rate for up to 8 epochs. The kNN memory is rebuilt at the start of "
-        "every epoch from a bank without the fold-0 hold-out and banned-block structures; "
-        "eval_fp_max.py's read (union, enc, mist, blend) runs on it at the start and at "
-        "every epoch end (fp-reads.jsonl): a new best union novel COCONUT cosine (the "
-        "start read seeds it) saves a full resumable checkpoints/best.ckpt, and two "
-        "reads without one stop the run. --cooldown-from branches a 0.5-epoch linear "
-        "decay to zero from best.ckpt (sampler seed + 1000, no reads) into "
-        "checkpoints/final_cooldown.ckpt. Writes data.json, speed.txt, timing.json, "
-        "metrics/, checkpoints/"
+        "FP-Max v2 Stage A, fold-0 pilot: joint pure-fingerprint fine-tune of the "
+        "joint-definitive encoder (formula chain and kNN memory included) and merged-64 "
+        "MIST (kept in eval mode, so dropout off, as in train_joint_pipeline.py), no "
+        "decoder. A frozen dual-space union (encoder logits as they are, MIST logits "
+        "scaled .642 and shifted -.417, mixed with alpha .60 as probabilities and as "
+        "logits, .75/.25) gives the base logits; a CrossModalBridge (8 slots "
+        "conditioned on formula-mixed MIST hidden state and formula mixture, one "
+        "cross-attention block over the encoder's spectrum tokens, zero-initialised "
+        "output) adds a per-bit delta on full-union rows. Loss: bridge fingerprint "
+        "loss (cosine + .25 soft Tanimoto + .5 BCE) + .5 x the base's + .35 x the "
+        "encoder's + .35 x MIST's (+ .4 folded cosine) + .1 formula NLL + the config's "
+        "retrieval weight. kNN dropout .25 per molecule; modality dropout .15 MIST / "
+        ".15 encoder (no delta); MIST fragment drop on .35 of molecules (non-precursor "
+        "tokens zeroed at a per-molecule rate drawn in [.50, .85]). Rebalanced fresh "
+        "per-structure draws (enveda-180 non-NP .25, NP 4, N-free x2.5, non-[M+H]+ "
+        "x1.5, mass > 450 x1.5, clamped to [.25, 10]); training structures whose "
+        "InChIKey block is in the fold-0 hold-out, bench-main, bench-ead-confirm or the "
+        "133 cohort (their metric key or raw-key blocks) are dropped. AdamW (encoder "
+        "3e-5, MIST 1e-5, bridge 3e-4, decay 1e-4), bf16, clip 2, 300 warm-up steps, "
+        "then a constant rate for up to 8 epochs. The kNN memory is rebuilt at the "
+        "start of every epoch from a bank without the fold-0 hold-out and banned-block "
+        "structures; eval_fp_max.py's read (bridge, base, blend, enc, mist) runs on it "
+        "at the start and at every epoch end (fp-reads.jsonl): a new best bridge novel "
+        "COCONUT cosine (the start read seeds it) saves a full resumable "
+        "checkpoints/best.ckpt, and two reads without one stop the run. "
+        "--cooldown-from branches a 0.5-epoch linear decay to zero from best.ckpt "
+        "(sampler seed + 1000, no reads) into checkpoints/final_cooldown.ckpt. Writes "
+        "data.json, speed.txt, timing.json, metrics/, checkpoints/"
     )
 
     joint: Path = Field(
@@ -234,48 +240,6 @@ class FpMaxDataset(JointDataset):
     def sample_weights(self) -> np.ndarray:
         return self.weights
 
-    def collate(self, items: list[dict]) -> dict:
-        if self.mist is None:
-            self.mist = {
-                name: np.load(self.annotations / f"{name}.npy", mmap_mode="r")
-                for name in ("mist_tokens", "mist_intensities")
-            }
-        batch = MoleculeDataset.collate(self, items)
-        drawn = [drawn_spectra(item["spectra"], self.count) for item in items]
-        spectra = np.concatenate(drawn)
-        sizes = np.array([len(part) for part in drawn])
-        tokens, values = self.annotated(spectra)
-        owners = np.repeat(np.arange(len(items)), sizes)
-        rows = self.row_positions[spectra]
-        mzs = (
-            np.asarray(self.arrays.mzs[rows])
-            + self.arrays.peak_shifts[spectra][:, None]
-        )
-        totals = spectrum_totals(
-            mzs,
-            np.asarray(self.arrays.intensities[rows]),
-            self.arrays.counts[spectra],
-            self.arrays.precursors[spectra],
-        )
-        explained, fragments = candidate_diagnostics(values, totals, owners, len(items))
-        adducts = self.arrays.adducts[spectra].astype(np.int64)
-        tokens, values, owners, adducts, shares = merged_inputs(
-            tokens, values, owners, adducts, np.repeat(1 / sizes, sizes), self.merge
-        )
-        structures = self.group_structures[[item["group"] for item in items]]
-        slots = np.searchsorted(self.candidate_structures, structures)
-        return batch | {
-            "mist_tokens": torch.from_numpy(tokens),
-            "mist_intensities": torch.from_numpy(values),
-            "mist_adducts": torch.from_numpy(adducts),
-            "mist_owners": torch.from_numpy(owners),
-            "mist_shares": torch.from_numpy(shares.astype(np.float32)),
-            "mist_explained": torch.from_numpy(explained),
-            "mist_fragments": torch.from_numpy(fragments),
-            "candidates": torch.from_numpy(self.candidates[slots].astype(np.float32)),
-            "candidate_valid": torch.from_numpy(self.valid[slots]),
-        }
-
 
 def drawn_shares(dataset: FpMaxDataset, sampler) -> dict:
     draws = sampler.draws()
@@ -309,8 +273,9 @@ class FpMaxModule(ClippedModule):
         self.joint.model.denoiser = None
         self.joint.model.diffusion = None
         self.joint.fingerprint.require_annotation_rule()
+        self.joint.fingerprint.with_hidden = True
         self.joint.fingerprint.eval()
-        self.head = CalibratedUnionHead()
+        self.bridge = CrossModalBridge()
         kept = set(self.joint.state_dict())
         self.load_report = {
             "loaded": sum(name in kept for name in names),
@@ -319,8 +284,8 @@ class FpMaxModule(ClippedModule):
                 name not in kept and not name.startswith(DECODER_PARTS)
                 for name in names
             ),
-            "new_head_tensors": len(self.head.state_dict()),
-            "new_head_parameters": sum(p.numel() for p in self.head.parameters()),
+            "bridge_tensors": len(self.bridge.state_dict()),
+            "bridge_parameters": sum(p.numel() for p in self.bridge.parameters()),
         }
         self.suites = None
         self.bank = None
@@ -382,9 +347,16 @@ class FpMaxModule(ClippedModule):
         )
 
     def losses(self, batch: dict, draws: torch.Tensor) -> tuple[dict, torch.Tensor]:
-        batch["mist_intensities"] = augmented(
-            batch["mist_intensities"].flatten(0, 1)
-        ).view_as(batch["mist_intensities"])
+        low, high = FRAGMENT_DROP_RANGE
+        intensities = augmented(batch["mist_intensities"].flatten(0, 1)).view_as(
+            batch["mist_intensities"]
+        )
+        intensities = fragment_dropped(
+            intensities,
+            batch["mist_owners"],
+            draws[:, 2] < FRAGMENT_DROP_SHARE,
+            low + (high - low) * draws[:, 3],
+        )
         knn_dropped = draws[:, 0] < KNN_DROPOUT
         modes = torch.where(
             draws[:, 1] < DROP_MIST_SHARE,
@@ -402,37 +374,36 @@ class FpMaxModule(ClippedModule):
             batch["candidates"], batch["candidate_valid"], batch["neutral_masses"]
         )
         weights = scores.softmax(dim=1)
-        outputs = self.joint.candidate_fingerprints(
-            batch["mist_tokens"], batch["mist_intensities"], batch["mist_adducts"]
+        *outputs, hidden = self.joint.candidate_fingerprints(
+            batch["mist_tokens"], intensities, batch["mist_adducts"]
         )
-        levels = mixed_mist(
-            outputs, weights, batch["mist_owners"], batch["mist_shares"]
+        mixed = mixed_mist(
+            [*outputs, hidden], weights, batch["mist_owners"], batch["mist_shares"]
         )
-        shares, peaks = spectrum_context(batch)
-        context = context_features(
-            shares,
-            batch["neutral_masses"],
-            peaks,
-            batch["mist_explained"],
-            batch["mist_fragments"],
-            encoded.similarity,
-            weights.detach(),
-        )
+        levels, mixed_hidden = mixed[:-1], mixed[-1]
         has_mist = torch.ones_like(knn_dropped)
-        union = self.head(encoded.logits, levels[-1], context, has_mist, modes)
+        base, full = base_logits(encoded.logits, levels[-1], has_mist, modes)
+        delta = self.bridge(
+            mixed_hidden,
+            formula_mixture(weights.detach(), batch["candidates"]),
+            encoded.spectrum,
+            bridge_scalars(encoded.similarity, weights.detach()),
+        )
+        delta = delta * full[:, None].float()
+        bridged = base + delta
         target = batch["fingerprints"]
         losses = {
-            "union": UNION_WEIGHT
-            * fingerprint_terms(union.logits.sigmoid(), union.logits, target),
+            "bridge": BRIDGE_WEIGHT
+            * fingerprint_terms(bridged.sigmoid(), bridged, target),
+            "base": BASE_WEIGHT * fingerprint_terms(base.sigmoid(), base, target),
             "encoder": BRANCH_WEIGHT
             * fingerprint_terms(encoded.logits.sigmoid(), encoded.logits, target),
             "mist": BRANCH_WEIGHT * mist_terms(levels, target),
             "formula": FORMULA_WEIGHT * encoded.formula.loss(batch, jitter=True),
             "retrieval": self.config.trainer.retrieval_weight * encoded.retrieval,
         }
-        full = (modes == FULL_UNION).float()
-        alpha = (union.alpha.float().mean(dim=1) * full).sum() / full.sum().clamp(min=1)
-        return losses, alpha
+        size = (delta.abs().mean(dim=1) * full).sum() / full.sum().clamp(min=1)
+        return losses, size
 
     def training_step(self, batch: dict, index: int) -> torch.Tensor:
         step = self.global_step
@@ -447,8 +418,8 @@ class FpMaxModule(ClippedModule):
                         f"{step} {SPEED_STEPS / (now - self.speed_mark):.3f}\n"
                     )
             self.speed_mark = now
-        draws = torch.rand(batch["molecules"], 2, device=self.device)
-        losses, alpha = self.compiled_losses(batch, draws)
+        draws = torch.rand(batch["molecules"], 4, device=self.device)
+        losses, delta = self.compiled_losses(batch, draws)
         total = sum(losses.values())
         if not torch.isfinite(total):
             raise RuntimeError(
@@ -458,7 +429,7 @@ class FpMaxModule(ClippedModule):
         if index % LOG_STEPS == 0:
             for name, value in losses.items():
                 self.log(f"train/{name}", value.detach(), on_step=True, on_epoch=False)
-            self.log("train/alpha", alpha.detach(), on_step=True, on_epoch=False)
+            self.log("train/delta", delta.detach(), on_step=True, on_epoch=False)
             self.log(
                 "train/loss",
                 total.detach(),
@@ -482,7 +453,7 @@ class FpMaxModule(ClippedModule):
         self.refreshed_bank()
         started = time.perf_counter()
         report, _, _, masked = self.suites.measure(
-            self.joint, self.head, self.device, READ_ARMS
+            self.joint, self.bridge, self.device, READ_ARMS
         )
         seconds = time.perf_counter() - started
         self.read_seconds += seconds
@@ -544,15 +515,15 @@ class FpMaxModule(ClippedModule):
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         state = checkpoint["state_dict"]
-        checkpoint[UNION_HEAD] = {
-            name.removeprefix("head."): value
+        checkpoint[BRIDGE] = {
+            name.removeprefix("bridge."): value
             for name, value in state.items()
-            if name.startswith("head.")
+            if name.startswith("bridge.")
         }
         checkpoint["state_dict"] = {
             name: value
             for name, value in state.items()
-            if not name.startswith("head.") and not name.endswith(REBUILT_BUFFERS)
+            if not name.startswith("bridge.") and not name.endswith(REBUILT_BUFFERS)
         }
         checkpoint["fingerprint_settings"] = self.joint.fingerprint.settings
         checkpoint["hyper_parameters"] = {"config": self.config.model_dump(mode="json")}
@@ -572,7 +543,7 @@ class FpMaxModule(ClippedModule):
                 state["read_at"],
             )
         checkpoint["state_dict"] |= {
-            f"head.{name}": value for name, value in checkpoint[UNION_HEAD].items()
+            f"bridge.{name}": value for name, value in checkpoint[BRIDGE].items()
         } | {
             name: value
             for name, value in self.state_dict().items()
@@ -580,15 +551,23 @@ class FpMaxModule(ClippedModule):
         }
 
     def configure_optimizers(self):
-        backbone = [
-            parameter
-            for parameter in self.joint.parameters()
-            if parameter.requires_grad
-        ]
         optimizer = torch.optim.AdamW(
             [
-                {"params": backbone, "lr": BACKBONE_LEARNING_RATE},
-                {"params": list(self.head.parameters()), "lr": HEAD_LEARNING_RATE},
+                {
+                    "params": [
+                        p for p in self.joint.model.parameters() if p.requires_grad
+                    ],
+                    "lr": ENCODER_LEARNING_RATE,
+                },
+                {
+                    "params": [
+                        p
+                        for p in self.joint.fingerprint.parameters()
+                        if p.requires_grad
+                    ],
+                    "lr": MIST_LEARNING_RATE,
+                },
+                {"params": list(self.bridge.parameters()), "lr": BRIDGE_LEARNING_RATE},
             ],
             weight_decay=WEIGHT_DECAY,
             fused=True,

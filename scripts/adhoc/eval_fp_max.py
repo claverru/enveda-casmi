@@ -6,18 +6,10 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import torch
-from enveda_casmi.modular.fp_union import (
-    CalibratedUnionHead,
-    candidate_diagnostics,
-    clipped_logit,
-    context_features,
-    encoder_pass,
-    spectrum_context,
-    spectrum_totals,
-)
 from pydantic import Field
 from pydantic_settings import CliApp
 from rdkit import Chem, RDLogger
+from tqdm import tqdm
 
 from enveda_casmi.chemistry import (
     ELEMENT_IDS,
@@ -37,14 +29,24 @@ from enveda_casmi.data.dataset import (
     token_layout,
 )
 from enveda_casmi.data.spectra import PEAK_COLUMNS, spectrum_arrays, spectrum_features
-from enveda_casmi.mist.annotation import annotate
+from enveda_casmi.mist.model import FINAL_BITS
 from enveda_casmi.modular.bundles import bank_memory
-from enveda_casmi.modular.fingerprints import (
-    filter_mist_spectra,
-    filtered_mist_fingerprints,
-    group_spectra,
-)
+from enveda_casmi.modular.fingerprints import group_spectra
 from enveda_casmi.modular.formulas import FORMULA_TOP
+from enveda_casmi.modular.fp_union import (
+    FORMULA_WIDTH,
+    BitRefiner,
+    ContextGate,
+    CrossModalBridge,
+    base_logits,
+    bridge_scalars,
+    clipped_logit,
+    context_features,
+    encoder_pass,
+    mist_states,
+    molecule_slice,
+    spectrum_context,
+)
 from enveda_casmi.modular.joint import JointModel, load_memory, strip_removed_config
 from enveda_casmi.training.splits import (
     HOLD_OUT_ROLE,
@@ -57,7 +59,7 @@ HOLDOUT = Path("outputs/experiments/one-model-ranker/fold0-definitive-v2/holdout
 TEAM = Path("outputs/experiments/team-merge")
 BENCHES = ("bench-main", "bench-ead-confirm")
 STRUCTURES = Path("data/prepared/structures-v2-8b38dd6ea23b/structures.parquet")
-UNION_HEAD = "union_head"
+BRIDGE = "fp_bridge"
 COHORTS = ("out86_tz", "in86_tz_np", "f0_np_ex_clean", "f0_large_np")
 COHORT_SIZE = 133
 MAX_HEAVY = 75
@@ -67,12 +69,15 @@ HARD_KNN = 0.65
 HEAVY_MASS = 500.0
 NITROGEN = 2
 MIST_BATCH = 256
+MIST_BLOCK = 512
 ENCODE_BATCH = 16
 TOP_BITS = (64, 128)
 CANDIDATES = FORMULA_TOP
 BLEND_GRID = np.round(np.arange(0.0, 1.0001, 0.05), 2)
 PLATT_STEPS = 200
 SUITES = ("novel_coconut", "novel_other", "bench133")
+STAGE_B_BATCH = 1024
+WINNER_SLICES = (("novel_coconut/hard_knn", "cos"), ("bench133", "cos"))
 
 
 def allowed(molecule: Chem.Mol) -> bool:
@@ -220,9 +225,191 @@ class Encoded:
     mist: torch.Tensor
     has_mist: torch.Tensor
     context: torch.Tensor
+    formula: torch.Tensor
+    delta: torch.Tensor
 
 
-class FpSuites:
+class SpectraSet:
+    def build(
+        self,
+        config: ExperimentConfig,
+        spectra: pl.DataFrame,
+        mids: list[str],
+        truth: np.ndarray,
+        formulas: np.ndarray,
+    ) -> None:
+        frame = spectrum_features(spectra)
+        self.arrays = spectrum_arrays(frame, config.spectra)
+        grouped = (
+            frame.with_row_index("position")
+            .group_by("molecule_id", maintain_order=True)
+            .agg(pl.col("position").head(MAX_SPECTRA), pl.col("neutral_mass").median())
+        )
+        places = {
+            row["molecule_id"]: (np.asarray(row["position"]), row["neutral_mass"])
+            for row in grouped.iter_rows(named=True)
+        }
+        self.mids = mids
+        self.positions = [places[mid][0] for mid in mids]
+        self.masses = np.array([places[mid][1] for mid in mids], np.float64)
+        self.truth = torch.from_numpy(truth.astype(np.float32))
+        self.formulas = formulas.astype(np.int64)
+        self.grouped = group_spectra(self.arrays, self.positions)
+
+    def masked_owners(self, joint: JointModel) -> tuple[torch.Tensor, int]:
+        owners = joint.model.encoder.memory.owners
+        saved = owners.clone()
+        hit = torch.isin(
+            owners.long(),
+            torch.from_numpy(self.masked_structures.copy()).to(owners.device).long(),
+        )
+        owners.masked_fill_(hit, -1)
+        return saved, int(hit.sum())
+
+    def masked_encoded(
+        self,
+        joint: JointModel,
+        bridge: CrossModalBridge | None,
+        device: torch.device,
+    ) -> tuple[Encoded, int]:
+        modules = [*joint.modules(), *(bridge.modules() if bridge is not None else ())]
+        modes = [(module, module.training) for module in modules]
+        joint.eval()
+        if bridge is not None:
+            bridge.eval()
+        saved, masked = self.masked_owners(joint)
+        try:
+            encoded = self.encoded(joint, bridge, device)
+        finally:
+            joint.model.encoder.memory.owners.copy_(saved)
+            for module, training in modes:
+                module.train(training)
+        return encoded, masked
+
+    @torch.no_grad()
+    def encoded(
+        self,
+        joint: JointModel,
+        bridge: CrossModalBridge | None,
+        device: torch.device,
+    ) -> Encoded:
+        parts = [
+            self.encoded_block(joint, bridge, device, start)
+            for start in tqdm(
+                range(0, len(self.positions), MIST_BLOCK),
+                desc="encode",
+                disable=len(self.positions) <= MIST_BLOCK * 8,
+            )
+        ]
+        return Encoded(
+            [item for part in parts for item in part.lists],
+            *(
+                torch.cat([getattr(part, name) for part in parts])
+                for name in (
+                    "encoder_logits",
+                    "mist",
+                    "has_mist",
+                    "context",
+                    "formula",
+                    "delta",
+                )
+            ),
+        )
+
+    def encoded_block(
+        self,
+        joint: JointModel,
+        bridge: CrossModalBridge | None,
+        device: torch.device,
+        first: int,
+    ) -> Encoded:
+        model = joint.model
+        tolerance = joint.tolerance_ppm
+        last = min(first + MIST_BLOCK, len(self.positions))
+        lists, logits, similarity, shares, peaks, tokens = [], [], [], [], [], []
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            for start in range(first, last, ENCODE_BATCH):
+                stop = min(start + ENCODE_BATCH, last)
+                part = self.positions[start:stop]
+                indices = np.concatenate(part)
+                raw = spectrum_tensors(self.arrays, indices, indices)
+                counts = (raw["mzs"] > 0).sum(dim=1).numpy()
+                batch = batch_to(raw, device)
+                owners = np.repeat(np.arange(len(part)), [len(p) for p in part])
+                batch["spectrum_molecule"] = torch.from_numpy(owners).to(device)
+                batch |= token_layout(counts, owners, len(part))
+                batch["spectrum_structures"] = torch.full(
+                    (len(owners),), -2, dtype=torch.long, device=device
+                )
+                found = encoder_pass(model, batch, tolerance)
+                mass = torch.tensor(
+                    self.masses[start:stop], dtype=torch.float64, device=device
+                )
+                lists.extend(found.formula.lists(mass, found.votes, FORMULA_TOP))
+                logits.append(found.logits.float())
+                similarity.append(found.similarity.float())
+                adduct_shares, mean_peaks = spectrum_context(batch)
+                shares.append(adduct_shares)
+                peaks.append(mean_peaks)
+                tokens.append(found.spectrum)
+        states = mist_states(
+            joint.fingerprint,
+            molecule_slice(self.grouped, first, last),
+            lists,
+            MIST_BATCH,
+            device,
+        )
+        weights, formula = list_mixture(lists)
+        weights = torch.from_numpy(weights).to(device)
+        context = context_features(
+            torch.cat(shares),
+            torch.from_numpy(self.masses[first:last]).to(device),
+            torch.cat(peaks),
+            torch.from_numpy(states.explained).to(device),
+            torch.from_numpy(states.fragments).to(device),
+            torch.cat(similarity),
+            weights,
+        )
+        has_mist = torch.from_numpy(states.has_mist).to(device)
+        formula = torch.from_numpy(formula).to(device)
+        delta = torch.zeros(len(lists), FINAL_BITS, device=device)
+        if bridge is not None:
+            hidden = torch.from_numpy(states.hidden).to(device)
+            with torch.autocast(device.type, dtype=torch.bfloat16):
+                for index, chunk in enumerate(tokens):
+                    part = slice(index * ENCODE_BATCH, (index + 1) * ENCODE_BATCH)
+                    delta[part] = bridge(
+                        hidden[part],
+                        formula[part],
+                        chunk,
+                        bridge_scalars(torch.cat(similarity)[part], weights[part]),
+                    )
+            delta = delta * has_mist[:, None].float()
+        return Encoded(
+            lists,
+            torch.cat(logits),
+            torch.from_numpy(states.probabilities).to(device),
+            has_mist,
+            context,
+            formula,
+            delta,
+        )
+
+
+def list_mixture(lists: list) -> tuple[np.ndarray, np.ndarray]:
+    weights = np.zeros((len(lists), CANDIDATES), np.float32)
+    formula = np.zeros((len(lists), FORMULA_WIDTH), np.float32)
+    for index, found in enumerate(lists):
+        if len(found.formulas):
+            probabilities = np.asarray(found.probabilities, np.float32)
+            weights[index, : len(probabilities)] = probabilities
+            formula[index] = (
+                probabilities[:, None] * np.asarray(found.formulas, np.float32)
+            ).sum(axis=0)
+    return weights, formula
+
+
+class FpSuites(SpectraSet):
     def __init__(self, config: ExperimentConfig):
         RDLogger.DisableLog("rdApp.*")
         self.config = config
@@ -243,25 +430,6 @@ class FpSuites:
             .drop("mid")
             .collect()
         )
-        spectra = spectrum_features(
-            pl.concat(
-                [
-                    held,
-                    cohort_spectra.select(held.columns),
-                ],
-                how="vertical_relaxed",
-            )
-        )
-        self.arrays = spectrum_arrays(spectra, config.spectra)
-        grouped = (
-            spectra.with_row_index("position")
-            .group_by("molecule_id", maintain_order=True)
-            .agg(pl.col("position").head(MAX_SPECTRA), pl.col("neutral_mass").median())
-        )
-        places = {
-            row["molecule_id"]: (np.asarray(row["position"]), row["neutral_mass"])
-            for row in grouped.iter_rows(named=True)
-        }
         fingerprints = np.load(config.structures_dir / FINGERPRINTS, mmap_mode="r")
         formulas = np.load(config.structures_dir / FORMULAS, mmap_mode="r")
         structures = suites["structure"].to_numpy()
@@ -279,22 +447,27 @@ class FpSuites:
                 ]
             ),
         ]
+        self.build(
+            config,
+            pl.concat(
+                [held, cohort_spectra.select(held.columns)], how="vertical_relaxed"
+            ),
+            suites["mid"].to_list() + [c["mid"] for c in cohort],
+            np.concatenate(truth),
+            np.concatenate(
+                [
+                    np.asarray(formulas[structures]).astype(np.int64),
+                    np.stack([c["formula"] for c in cohort]).astype(np.int64),
+                ]
+            ),
+        )
         keys = pl.read_parquet(STRUCTURES, columns=["structure", "metric_key"])
         suite_keys = suites.join(keys, on="structure", how="left")["metric_key"]
-        self.mids = suites["mid"].to_list() + [c["mid"] for c in cohort]
+        self.structures = suites["structure"].to_numpy()
         self.suite = np.array(
             suites["suite"].to_list() + ["bench133"] * len(cohort), dtype=object
         )
         self.tags = [None] * suites.height + [c["tag"] for c in cohort]
-        self.positions = [places[mid][0] for mid in self.mids]
-        self.masses = np.array([places[mid][1] for mid in self.mids], np.float64)
-        self.truth = torch.from_numpy(np.concatenate(truth).astype(np.float32))
-        self.formulas = np.concatenate(
-            [
-                np.asarray(formulas[structures]).astype(np.int64),
-                np.stack([c["formula"] for c in cohort]).astype(np.int64),
-            ]
-        )
         self.blocks = np.array(
             [key[:14] for key in suite_keys.to_list()] + [c["ik14"] for c in cohort],
             dtype=object,
@@ -320,7 +493,6 @@ class FpSuites:
             ),
         }
         self.cohort_tags = np.array(self.tags, dtype=object)
-        self.grouped = group_spectra(self.arrays, self.positions)
         self.banned = banned_blocks(config, self.cohort_blocks)
         self.excluded = excluded_structures(config, self.banned)
         self.masked_structures = self.excluded["structure"].to_numpy()
@@ -328,117 +500,16 @@ class FpSuites:
     def counts(self) -> dict:
         return {suite: int((self.suite == suite).sum()) for suite in SUITES}
 
-    def masked_owners(self, joint: JointModel) -> tuple[torch.Tensor, int]:
-        owners = joint.model.encoder.memory.owners
-        saved = owners.clone()
-        hit = torch.isin(
-            owners.long(),
-            torch.from_numpy(self.masked_structures.copy()).to(owners.device).long(),
-        )
-        owners.masked_fill_(hit, -1)
-        return saved, int(hit.sum())
-
-    @torch.no_grad()
-    def encoded(self, joint: JointModel, device: torch.device) -> Encoded:
-        model = joint.model
-        tolerance = joint.tolerance_ppm
-        lists, logits, similarity, shares, peaks = [], [], [], [], []
-        with torch.autocast(device.type, dtype=torch.float16):
-            for start in range(0, len(self.positions), ENCODE_BATCH):
-                part = self.positions[start : start + ENCODE_BATCH]
-                indices = np.concatenate(part)
-                raw = spectrum_tensors(self.arrays, indices, indices)
-                counts = (raw["mzs"] > 0).sum(dim=1).numpy()
-                batch = batch_to(raw, device)
-                owners = np.repeat(np.arange(len(part)), [len(p) for p in part])
-                batch["spectrum_molecule"] = torch.from_numpy(owners).to(device)
-                batch |= token_layout(counts, owners, len(part))
-                batch["spectrum_structures"] = torch.full(
-                    (len(owners),), -2, dtype=torch.long, device=device
-                )
-                found = encoder_pass(model, batch, tolerance)
-                mass = torch.tensor(
-                    self.masses[start : start + ENCODE_BATCH],
-                    dtype=torch.float64,
-                    device=device,
-                )
-                lists.extend(found.formula.lists(mass, found.votes, FORMULA_TOP))
-                logits.append(found.logits.float())
-                similarity.append(found.similarity.float())
-                adduct_shares, mean_peaks = spectrum_context(batch)
-                shares.append(adduct_shares)
-                peaks.append(mean_peaks)
-        mist, has_mist = filtered_mist_fingerprints(
-            joint.fingerprint, self.grouped, lists, MIST_BATCH, device
-        )
-        explained, fragments, weights = self.mist_diagnostics(lists)
-        context = context_features(
-            torch.cat(shares),
-            torch.from_numpy(self.masses).to(device),
-            torch.cat(peaks),
-            torch.from_numpy(explained).to(device),
-            torch.from_numpy(fragments).to(device),
-            torch.cat(similarity),
-            torch.from_numpy(weights).to(device),
-        )
-        return Encoded(
-            lists,
-            torch.cat(logits),
-            torch.from_numpy(mist).to(device),
-            torch.from_numpy(has_mist).to(device),
-            context,
-        )
-
-    def mist_diagnostics(self, lists: list) -> tuple[np.ndarray, ...]:
-        spectra = filter_mist_spectra(self.grouped)
-        molecules = len(lists)
-        weights = np.zeros((molecules, CANDIDATES), np.float32)
-        for index, found in enumerate(lists):
-            weights[index, : len(found.probabilities)] = found.probabilities
-        rows, slots, formulas = [], [], []
-        for spectrum, owner in enumerate(spectra.owners):
-            for slot, formula in enumerate(lists[owner].formulas[:CANDIDATES]):
-                rows.append(spectrum)
-                slots.append(slot)
-                formulas.append(formula)
-        intensities = np.zeros((len(spectra.owners), CANDIDATES, 65), np.float32)
-        if rows:
-            rows, slots = np.array(rows), np.array(slots)
-            _, values = annotate(
-                np.stack(formulas),
-                spectra.adducts[rows],
-                spectra.mzs[rows],
-                spectra.heights[rows],
-                spectra.counts[rows],
-                spectra.precursors[rows],
-                64,
-            )
-            intensities[rows, slots] = values
-        totals = spectrum_totals(
-            spectra.mzs, spectra.heights, spectra.counts, spectra.precursors
-        )
-        explained, fragments = candidate_diagnostics(
-            intensities, totals, spectra.owners, molecules
-        )
-        return explained, fragments, weights
-
     def measure(
         self,
         joint: JointModel,
-        head: CalibratedUnionHead | None,
+        bridge: CrossModalBridge | None,
         device: torch.device,
-        arms: tuple[str, ...] = ("union", "enc", "mist"),
+        arms: tuple[str, ...],
+        stage_b: tuple[ContextGate, BitRefiner] | None = None,
     ) -> tuple[dict, dict, Encoded, int]:
-        modes = [(module, module.training) for module in joint.modules()]
-        joint.eval()
-        saved, masked = self.masked_owners(joint)
-        try:
-            encoded = self.encoded(joint, device)
-        finally:
-            joint.model.encoder.memory.owners.copy_(saved)
-            for module, training in modes:
-                module.train(training)
-        probabilities = arm_probabilities(encoded, head, arms)
+        encoded, masked = self.masked_encoded(joint, bridge, device)
+        probabilities = arm_probabilities(encoded, arms, stage_b)
         report = {
             name: self.report(values.float(), encoded.lists)
             for name, values in probabilities.items()
@@ -466,11 +537,44 @@ class FpSuites:
         return out
 
 
+@torch.inference_mode()
+def stage_b_logits(
+    stage_b: tuple[ContextGate, BitRefiner], encoded: Encoded
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gate, refiner = stage_b
+    ones, twos = [], []
+    with torch.autocast(encoded.encoder_logits.device.type, dtype=torch.bfloat16):
+        for start in range(0, len(encoded.encoder_logits), STAGE_B_BATCH):
+            part = slice(start, start + STAGE_B_BATCH)
+            one, encoder, mist = gate(
+                encoded.encoder_logits[part],
+                encoded.mist[part],
+                encoded.delta[part],
+                encoded.context[part],
+                encoded.has_mist[part],
+            )
+            ones.append(one)
+            twos.append(
+                refiner(
+                    one,
+                    encoder,
+                    mist,
+                    encoded.delta[part],
+                    encoded.formula[part],
+                    gate.normalized(encoded.context[part]),
+                )
+            )
+    return torch.cat(ones), torch.cat(twos)
+
+
 def arm_probabilities(
-    encoded: Encoded, head: CalibratedUnionHead | None, arms: tuple[str, ...]
+    encoded: Encoded,
+    arms: tuple[str, ...],
+    stage_b: tuple[ContextGate, BitRefiner] | None = None,
 ) -> dict:
     enc = encoded.encoder_logits.float().sigmoid()
     mist = torch.where(encoded.has_mist[:, None], encoded.mist.float(), enc)
+    base, _ = base_logits(encoded.encoder_logits, encoded.mist, encoded.has_mist)
     found = {}
     for name in arms:
         if name == "enc":
@@ -481,15 +585,14 @@ def arm_probabilities(
             found[name] = torch.where(
                 encoded.has_mist[:, None], 0.5 * enc + 0.5 * encoded.mist.float(), enc
             )
-        elif name in ("union", "head_init"):
-            used = CalibratedUnionHead().to(enc.device) if name == "head_init" else head
-            with torch.inference_mode():
-                found[name] = used(
-                    encoded.encoder_logits,
-                    encoded.mist,
-                    encoded.context,
-                    encoded.has_mist,
-                ).logits.sigmoid()
+        elif name == "base":
+            found[name] = base.sigmoid()
+        elif name == "bridge":
+            found[name] = (base + encoded.delta).sigmoid()
+    if stage_b is not None:
+        one, two = stage_b_logits(stage_b, encoded)
+        found["stage_b1"] = one.sigmoid()
+        found["stage_b2"] = two.sigmoid()
     return found
 
 
@@ -598,13 +701,30 @@ def checkpoint_config(path: Path) -> ExperimentConfig:
     return ExperimentConfig.model_validate(resolved)
 
 
-def load_head(path: Path) -> CalibratedUnionHead | None:
+def load_bridge(path: Path) -> CrossModalBridge | None:
     saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    if UNION_HEAD not in saved:
+    if BRIDGE not in saved:
         return None
-    head = CalibratedUnionHead()
-    head.load_state_dict(saved[UNION_HEAD])
-    return head
+    bridge = CrossModalBridge()
+    bridge.load_state_dict(saved[BRIDGE])
+    return bridge
+
+
+def load_stage_b(path: Path, device: torch.device) -> tuple[ContextGate, BitRefiner]:
+    saved = torch.load(path, map_location="cpu", weights_only=False)
+    gate = ContextGate(saved["mean"], saved["scale"])
+    gate.load_state_dict(saved["gate"])
+    refiner = BitRefiner(saved["shares"], saved["marginal"])
+    refiner.load_state_dict(saved["refiner"])
+    return gate.to(device).eval(), refiner.to(device).eval()
+
+
+def stage_b_winner(report: dict) -> str:
+    better = all(
+        report["stage_b2"][suite][metric] > report["stage_b1"][suite][metric]
+        for suite, metric in WINNER_SLICES
+    )
+    return "stage_b2" if better else "stage_b1"
 
 
 def bench_dump(path: Path, suites: FpSuites, encoded: Encoded, arms: dict) -> None:
@@ -632,21 +752,23 @@ def bench_dump(path: Path, suites: FpSuites, encoded: Encoded, arms: dict) -> No
 
 class EvalFpMax(CLISettings):
     model_config = describe(
-        "Fingerprint read of an encoder + MIST (+ union head) checkpoint on three "
-        "bank-masked suites: fold-0 strictly novel COCONUT (novel, not MassSpecGym "
-        "training; one molecule per structure, most spectra) with with_N / N_free / "
-        "hard_knn (nearest < .65) / mass > 500 / non-[M+H]+ slices, 2,000 seeded "
-        "strictly novel non-COCONUT, and the 133 zero-leak class-3 rows by cohort. "
-        "Raw hold-out and bench spectra through the Kaggle path on a strict bank: "
-        "every fold-0 hold-out structure and every labelled structure whose metric key "
-        "or raw-key block is in the hold-out, bench-main, bench-ead-confirm or the 133 "
-        "is masked out of the exported bank, or left out of bank_memory's rebuild for a "
-        "train_fp_max.py checkpoint; cosine (mean, "
-        "median), top-64 and top-128 bit recall, BCE, formula top-1. Arms: enc, "
-        "mist, 0.5/0.5 blend, the head at init and the static Platt + blend control "
-        "(cross-fitted on two structure halves of the non-133 rows, the 133 scored "
-        "with the full fit), plus the trained union for a train_fp_max.py checkpoint. "
-        "Writes report.json and bench133.npz (each arm's 133 fingerprints and "
+        "Fingerprint read of an encoder + MIST (+ FP-Max v2 bridge, + Stage B) "
+        "checkpoint on three bank-masked suites: fold-0 strictly novel COCONUT (novel, "
+        "not MassSpecGym training; one molecule per structure, most spectra) with "
+        "with_N / N_free / hard_knn (nearest < .65) / mass > 500 / non-[M+H]+ slices, "
+        "2,000 seeded strictly novel non-COCONUT, and the 133 zero-leak class-3 rows by "
+        "cohort. Raw hold-out and bench spectra through the Kaggle path on a strict "
+        "bank: every fold-0 hold-out structure and every labelled structure whose "
+        "metric key or raw-key block is in the hold-out, bench-main, bench-ead-confirm "
+        "or the 133 is masked out of the exported bank, or left out of bank_memory's "
+        "rebuild for a train_fp_max.py checkpoint; cosine (mean, median), top-64 and "
+        "top-128 bit recall, BCE, formula top-1. Arms: enc, mist, 0.5/0.5 blend, base "
+        "(the frozen dual-space union), the static Platt + blend control (cross-fitted "
+        "on two structure halves of the non-133 rows, the 133 scored with the full "
+        "fit), bridge (base + the cross-modal bridge's delta) for a train_fp_max.py "
+        "checkpoint, and stage_b1 / stage_b2 with --stage-b; stage_b2 wins only if it "
+        "beats stage_b1 on novel COCONUT hard_knn and bench133 cosine (report.json "
+        "winner). Writes report.json and bench133.npz (each arm's 133 fingerprints and "
         "formula lists for decode_fp_max_bench.py)"
     )
 
@@ -655,6 +777,9 @@ class EvalFpMax(CLISettings):
         "train_fp_max.py checkpoint (strict bank rebuilt by its encoder)"
     )
     output: Path = Field(description="Folder to write")
+    stage_b: Path | None = Field(
+        default=None, description="train_fp_max_stage_b.py stage-b.pt to add its arms"
+    )
 
     def cli_cmd(self) -> None:
         started = time.perf_counter()
@@ -671,14 +796,15 @@ class EvalFpMax(CLISettings):
             load_memory(joint, self.checkpoint, path, device)
         else:
             bank_memory(joint, config, device, suites.excluded)
-        head = load_head(path)
-        if head is not None:
-            head.to(device).eval()
-        arms = ("enc", "mist", "blend", "head_init") + (
-            ("union",) if head is not None else ()
+        bridge = load_bridge(path)
+        if bridge is not None:
+            bridge.to(device).eval()
+        stage_b = None if self.stage_b is None else load_stage_b(self.stage_b, device)
+        arms = ("enc", "mist", "blend", "base") + (
+            ("bridge",) if bridge is not None else ()
         )
         report, probabilities, encoded, masked = suites.measure(
-            joint, head, device, arms
+            joint, bridge, device, arms, stage_b
         )
         static, params = static_arm(suites, encoded)
         probabilities["static"] = static
@@ -686,11 +812,14 @@ class EvalFpMax(CLISettings):
         self.output.mkdir(parents=True, exist_ok=True)
         result = {
             "checkpoint": str(self.checkpoint),
+            "stage_b": None if self.stage_b is None else str(self.stage_b),
             "counts": suites.counts(),
             "bank_spectra_masked": masked,
             "static_params": params,
             "arms": report,
         }
+        if stage_b is not None:
+            result["winner"] = stage_b_winner(report)
         (self.output / "report.json").write_text(json.dumps(result, indent=1))
         bench_dump(self.output / "bench133.npz", suites, encoded, probabilities)
         for name, suites_report in report.items():
@@ -698,7 +827,12 @@ class EvalFpMax(CLISettings):
                 if "/" in suite and not suite.startswith("bench133/"):
                     continue
                 print(f"{name:10s} {suite:28s} {json.dumps(values)}", flush=True)
-        print(json.dumps({"static": params, "masked": masked}), flush=True)
+        print(
+            json.dumps(
+                {"static": params, "masked": masked, "winner": result.get("winner")}
+            ),
+            flush=True,
+        )
         print(f"done in {time.perf_counter() - started:.0f}s", flush=True)
 
 
