@@ -4,8 +4,9 @@ Worktree `enveda-CASMI-graph-inpaint`, branch `idea/graph-denoiser-inpaint`, sta
 joint's 44.8M graph decoder to 128 condition bits, encoder-like bit noise and Murcko-scaffold inpainting, read on
 the 133 bank-masked zero-leak natural products. Local reads only; nothing is uploaded or submitted.
 
-Status (2026-12-09): Phase 1 measured; Phase 2 code, cache, smoke test and profile done; the pass, the cooldown and
-the gate read wait for the user's [launch](#launch-and-gate).
+Status (2026-12-09): finished, **no-go**. The pass and the cooldown trained cleanly and the
+[gate read](#gate-result-2026-12-09) missed every bar: flat generation did not move, inpainting gained 6 molecules of
+133, and no draw changed the S117 ranking. The limit is scaffold retrieval, not the decoder.
 
 ## Benchmark
 
@@ -195,3 +196,48 @@ retrieved-scaffold 32.3% (43), so 55 hits on `flat-fold0` and 57 on `mixed-fold0
 3-5 and `f0_large_np` from 4 of 35 to 9-12. Those two arms are clean on all 133; the five-unit arms count on the 59
 bench molecules only (16 at 64 bits). `mixed-fold0` is 32 flat + 4 × 8 inpainting draws and has no 64-bit run, while
 the 43 is exp4's 4 × 16 design, so its matched floor is the untrained 128-bit control: 42.
+
+## Gate result (2026-12-09)
+
+Chain launched 12:42, ended 15:57 Spain time on the RTX 3090, no error, no non-finite loss, no watcher alert.
+
+| Run | Steps | Time | Loss first → last bin ↓ | Graph ↓ | Hydrogens ↓ | Valence ↓ |
+| --- | --- | --- | --- | --- | --- | --- |
+| `decoder-inpaint-np-pass` | 140,822 | 2 h 37 | .0926 → .0881 (20,000-step bins) | .0689 → .0663 | .0226 → .0209 | .00101 → .00085 |
+| `decoder-inpaint-oof-cooldown` | 20,000 | 20 min | .0904 → .0865 (5,000-step bins) | .0704 → .0679 | .0193 → .0180 | .00068 → .00052 |
+
+Exact hits, 64 draws per molecule (`gate-oof-cooldown/`, `gate-np-pass/`, references from the tables above):
+
+| Decoder | Arm | `out86_tz` (19) ↑ | `in86_tz_np` (40) ↑ | `f0_np_ex_clean` (39) ↑ | `f0_large_np` (35) ↑ | All 133 ↑ | Scaffold hits ↑ | Bench 59 ↑ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Previous, 64 bits | flat-fold0 | 0 | 15 | 24 | 2 | 41 | 49 | 15 |
+| Previous, 128 bits | flat-fold0 | 0 | 14 | 22 | 2 | 38 | 46 | 14 |
+| Pass only | flat-fold0 | 0 | 14 | 21 | 0 | 35 | 44 | 14 |
+| Pass + cooldown | flat-fold0 | 0 | 15 | 23 | 1 | **39** | 48 | 15 |
+| Previous, 128 bits | mixed-fold0 | 0 | 16 | 25 | 1 | 42 | 48 | 16 |
+| Pass only | mixed-fold0 | 0 | 14 | 26 | 2 | 42 | 58 | 14 |
+| Pass + cooldown | mixed-fold0 | 0 | 16 | 29 | 3 | **48** | 59 | 16 |
+| Previous, 64 bits | mixed-5fold (f0 leaked) | 0 | 16 | 36 | 11 | 63 | 66 | 16 |
+| Previous, 128 bits | mixed-5fold (f0 leaked) | 0 | 15 | 30 | 9 | 54 | 65 | 15 |
+| Pass only | mixed-5fold (f0 leaked) | 0 | 18 | 30 | 11 | 59 | 73 | 18 |
+| Pass + cooldown | mixed-5fold (f0 leaked) | 0 | 18 | 35 | 14 | 67 | 78 | 18 |
+| Gate bar | | 3-5 | | | 9-12 | 55 flat, 57 mixed | | |
+
+- **Verdict: no-go.** `flat-fold0` 39 against 55, `mixed-fold0` 48 against 57, `out86_tz` 0 against 3-5,
+  `f0_large_np` 3 against 9-12.
+- **Flat generation did not move**: 39 against 38 untrained at 128 bits and 41 at 64. Wider conditioning, the noise
+  model and the NP-heavy pass change nothing a fingerprint-only draw can use.
+- **Inpainting improved, by retrieval's allowance**: `mixed-fold0` 42 → 48 hits, scaffold hits 48 → 59, share of draws
+  with a 7-membered ring .44 → .35 and bridged .45 → .36. Where the true scaffold is among the four retrieved the
+  cooldown decoder hits 39 of 51 molecules (untrained 35 of 51, pass only 36 of 51); where it is not, 9 of 82. On the
+  mean fingerprint: 55 of 63 against 44 of 63.
+- **Retrieval is the ceiling**: the true scaffold is retrieved for 0 of 19 `out86_tz` and 5 of 35 `f0_large_np` on
+  the fold-0 fingerprint, so no decoder training reaches those two bars through this arm.
+- **The cooldown does the work**: the pass alone is at or below the untrained decoder on hits (35 and 42); the 20
+  minutes on out-of-fold predicted fingerprints add 4 flat and 6 mixed hits.
+- **Own-list MRR@25, all 133** (draw count → CleavageRanker): `flat-fold0` .197 → .206 (untrained .176 → .187),
+  `mixed-fold0` .251 → .252 (untrained .200 → .207).
+- **S117 tail, 59 bench molecules**: .5821 for every arm of both decoders, the S98 value. `out86_tz` stays at 0 found.
+
+Weights stay local: `outputs/training/decoder-inpaint-oof-cooldown/decoder.pt` and
+`outputs/training/decoder-inpaint-np-pass/decoder.pt`. Nothing merges to main.
