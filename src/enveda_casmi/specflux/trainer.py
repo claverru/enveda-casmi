@@ -1,0 +1,206 @@
+import math
+from typing import Literal
+
+import torch
+import torch.nn.functional as F
+from pydantic import BaseModel, ConfigDict, Field
+from torch import nn
+
+from enveda_casmi.specflux.losses import stage1_loss, stage2_loss
+from enveda_casmi.specflux.model import (
+    EnergyDepthClassifier,
+    SpecFluxConfig,
+    SpecFluxModel,
+)
+from enveda_casmi.specflux.scoring import (
+    resolve_batch_energies,
+    score_candidate_bundle,
+)
+from enveda_casmi.training.runs import ClippedModule, step_schedule
+
+
+class SpecFluxTrainSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: SpecFluxConfig = Field(default_factory=SpecFluxConfig)
+    backbone_lr: float = Field(default=5e-5, gt=0)
+    head_lr: float = Field(default=3e-4, gt=0)
+    weight_decay: float = Field(default=0.01, ge=0)
+    warmup_steps: int = Field(default=500, gt=0)
+    total_steps: int = Field(default=15_625, gt=0)
+    freeze_c_steps: int = Field(default=1950, ge=0)
+    c_l1_weight: float = Field(default=0.02, ge=0)
+    stage: Literal[1, 2] = 1
+    stage2_smoothing: float = Field(default=0.02, ge=0, lt=1)
+    stage2_anchor_weight: float = Field(default=0.5, ge=0)
+    tau_init: float = Field(default=0.15, gt=0.03)
+
+
+class SpecFluxLightningModule(ClippedModule):
+    def __init__(
+        self,
+        settings: SpecFluxTrainSettings,
+        pretrained: bool = True,
+        energy_clf: EnergyDepthClassifier | None = None,
+    ):
+        super().__init__()
+        self.settings = settings
+        self.model = SpecFluxModel(settings.model, pretrained=pretrained)
+        self.energy_clf = (
+            energy_clf if energy_clf is not None else EnergyDepthClassifier()
+        )
+        for p in self.energy_clf.parameters():
+            p.requires_grad_(False)
+        self.energy_clf.eval()
+        if settings.stage == 2:
+            init_val = math.log(math.expm1(max(settings.tau_init - 0.03, 1e-3)))
+            self.raw_tau = nn.Parameter(torch.tensor(init_val, dtype=torch.float32))
+        else:
+            self.raw_tau = None
+
+    def current_tau(self) -> torch.Tensor:
+        assert self.raw_tau is not None
+        return F.softplus(self.raw_tau) + 0.03
+
+    def stage1_step(self, batch: dict, freeze_c: bool) -> tuple[torch.Tensor, dict]:
+        ce_vals, ce_weights = resolve_batch_energies(
+            batch["ce_vals"],
+            batch["ce_mask"],
+            batch["instrument_id"],
+            batch["obs_mz"],
+            batch["obs_prob"],
+            batch["obs_mask"],
+            batch["precursor_mz"],
+            batch["prec_surv"],
+            energy_clf=self.energy_clf,
+        )
+        preds = self.model(batch, ce_vals, ce_weights, freeze_channel_c=freeze_c)
+        return stage1_loss(preds, batch, c_l1_weight=self.settings.c_l1_weight)
+
+    def stage2_step(self, batch: dict) -> tuple[torch.Tensor, dict]:
+        gb = batch["graph_batch"]
+        owner = gb["cand_owner"] if "cand_owner" in gb else batch["cand_owner"]
+        slot = batch["cand_slot"]
+        q_count, k_max = batch["cand_valid"].shape
+
+        ce_vals_b = batch["ce_vals"][owner]
+        ce_mask_b = batch["ce_mask"][owner]
+        obs_mz_b = batch["obs_mz"][owner]
+        obs_prob_b = batch["obs_prob"][owner]
+        obs_mask_b = batch["obs_mask"][owner]
+        prec_surv_b = batch["prec_surv"][owner]
+        tau_m_b = batch["tau_m"][owner]
+        spec_mask_b = batch["spec_mask"][owner]
+        precursor_mz_b = batch["precursor_mz"][owner]
+
+        resolved_ce, resolved_w = resolve_batch_energies(
+            ce_vals_b,
+            ce_mask_b,
+            gb["instrument_id"],
+            obs_mz_b,
+            obs_prob_b,
+            obs_mask_b,
+            precursor_mz_b,
+            prec_surv_b,
+            energy_clf=self.energy_clf,
+        )
+        preds = self.model(gb, resolved_ce, resolved_w, freeze_channel_c=False)
+        flat_scores = score_candidate_bundle(
+            preds,
+            gb["bin_mz"],
+            gb["bin_valid"],
+            obs_mz_b,
+            obs_prob_b,
+            obs_mask_b,
+            tau_m_b,
+            prec_surv_b,
+            ce_vals_b,
+            ce_mask_b,
+            spec_mask_b,
+            precursor_mz=precursor_mz_b,
+        )
+
+        score_grid = torch.full(
+            (q_count, k_max), -1e4, dtype=torch.float32, device=flat_scores.device
+        )
+        score_grid[owner, slot] = flat_scores
+
+        truth_mask = slot == 0
+        truth_preds = {
+            k: v[truth_mask]
+            for k, v in preds.items()
+            if torch.is_tensor(v) and v.shape[0] == len(truth_mask)
+        }
+        truth_gb = {
+            "bin_mz": gb["bin_mz"][truth_mask],
+            "bin_valid": gb["bin_valid"][truth_mask],
+            "c_valid_mask": gb["c_valid_mask"][truth_mask],
+            "obs_mz": batch["obs_mz"],
+            "obs_prob": batch["obs_prob"],
+            "obs_mask": batch["obs_mask"],
+            "tau_m": batch["tau_m"],
+            "spec_mask": batch["spec_mask"],
+            "prec_surv": batch["prec_surv"],
+            "ce_vals": batch["ce_vals"],
+            "ce_mask": batch["ce_mask"],
+        }
+        t_stage1, _ = stage1_loss(
+            truth_preds, truth_gb, c_l1_weight=self.settings.c_l1_weight
+        )
+        return stage2_loss(
+            score_grid,
+            batch["cand_valid"],
+            self.current_tau(),
+            t_stage1,
+            smoothing=self.settings.stage2_smoothing,
+            stage1_weight=self.settings.stage2_anchor_weight,
+        )
+
+    def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        if self.settings.stage == 1:
+            freeze_c = self.global_step < self.settings.freeze_c_steps
+            loss, metrics = self.stage1_step(batch, freeze_c=freeze_c)
+        else:
+            loss, metrics = self.stage2_step(batch)
+        for k, v in metrics.items():
+            self.log(f"train/{k}", v, prog_bar=(k == "loss"))
+        return loss
+
+    def configure_optimizers(self):
+        backbone_params = list(self.model.backbone.parameters())
+        owned = {id(p) for p in backbone_params}
+        head_params = [
+            p for p in self.parameters() if p.requires_grad and id(p) not in owned
+        ]
+
+        groups = []
+        for params, lr in (
+            (backbone_params, self.settings.backbone_lr),
+            (head_params, self.settings.head_lr),
+        ):
+            w_decay = [p for p in params if p.ndim >= 2]
+            no_decay = [p for p in params if p.ndim < 2]
+            if w_decay:
+                groups.append(
+                    {
+                        "params": w_decay,
+                        "lr": lr,
+                        "weight_decay": self.settings.weight_decay,
+                    }
+                )
+            if no_decay:
+                groups.append({"params": no_decay, "lr": lr, "weight_decay": 0.0})
+
+        opt = torch.optim.AdamW(
+            groups, betas=(0.9, 0.95), fused=torch.cuda.is_available()
+        )
+        warmup = max(1, self.settings.warmup_steps)
+        total = max(warmup + 1, self.settings.total_steps)
+
+        def lr_lambda(step: int) -> float:
+            if step < warmup:
+                return float(step + 1) / float(warmup)
+            progress = min(1.0, float(step - warmup) / float(total - warmup))
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+        return step_schedule(opt, torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda))
