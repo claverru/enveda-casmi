@@ -359,7 +359,11 @@ class FpMaxModule(ClippedModule):
         self.anchor = {
             name: param.detach().float().clone()
             for name, param in self.joint.model.named_parameters()
-            if param.requires_grad and param.ndim >= 2
+            if param.requires_grad
+            and param.ndim >= 2
+            and not name.startswith(
+                ("encoder.predictor.embedding.", "encoder.predictor.strength.")
+            )
         }
         self.ema = {
             name: param.detach().float().clone()
@@ -768,6 +772,8 @@ def run(cli: FpMaxCLI) -> None:
         raise ValueError(
             f"train_fp_max.py requires fold 0, got {config.validation.fold}"
         )
+    if config.model.cross_own:
+        raise ValueError("train_fp_max.py requires native cross_own=False checkpoint")
     config = config.model_copy(
         update={
             "trainer": config.trainer.model_copy(update={"num_workers": cli.workers})
