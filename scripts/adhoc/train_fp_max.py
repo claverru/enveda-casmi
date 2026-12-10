@@ -1,5 +1,4 @@
 import json
-import math
 import sys
 import time
 from pathlib import Path
@@ -8,23 +7,6 @@ import numpy as np
 import polars as pl
 import pytorch_lightning as L
 import torch
-from pydantic import Field
-from pydantic_settings import CliApp
-from pytorch_lightning.callbacks import ModelCheckpoint
-from torch.utils.data import DataLoader
-
-from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.config import ExperimentConfig
-from enveda_casmi.data.dataset import (
-    SIDE_STRUCTURES,
-    MoleculeDataset,
-    data_loader,
-    peak_tokens,
-    token_layout,
-)
-from enveda_casmi.mist.model import PREDICT_PAIRS, Mist
-from enveda_casmi.modeling.memory import refresh_memory
-from enveda_casmi.modeling.model import MoleculeModel
 from enveda_casmi.modular.fp_union import (
     DROP_MIST,
     FULL_UNION,
@@ -34,10 +16,22 @@ from enveda_casmi.modular.fp_union import (
     fragment_dropped,
     mixed_mist,
 )
+from pydantic import Field
+from pydantic_settings import CliApp
+from pytorch_lightning.callbacks import ModelCheckpoint
+from torch.utils.data import DataLoader
+
+from enveda_casmi.cli import CLISettings, describe
+from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.data.dataset import SIDE_STRUCTURES, MoleculeDataset, data_loader
+from enveda_casmi.mist.model import PREDICT_PAIRS
+from enveda_casmi.modeling.memory import refresh_memory
 from enveda_casmi.modular.joint import REBUILT_BUFFERS, JointModel
 from enveda_casmi.provenance import require_inputs
 from enveda_casmi.training.lightning import (
+    HOLD_OUT_ROLE,
     bank_rows,
+    multiplex_rows,
     natural_product_structures,
     role_rows,
     spare_row,
@@ -56,49 +50,41 @@ from enveda_casmi.training.runs import (
     resumed_optimizer,
     run_trainer,
 )
-from enveda_casmi.training.splits import fold_blocks, fold_roles
+from enveda_casmi.training.splits import fold_blocks, fold_role_table
 
 sys.path.insert(0, str(Path(__file__).parent))
 from eval_fp_max import SUITES, FpSuites, checkpoint_config
-from finetune_mist import augmented
+from finetune_mist import augmented, validate_manifest_fold
 from train_joint_pipeline import (
     EpochSampler,
     JointDataset,
-    training_rows,
 )
 
 JOINT = Path("outputs/kaggle/joint-definitive-fold0/dataset")
 CHECKPOINT = "joint.pt"
 DECODER_PARTS = ("model.denoiser.", "model.diffusion.")
 ENCODER_LEARNING_RATE = 3e-5
-WEIGHT_DECAY = 0.0
-L2_SP = 1.0
+WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP = 2.0
 WARMUP_STEPS = 300
-MAX_EPOCHS = 6
-PATIENCE = 3
+MAX_EPOCHS = 8
+PATIENCE = 2
 COOLDOWN_FRACTION = 0.5
 BASE_WEIGHT = 1.0
 ENCODER_WEIGHT = 0.5
-FORMULA_WEIGHT = 0.15
+FORMULA_WEIGHT = 0.1
 FRAGMENT_DROP_SHARE = 0.35
 FRAGMENT_DROP_RANGE = (0.50, 0.85)
 SPECTRA_PER_MOLECULE = 16
 KNN_DROPOUT = 0.25
 DROP_MIST_SHARE = 0.15
-HIDDEN_DROPOUT = 0.15
-EMA_DECAY = 0.998
-PEAK_AUG_PROB = 0.50
-PEAK_DROP_PROB = 0.10
-PEAK_JITTER_STD = 0.15
-PROTECTED_PEAKS = 5
-E180_WEIGHT = 0.35
-NP_WEIGHT = 3.0
-N_FREE_FACTOR = 2.0
+E180_WEIGHT = 0.25
+NP_WEIGHT = 4.0
+N_FREE_FACTOR = 2.5
 NON_PROTONATED_FACTOR = 1.5
 HEAVY_FACTOR = 1.5
 HEAVY_MASS = 450.0
-WEIGHT_RANGE = (0.35, 6.0)
+WEIGHT_RANGE = (0.25, 10.0)
 NITROGEN = 2
 PROTONATED = 0
 E180 = "enveda-180"
@@ -106,39 +92,43 @@ TIMING_START = 50
 SPEED_STEPS = 100
 READS = "fp-reads.jsonl"
 FLAGS = ("is_np", "n_free", "non_protonated", "heavy", "e180_only")
+SELECTION = ("base", "novel_coconut", "cos")
 READ_ARMS = ("base", "blend", "enc", "mist")
 STATE = "fp_max_state"
-EMA = "fp_max_ema"
-BANK_SKIP_ROW = np.iinfo(np.int64).max
 
 
 class FpMaxCLI(CLISettings):
     model_config = describe(
-        "FP-Max v6 Stage A, fold-0: pure-fingerprint fine-tune of the joint-definitive "
-        "encoder in its native cross_own=False architecture (OwnBitHead hidden dropout "
-        "0.15, decoupled L2-SP 1.0 toward joint.pt multi-dim weights, EMA 0.998, light "
-        "encoder peak augmentation with BANK_SKIP_ROW guard) against a frozen merged-64 "
-        "MIST (--mist standalone checkpoint or joint.pt MIST, eval mode, no_grad), no "
-        "decoder. Loss: 1.0 L_fp(base) + 0.5 L_fp(enc) + 0.15 formula NLL + retrieval; "
-        "kNN dropout 0.25, MIST modality dropout 0.15, MIST fragment drop 0.35 in "
-        "[0.50, 0.85]. Rebalanced draws (e180 0.35, NP 3.0, N-free x2.0, non-MH x1.5, "
-        "heavy x1.5, clamped [0.35, 6.0]) with strict leak-free filtering against "
-        "fold-0 hold-out, bench-main, bench-ead-confirm and bench133. AdamW (encoder "
-        "3e-5, wd 0.0 + L2-SP 1.0, 300-step warmup). Evaluates EMA weights on freshly "
-        "rebuilt strict bank every epoch into fp-reads.jsonl, selecting best.ckpt and "
-        "best_ema.ckpt on 0.50*base.novel_coconut + 0.30*base.bench133 + "
-        "0.20*base.novel_other (patience 3, up to 6 epochs); --cooldown-from best.ckpt "
-        "writes EMA weights into final_cooldown.ckpt"
+        "FP-Max v3 Stage A, fold-0 pilot: pure-fingerprint fine-tune of the "
+        "joint-definitive encoder (formula chain and kNN memory included) against "
+        "frozen merged-64 MIST (eval mode, no_grad), no decoder. A frozen dual-space "
+        "union (encoder logits as they are, MIST logits scaled .642 and shifted -.417, "
+        "mixed with alpha .60 as probabilities and as logits, .75/.25) gives the base "
+        "logits. Loss: base fingerprint loss (cosine + .25 soft Tanimoto + .5 BCE) + "
+        ".5 x the encoder's + .1 formula NLL + the config's retrieval weight. kNN "
+        "dropout .25 per molecule; MIST modality dropout .15; MIST fragment drop on "
+        ".35 of molecules (non-precursor tokens zeroed at a per-molecule rate drawn "
+        "in [.50, .85] on the frozen MIST input so the encoder covers MIST misses). "
+        "Rebalanced fresh per-structure draws (enveda-180 non-NP .25, NP 4, N-free "
+        "x2.5, non-[M+H]+ x1.5, mass > 450 x1.5, clamped to [.25, 10]); training "
+        "structures whose InChIKey block is in the fold-0 hold-out, bench-main, "
+        "bench-ead-confirm or the 133 cohort (their metric key or raw-key blocks) are "
+        "dropped. AdamW (encoder 3e-5, decay 1e-4), bf16, clip 2, 300 warm-up steps, "
+        "then a constant rate for up to 8 epochs. The kNN memory is rebuilt at the "
+        "start of every epoch from a bank without the fold-0 hold-out and banned-block "
+        "structures; eval_fp_max.py's read (base, blend, enc, mist) runs on it at the "
+        "start and at every epoch end (fp-reads.jsonl): a new best base novel COCONUT "
+        "cosine (the start read seeds it) saves a full resumable checkpoints/best.ckpt, "
+        "and two reads without one stop the run. --cooldown-from branches a 0.5-epoch "
+        "linear decay to zero from best.ckpt (sampler seed + 1000, no reads) into "
+        "checkpoints/final_cooldown.ckpt. Writes data.json, speed.txt, timing.json, "
+        "metrics/, checkpoints/"
     )
 
     joint: Path = Field(
         default=JOINT, description="export_joint.py folder to start from"
     )
     annotations: Path = Field(description="Folder of build_joint_annotations.py")
-    mist: Path | None = Field(
-        default=None,
-        description="Standalone Mist.load checkpoint to replace joint.fingerprint",
-    )
     output: Path = Field(description="Run directory to write")
     steps: int | None = Field(
         default=None, description="Stop after this many steps (profiling)"
@@ -148,33 +138,59 @@ class FpMaxCLI(CLISettings):
     )
     resume: Path | None = Field(
         default=None,
-        description="Full checkpoint (last.ckpt or step-*.ckpt) to continue from",
+        description="Full checkpoint of this run to continue from at its saved step",
     )
     cooldown_from: Path | None = Field(
         default=None, description="best.ckpt to branch the linear cooldown from"
     )
-    workers: int = Field(default=4, description="Loader workers")
+    workers: int = Field(default=8, description="Loader workers")
     seed: int = Field(default=20261209, description="Seed")
     threads: int = Field(default=LOADER_THREADS, description="Torch CPU threads")
+    fold: int = Field(
+        default=0, ge=0, description="Validation fold held out (0..fold_count-1)"
+    )
 
     def cli_cmd(self) -> None:
         run(self)
 
 
+def fold_training_rows(
+    config: ExperimentConfig, annotations: Path, fold: int
+) -> pl.DataFrame:
+    require_inputs(
+        annotations, config.spectra_dir, config.roles_dir, config.multiplex_dir
+    )
+    train, _, _ = role_rows(config, fold=fold)
+    side = multiplex_rows(config, certain_only=True, fold=fold)
+    train = pl.concat(
+        [
+            train.select(side.drop("certain").columns).with_columns(
+                certain=pl.lit(True)
+            ),
+            side,
+        ],
+        how="vertical_relaxed",
+    )
+    joint = pl.read_parquet(annotations / "rows.parquet", columns=["position", "row"])
+    return train.join(joint.rename({"position": "joint_position"}), on="row").sort(
+        "row"
+    )
+
+
 def leak_free(
-    rows: pl.DataFrame, config: ExperimentConfig, banned: set[str]
+    rows: pl.DataFrame, config: ExperimentConfig, banned: set[str], fold: int
 ) -> tuple[pl.DataFrame, dict]:
     listed = pl.Series(sorted(banned)).implode()
-    roles = fold_roles(config).select("metric_key", "raw_keys")
+    roles_all = fold_role_table(config, fold)
+    roles = roles_all.select("metric_key", "raw_keys")
     blocks = pl.concat_list(pl.col("metric_key").str.slice(0, 14), "raw_keys")
     tainted = roles.filter(
         blocks.list.eval(pl.element().is_in(listed)).list.any().fill_null(False)
     )["metric_key"].unique()
-    if rows["metric_key"].null_count():
-        raise ValueError(f"null metric_key on {rows['metric_key'].null_count()} rows")
-    hit = pl.col("metric_key").str.slice(0, 14).is_in(listed) | pl.col(
-        "metric_key"
-    ).is_in(tainted.implode())
+    hit = (
+        pl.col("metric_key").str.slice(0, 14).is_in(listed)
+        | pl.col("metric_key").is_in(tainted.implode())
+    ).fill_null(False)
     dropped = rows.filter(hit)
     kept = rows.filter(~hit)
     kept_blocks = pl.concat(
@@ -185,12 +201,19 @@ def leak_free(
             kept["metric_key"].drop_nulls().str.slice(0, 14).unique(),
         ]
     )
+    fold_held_blocks = set(
+        fold_blocks(roles_all.filter(pl.col("role") == HOLD_OUT_ROLE)).to_list()
+    )
+    fold_overlap = int(kept_blocks.is_in(fold_held_blocks).sum())
+    if fold_overlap:
+        raise ValueError(f"leaked {fold_overlap} fold-{fold} hold-out blocks")
     return kept, {
         "dropped_spectra": dropped.height,
         "dropped_structures": int(dropped["structure"].n_unique()),
         "kept_spectra": kept.height,
         "kept_structures": int(kept["structure"].n_unique()),
         "null_key_spectra": rows["metric_key"].null_count(),
+        "fold_holdout_overlap": fold_overlap,
         "remaining_overlap": int(kept_blocks.is_in(banned).sum()),
     }
 
@@ -228,27 +251,6 @@ def structure_weights(table: pl.DataFrame) -> np.ndarray:
     return np.clip(base * factors, *WEIGHT_RANGE)
 
 
-def augment_peaks(
-    mzs: torch.Tensor, intensities: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
-    n, width = mzs.shape
-    aug = np.random.random(n) < PEAK_AUG_PROB
-    if not aug.any():
-        return mzs, intensities, aug
-    mzs_np = mzs.numpy().copy()
-    int_np = intensities.numpy().copy()
-    valid = (mzs_np > 0) & aug[:, None]
-    jitter = np.exp(np.random.normal(0.0, PEAK_JITTER_STD, size=(n, width))).astype(
-        np.float32
-    )
-    int_np = np.where(valid, int_np * jitter, int_np)
-    droppable = valid & (np.arange(width)[None, :] >= PROTECTED_PEAKS)
-    dropped = droppable & (np.random.random((n, width)) < PEAK_DROP_PROB)
-    mzs_np = np.where(dropped, np.float32(0.0), mzs_np)
-    int_np = np.where(dropped, np.float32(0.0), int_np)
-    return torch.from_numpy(mzs_np), torch.from_numpy(int_np), aug
-
-
 class FpMaxDataset(JointDataset):
     def __init__(self, rows: pl.DataFrame, config: ExperimentConfig, annotations: Path):
         super().__init__(rows, config, annotations, SPECTRA_PER_MOLECULE, False, 64)
@@ -260,25 +262,6 @@ class FpMaxDataset(JointDataset):
 
     def sample_weights(self) -> np.ndarray:
         return self.weights
-
-    def collate(self, items: list[dict]) -> dict:
-        batch = super().collate(items)
-        spectra = np.concatenate([item["spectra"] for item in items])
-        batch["mzs"], batch["intensities"], aug = augment_peaks(
-            batch["mzs"], batch["intensities"]
-        )
-        if aug.any():
-            batch["peak_tokens"] = peak_tokens(
-                batch["mzs"], self.arrays.precursors[spectra]
-            )
-            filtered_counts = (batch["mzs"] > 0).sum(dim=1).numpy()
-            batch |= token_layout(
-                filtered_counts, batch["spectrum_molecule"].numpy(), len(items)
-            )
-            rows_arr = batch["spectrum_rows"].numpy().copy()
-            rows_arr[aug] = BANK_SKIP_ROW
-            batch["spectrum_rows"] = torch.from_numpy(rows_arr)
-        return batch
 
 
 def drawn_shares(dataset: FpMaxDataset, sampler) -> dict:
@@ -296,56 +279,6 @@ def drawn_shares(dataset: FpMaxDataset, sampler) -> dict:
     }
 
 
-def load_base_joint(
-    joint_dir: Path, config: ExperimentConfig, mist_path: Path | None
-) -> tuple[JointModel, dict]:
-    path = joint_dir / CHECKPOINT
-    saved = torch.load(path, map_location="cpu", weights_only=False)
-    mist = (
-        Mist.load(mist_path, torch.device("cpu"))
-        if mist_path is not None
-        else Mist(**saved["fingerprint_settings"])
-    )
-    joint = JointModel(MoleculeModel(config), mist, False, False)
-    joint.model.denoiser = None
-    joint.model.diffusion = None
-    state = {
-        name.removeprefix("joint."): value
-        for name, value in saved["state_dict"].items()
-        if not name.removeprefix("joint.").startswith(DECODER_PARTS)
-        and (
-            mist_path is None
-            or not name.removeprefix("joint.").startswith("fingerprint.")
-        )
-    }
-    loaded = joint.load_state_dict(state, strict=False)
-    missing = [
-        name
-        for name in loaded.missing_keys
-        if not name.endswith(REBUILT_BUFFERS)
-        and (mist_path is None or not name.startswith("fingerprint."))
-    ]
-    if missing or loaded.unexpected_keys:
-        raise ValueError(f"weights differ: {missing[:5]} {loaded.unexpected_keys[:5]}")
-    joint.model.encoder.memory.load_structures(config.structures_dir)
-    joint.fingerprint.require_annotation_rule()
-    if (
-        not joint.fingerprint.settings.get("merged")
-        or joint.fingerprint.settings.get("merged_fragments") != 64
-    ):
-        raise ValueError(
-            f"train_fp_max.py requires merged-64 MIST, got {joint.fingerprint.settings}"
-        )
-    joint.fingerprint.requires_grad_(False)
-    joint.fingerprint.eval()
-    joint.model.encoder.predictor.own.hidden_dropout = HIDDEN_DROPOUT
-    report = {
-        "loaded": len(state),
-        "unmatched": len(missing) + len(loaded.unexpected_keys),
-    }
-    return joint, report
-
-
 class FpMaxModule(ClippedModule):
     def __init__(
         self, cli: FpMaxCLI, config: ExperimentConfig, steps: int, per_epoch: int
@@ -355,20 +288,24 @@ class FpMaxModule(ClippedModule):
         self.config = config
         self.steps = steps
         self.per_epoch = per_epoch
-        self.joint, self.load_report = load_base_joint(cli.joint, config, cli.mist)
-        self.anchor = {
-            name: param.detach().float().clone()
-            for name, param in self.joint.model.named_parameters()
-            if param.requires_grad
-            and param.ndim >= 2
-            and not name.startswith(
-                ("encoder.predictor.embedding.", "encoder.predictor.strength.")
-            )
-        }
-        self.ema = {
-            name: param.detach().float().clone()
-            for name, param in self.joint.model.named_parameters()
-            if param.requires_grad
+        path = cli.joint / CHECKPOINT
+        saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        names = [name.removeprefix("joint.") for name in saved["state_dict"]]
+        del saved
+        self.joint = JointModel.load(path, config, False)
+        self.joint.model.denoiser = None
+        self.joint.model.diffusion = None
+        self.joint.fingerprint.require_annotation_rule()
+        self.joint.fingerprint.requires_grad_(False)
+        self.joint.fingerprint.eval()
+        kept = set(self.joint.state_dict())
+        self.load_report = {
+            "loaded": sum(name in kept for name in names),
+            "skipped": sum(name.startswith(DECODER_PARTS) for name in names),
+            "unmatched": sum(
+                name not in kept and not name.startswith(DECODER_PARTS)
+                for name in names
+            ),
         }
         self.suites = None
         self.bank = None
@@ -390,54 +327,8 @@ class FpMaxModule(ClippedModule):
         self.joint.fingerprint.eval()
         return self
 
-    def sync_reads(self) -> None:
-        if self.cli.resume is None or self.cooling:
-            return
-        reads_path = self.cli.output / READS
-        if not reads_path.exists():
-            return
-        records = [
-            json.loads(line)
-            for line in reads_path.read_text().splitlines()
-            if line.strip()
-        ]
-        past = [r for r in records if r["step"] <= self.global_step]
-        if not past:
-            return
-        last = past[-1]
-        if self.read_at is None or last["step"] > self.read_at:
-            self.best = max(self.best, float(last["best"]))
-            self.stale = int(last["stale"])
-            self.read_at = int(last["step"])
-
-    @torch.no_grad()
-    def update_ema(self) -> None:
-        step = self.global_step + (self.branch_step or 0)
-        decay = min(EMA_DECAY, (1.0 + step) / (10.0 + step))
-        for name, param in self.joint.model.named_parameters():
-            if name in self.ema:
-                target = self.ema[name]
-                if target.device != param.device:
-                    target = self.ema[name] = target.to(param.device)
-                target.mul_(decay).add_(param.detach().float(), alpha=1.0 - decay)
-
-    @torch.no_grad()
-    def swap_ema(self) -> dict:
-        backup = {}
-        for name, param in self.joint.model.named_parameters():
-            if name in self.ema:
-                backup[name] = param.detach().clone()
-                param.copy_(self.ema[name].to(device=param.device, dtype=param.dtype))
-        return backup
-
-    @torch.no_grad()
-    def restore_raw(self, backup: dict) -> None:
-        for name, param in self.joint.model.named_parameters():
-            if name in backup:
-                param.copy_(backup[name])
-
     def on_fit_start(self) -> None:
-        _, val_rows, _ = role_rows(self.config)
+        _, val_rows, _ = role_rows(self.config, fold=self.cli.fold)
         memory = self.joint.model.encoder.memory
         memory.reset()
         memory.load_side(
@@ -451,7 +342,6 @@ class FpMaxModule(ClippedModule):
         self.compiled_losses = torch.compile(self.losses, dynamic=True)
 
     def on_train_start(self) -> None:
-        self.sync_reads()
         self.fingerprint_read()
         self.refreshed_bank()
 
@@ -563,31 +453,6 @@ class FpMaxModule(ClippedModule):
             )
         return total
 
-    @torch.no_grad()
-    def apply_l2_sp(self) -> None:
-        lr = self.trainer.optimizers[0].param_groups[0]["lr"]
-        for name, param in self.joint.model.named_parameters():
-            if name in self.anchor:
-                anchor = self.anchor[name]
-                if anchor.device != param.device:
-                    anchor = self.anchor[name] = anchor.to(param.device)
-                param.add_(anchor.to(dtype=param.dtype) - param, alpha=lr * L2_SP)
-
-    @torch.no_grad()
-    def anchor_rms(self) -> float:
-        sq, n = 0.0, 0
-        for name, param in self.joint.model.named_parameters():
-            if name in self.anchor:
-                anchor = self.anchor[name].to(device=param.device, dtype=torch.float32)
-                sq += float((param.detach().float() - anchor).pow(2).sum())
-                n += param.numel()
-        return round(math.sqrt(sq / max(n, 1)), 5)
-
-    def optimizer_step(self, *args, **kwargs) -> None:
-        super().optimizer_step(*args, **kwargs)
-        self.apply_l2_sp()
-        self.update_ema()
-
     def configure_gradient_clipping(
         self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None
     ) -> None:
@@ -599,34 +464,17 @@ class FpMaxModule(ClippedModule):
     def fingerprint_read(self) -> None:
         if not self.cli.epoch_reads or self.cooling or self.read_at == self.global_step:
             return
+        self.refreshed_bank()
         started = time.perf_counter()
-        backup = self.swap_ema()
-        try:
-            drift = self.anchor_rms()
-            refresh_memory(self.joint.model.encoder, self.bank)
-            report, _, _, masked = self.suites.measure(
-                self.joint, self.device, READ_ARMS
-            )
-            fusion = self.joint.model.encoder.predictor.fusion
-            fusion_params = {
-                "raw_knn": round(float(fusion.raw_knn.detach()), 4),
-                "raw_smooth": round(float(fusion.raw_smooth.detach()), 4),
-            }
-        finally:
-            self.restore_raw(backup)
-        self.refreshed_at = 0 if self.global_step == 0 else None
+        report, _, _, masked = self.suites.measure(self.joint, self.device, READ_ARMS)
         seconds = time.perf_counter() - started
         self.read_seconds += seconds
         self.paused += seconds
         self.speed_mark = None
-        b = report["base"]
-        score = (
-            0.50 * b["novel_coconut"]["cos"]
-            + 0.30 * b["bench133"]["cos"]
-            + 0.20 * b["novel_other"]["cos"]
-        )
-        improved = score > self.best
-        self.best = max(self.best, score)
+        arm, suite, metric = SELECTION
+        value = report[arm][suite][metric]
+        improved = value > self.best
+        self.best = max(self.best, value)
         self.stale = 0 if improved else self.stale + 1
         self.read_at = self.global_step
         record = {
@@ -634,11 +482,8 @@ class FpMaxModule(ClippedModule):
             "epoch": self.global_step / self.per_epoch,
             "seconds": round(seconds, 1),
             "bank_spectra_masked": masked,
-            "score": round(score, 5),
-            "best": round(self.best, 5),
+            "best": self.best,
             "stale": self.stale,
-            "anchor_rms": drift,
-            "fusion": fusion_params,
             "arms": report,
         }
         with (self.cli.output / READS).open("a") as stream:
@@ -650,30 +495,10 @@ class FpMaxModule(ClippedModule):
                     + json.dumps(report[name][part]),
                     flush=True,
                 )
-        print(
-            json.dumps(
-                {
-                    "step": self.global_step,
-                    "score": round(score, 5),
-                    "anchor_rms": drift,
-                    "fusion": fusion_params,
-                }
-            ),
-            flush=True,
-        )
         if improved:
             self.trainer.save_checkpoint(self.cli.output / "checkpoints" / "best.ckpt")
-            backup_save = self.swap_ema()
-            try:
-                self.trainer.save_checkpoint(
-                    self.cli.output / "checkpoints" / "best_ema.ckpt",
-                    weights_only=True,
-                )
-            finally:
-                self.restore_raw(backup_save)
             print(
-                json.dumps({"best_step": self.global_step, "score": round(score, 5)}),
-                flush=True,
+                json.dumps({"best_step": self.global_step, metric: value}), flush=True
             )
         elif self.stale >= PATIENCE:
             self.trainer.should_stop = True
@@ -715,31 +540,15 @@ class FpMaxModule(ClippedModule):
             "stale": self.stale,
             "read_at": self.read_at,
         }
-        checkpoint[EMA] = {name: val.cpu() for name, val in self.ema.items()}
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        if (
-            "fingerprint_settings" in checkpoint
-            and checkpoint["fingerprint_settings"] != self.joint.fingerprint.settings
-        ):
-            raise ValueError("checkpoint fingerprint_settings differ from loaded MIST")
-        if self.cli.mist is not None:
-            for name in list(checkpoint["state_dict"]):
-                if name.startswith("joint.fingerprint."):
-                    del checkpoint["state_dict"][name]
-            for name, value in self.state_dict().items():
-                if name.startswith("joint.fingerprint."):
-                    checkpoint["state_dict"][name] = value
-        if not self.cooling and STATE in checkpoint:
+        if not self.cooling:
             state = checkpoint[STATE]
             self.best, self.stale, self.read_at = (
                 state["best"],
                 state["stale"],
                 state["read_at"],
             )
-        if EMA not in checkpoint:
-            raise ValueError("checkpoint missing EMA state")
-        self.ema = {name: val.float().clone() for name, val in checkpoint[EMA].items()}
         checkpoint["state_dict"] |= {
             name: value
             for name, value in self.state_dict().items()
@@ -768,12 +577,11 @@ def run(cli: FpMaxCLI) -> None:
     configure_process(cli.threads)
     L.seed_everything(cli.seed, workers=True)
     config = checkpoint_config(cli.joint / CHECKPOINT)
-    if config.validation.fold != 0:
+    if config.validation.fold != cli.fold:
         raise ValueError(
-            f"train_fp_max.py requires fold 0, got {config.validation.fold}"
+            f"{cli.joint} was trained for fold {config.validation.fold}, not {cli.fold}"
         )
-    if config.model.cross_own:
-        raise ValueError("train_fp_max.py requires native cross_own=False checkpoint")
+    validate_manifest_fold(cli.annotations, cli.fold)
     config = config.model_copy(
         update={
             "trainer": config.trainer.model_copy(update={"num_workers": cli.workers})
@@ -786,9 +594,12 @@ def run(cli: FpMaxCLI) -> None:
     cooling = cli.cooldown_from is not None
     if cooling and cli.resume is not None:
         raise ValueError("--cooldown-from does not mix with --resume")
-    suites = FpSuites(config)
+    suites = FpSuites(config, fold=cli.fold)
     rows, leaks = leak_free(
-        training_rows(config, cli.annotations), config, suites.banned
+        fold_training_rows(config, cli.annotations, cli.fold),
+        config,
+        suites.banned,
+        cli.fold,
     )
     dataset = FpMaxDataset(rows, config, cli.annotations)
     loader = data_loader(dataset, config, training=True)
@@ -801,6 +612,7 @@ def run(cli: FpMaxCLI) -> None:
     steps = min(cli.steps or planned, planned)
     shares = drawn_shares(dataset, loader.batch_sampler)
     stats = {
+        "fold": cli.fold,
         "leak_check": leaks
         | {
             "banned_blocks": len(suites.banned),
@@ -813,8 +625,6 @@ def run(cli: FpMaxCLI) -> None:
         "settings": cli.model_dump(mode="json"),
     }
     module = FpMaxModule(cli, config, steps, per_epoch)
-    if getattr(module.joint.model, "formula_chain", None) is None:
-        raise ValueError("train_fp_max.py requires a FormulaChain encoder")
     module.suites = suites
     stats["load_report"] = module.load_report
     if module.load_report["unmatched"] or stats["leak_check"]["remaining_overlap"]:
@@ -829,8 +639,6 @@ def run(cli: FpMaxCLI) -> None:
             "step": module.branch_step,
         }
     if cli.resume is not None:
-        if cli.resume.name == "best.ckpt":
-            raise ValueError("resume from last.ckpt or step-*.ckpt, not best.ckpt")
         saved = torch.load(
             cli.resume, map_location="cpu", weights_only=False, mmap=True
         )
@@ -876,21 +684,13 @@ def run(cli: FpMaxCLI) -> None:
     )
     trainer.fit(module, loader, ckpt_path=cli.resume)
     if cli.steps is not None:
-        backup = module.swap_ema()
-        try:
-            trainer.save_checkpoint(
-                cli.output / "checkpoints" / f"step-{steps}-ema.ckpt", weights_only=True
-            )
-        finally:
-            module.restore_raw(backup)
+        trainer.save_checkpoint(
+            cli.output / "checkpoints" / f"step-{steps}.ckpt", weights_only=True
+        )
     if cooling:
-        backup = module.swap_ema()
-        try:
-            trainer.save_checkpoint(
-                cli.output / "checkpoints" / "final_cooldown.ckpt", weights_only=True
-            )
-        finally:
-            module.restore_raw(backup)
+        trainer.save_checkpoint(
+            cli.output / "checkpoints" / "final_cooldown.ckpt", weights_only=True
+        )
 
 
 if __name__ == "__main__":

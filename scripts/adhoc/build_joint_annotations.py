@@ -44,8 +44,11 @@ from enveda_casmi.provenance import (
 )
 from enveda_casmi.training.lightning import multiplex_rows, role_rows, spare_row
 from enveda_casmi.training.pretraining import DECODER_PREFIXES
+from enveda_casmi.training.splits import HOLD_OUT_ROLE, fold_blocks, fold_role_table
 
 sys.path.insert(0, str(Path(__file__).parent))
+from eval_fp_max import rebase_config_paths
+from finetune_mist import validate_manifest_fold
 
 KIND = "joint-annotations"
 WIDTH = len(FORMULA_ELEMENTS)
@@ -89,6 +92,9 @@ class JointAnnotationCLI(CLISettings):
     shortlist: Path | None = Field(
         default=None, description="Earlier build whose candidates and row list to reuse"
     )
+    fold: int = Field(
+        default=0, ge=0, description="Validation fold held out (0..fold_count-1)"
+    )
 
     def cli_cmd(self) -> None:
         run(self)
@@ -97,7 +103,9 @@ class JointAnnotationCLI(CLISettings):
 def encoder_config(path: Path) -> tuple[ExperimentConfig, dict]:
     source = path / JOINT_CHECKPOINT if path.is_dir() else path
     checkpoint = torch.load(source, map_location="cpu", weights_only=False, mmap=True)
-    resolved = strip_removed_config(checkpoint["hyper_parameters"]["config"])
+    resolved = rebase_config_paths(
+        strip_removed_config(checkpoint["hyper_parameters"]["config"])
+    )
     resolved["trainer"] = resolved["trainer"] | {"num_workers": 0}
     state = {
         name.removeprefix(JOINT_PREFIX): value
@@ -117,10 +125,14 @@ def exported_memory(model: MoleculeModel, folder: Path) -> None:
 
 
 def joint_rows(
-    config: ExperimentConfig, annotations: Path, limit: int | None, seed: int
+    config: ExperimentConfig,
+    annotations: Path,
+    limit: int | None,
+    seed: int,
+    fold: int,
 ) -> pl.DataFrame:
-    train, _, _ = role_rows(config)
-    side = multiplex_rows(config, certain_only=True)
+    train, _, _ = role_rows(config, fold=fold)
+    side = multiplex_rows(config, certain_only=True, fold=fold)
     train = pl.concat(
         [
             train.select(side.drop("certain").columns).with_columns(
@@ -203,7 +215,8 @@ def shortlist(cli, config, state, rows) -> tuple[np.ndarray, np.ndarray, np.ndar
         raise ValueError(f"weights differ: {missing[:5]} {loaded.unexpected_keys[:5]}")
     model.encoder.memory.load_structures(config.structures_dir)
     model.encoder.memory.load_side(
-        config.multiplex_dir / SIDE_STRUCTURES, spare_row(role_rows(config)[1])
+        config.multiplex_dir / SIDE_STRUCTURES,
+        spare_row(role_rows(config, fold=cli.fold)[1]),
     )
     if cli.encoder.is_dir():
         exported_memory(model, cli.encoder)
@@ -306,6 +319,11 @@ def annotate_chunk(task: tuple) -> int:
 def run(cli: JointAnnotationCLI) -> None:
     started = time.time()
     config, state = encoder_config(cli.encoder)
+    if config.validation.fold != cli.fold:
+        raise ValueError(
+            f"{cli.encoder} was trained for fold {config.validation.fold}, not {cli.fold}"
+        )
+    validate_manifest_fold(cli.annotations, cli.fold)
     require_inputs(
         cli.annotations, config.spectra_dir, config.roles_dir, config.multiplex_dir
     )
@@ -315,7 +333,15 @@ def run(cli: JointAnnotationCLI) -> None:
         )
     cli.output.mkdir(parents=True, exist_ok=False)
     if cli.shortlist is None:
-        rows = joint_rows(config, cli.annotations, cli.limit, cli.seed)
+        rows = joint_rows(config, cli.annotations, cli.limit, cli.seed, cli.fold)
+        held_blocks = fold_blocks(
+            fold_role_table(config, cli.fold).filter(pl.col("role") == HOLD_OUT_ROLE)
+        ).implode()
+        leaked = rows.filter(
+            pl.col("metric_key").str.slice(0, 14).is_in(held_blocks)
+        ).height
+        if leaked:
+            raise ValueError(f"leaked {leaked} rows overlapping fold {cli.fold} hold-out")
         rows.select(
             "position",
             "row",
