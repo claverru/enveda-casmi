@@ -148,7 +148,18 @@ def build_holdout_spectra_set(
         chosen_spec.group_by("structure")
         .agg(
             pl.col("local_pos").head(MAX_SPECTRA),
-            pl.col("neutral_mass").median(),
+            pl.col("neutral_mass")
+            .filter(pl.col("neutral_mass").is_finite() & (pl.col("neutral_mass") > 0))
+            .median()
+            .fill_null(
+                pl.col("precursor_mz")
+                .cast(pl.Float64)
+                .filter(
+                    pl.col("precursor_mz").is_finite() & (pl.col("precursor_mz") > 0)
+                )
+                .median()
+            )
+            .alias("neutral_mass"),
         )
         .sort("structure")
     )
@@ -188,7 +199,10 @@ def build_holdout_spectra_set(
     spectra_set.arrays = arrays
     spectra_set.mids = [f"oof::fold{config.validation.fold}::{s}" for s in with_spec_structs]
     spectra_set.positions = positions
-    spectra_set.masses = places_df["neutral_mass"].to_numpy().astype(np.float64)
+    masses = places_df["neutral_mass"].to_numpy().astype(np.float64)
+    if not (np.isfinite(masses).all() and (masses > 0).all()):
+        raise ValueError("non-finite or non-positive neutral_mass in hold-out spectra")
+    spectra_set.masses = masses
     spectra_set.grouped = group_spectra(arrays, positions)
     spectra_set.masked_structures = masked_structures
     return spectra_set, with_spec_rows
@@ -354,6 +368,16 @@ def run(cli: OofDumpCLI) -> None:
     metric_key_arr = held_roles["metric_key"].to_numpy()
     novel_arr = held_roles["novel"].fill_null(False).to_numpy().astype(bool)
     coconut_arr = held_roles["coconut"].fill_null(False).to_numpy().astype(bool)
+
+    for name, arr in (
+        ("encoder_logits", encoder_logits),
+        ("static_logits", static_logits),
+        ("oof_refiner_logits", oof_refiner_logits),
+        ("mist_probs", mist_probs),
+        ("formula_logits", formula_logits),
+    ):
+        if not np.isfinite(arr).all():
+            raise ValueError(f"non-finite values in {name}")
 
     cli.output.mkdir(parents=True, exist_ok=True)
     npz_path = cli.output / "oof_full.npz"
