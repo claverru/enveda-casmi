@@ -6,6 +6,12 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import torch
+from enveda_casmi.modular.fp_union import (
+    ADDUCT_SHARES,
+    BitRefiner,
+    ContextGate,
+    fingerprint_terms,
+)
 from pydantic import Field
 from pydantic_settings import CliApp
 from tqdm import tqdm
@@ -15,14 +21,8 @@ from enveda_casmi.data.dataset import FINGERPRINTS, FORMULAS
 from enveda_casmi.data.spectra import PEAK_COLUMNS
 from enveda_casmi.mist.model import Mist
 from enveda_casmi.modular.bundles import bank_memory
-from enveda_casmi.modular.fp_union import (
-    ADDUCT_SHARES,
-    BitRefiner,
-    ContextGate,
-    fingerprint_terms,
-)
 from enveda_casmi.modular.joint import JointModel
-from enveda_casmi.training.splits import LABELLED_SOURCE, fold_blocks, fold_roles
+from enveda_casmi.training.splits import LABELLED_SOURCE, fold_blocks, fold_role_table
 
 sys.path.insert(0, str(Path(__file__).parent))
 from eval_fp_max import (
@@ -32,7 +32,7 @@ from eval_fp_max import (
     bench_blocks,
     checkpoint_config,
 )
-from train_fp_max import leak_free, training_rows
+from train_fp_max import fold_training_rows, leak_free
 
 SHARES = Path("outputs/experiments/mist/bit-radii/shares.npy")
 VALIDATION_SHARE = 0.10
@@ -87,21 +87,30 @@ class StageB(CLISettings):
     limit: int | None = Field(
         default=None, description="Use this many Stage-B molecules (smoke)"
     )
+    fold: int = Field(
+        default=0, ge=0, description="Validation fold held out (0..fold_count-1)"
+    )
 
     def cli_cmd(self) -> None:
         run(self)
 
 
+def holdout_dir(fold: int) -> Path:
+    if fold == 0:
+        return HOLDOUT
+    return Path(f"outputs/experiments/one-model-ranker/fold{fold}-definitive/holdout")
+
+
 def stage_b_molecules(
-    config, suites: FpSuites, annotations: Path, limit: int | None
+    config, suites: FpSuites, annotations: Path, limit: int | None, fold: int = 0
 ) -> tuple[pl.DataFrame, dict]:
-    molecules = pl.read_parquet(HOLDOUT / "molecules.parquet").filter(
+    molecules = pl.read_parquet(holdout_dir(fold) / "molecules.parquet").filter(
         pl.col("novel") & ~pl.col("massspecgym_train")
     )
     picked = molecules.sort(
         ["structure", "spectra", "molecule_id"], descending=[False, True, False]
     ).unique("structure", keep="first", maintain_order=True)
-    roles = fold_roles(config).filter(pl.col("source") == LABELLED_SOURCE)
+    roles = fold_role_table(config, fold).filter(pl.col("source") == LABELLED_SOURCE)
     suite_structures = pl.DataFrame({"structure": suites.structures}).cast(
         {"structure": roles["structure"].dtype}
     )
@@ -130,7 +139,9 @@ def stage_b_molecules(
     kept_blocks = set(
         kept.select(pl.col("blocks").explode().drop_nulls())["blocks"].to_list()
     )
-    rows, _ = leak_free(training_rows(config, annotations), config, suites.banned)
+    rows, _ = leak_free(
+        fold_training_rows(config, annotations, fold), config, suites.banned, fold
+    )
     trained = set(
         fold_blocks(
             roles.join(rows.select("metric_key").unique(), on="metric_key")
@@ -155,10 +166,12 @@ def stage_b_molecules(
     return kept.with_columns(validation=pl.Series(validation)), stats
 
 
-def stage_b_set(config, suites: FpSuites, kept: pl.DataFrame) -> SpectraSet:
+def stage_b_set(
+    config, suites: FpSuites, kept: pl.DataFrame, fold: int = 0
+) -> SpectraSet:
     mids = ("stage_b::" + kept["molecule_id"].cast(pl.String)).to_list()
     spectra = (
-        pl.scan_parquet(HOLDOUT / "test.parquet")
+        pl.scan_parquet(holdout_dir(fold) / "test.parquet")
         .select("molecule_id", *PEAK_COLUMNS)
         .with_columns(pl.col("molecule_id").cast(pl.String))
         .join(
@@ -294,11 +307,13 @@ def run(cli: StageB) -> None:
     if cli.mist is not None:
         joint.fingerprint = Mist.load(cli.mist, device)
     joint.to(device).eval()
-    suites = FpSuites(config)
-    kept, stats = stage_b_molecules(config, suites, cli.annotations, cli.limit)
+    suites = FpSuites(config, fold=cli.fold)
+    kept, stats = stage_b_molecules(
+        config, suites, cli.annotations, cli.limit, fold=cli.fold
+    )
     print(json.dumps(stats), flush=True)
     bank_memory(joint, config, device, suites.excluded)
-    molecules = stage_b_set(config, suites, kept)
+    molecules = stage_b_set(config, suites, kept, fold=cli.fold)
     encoding = time.perf_counter()
     encoded, masked = molecules.masked_encoded(joint, device)
     encode_seconds = time.perf_counter() - encoding

@@ -49,6 +49,19 @@ class ExportRetrievalCLI(CLISettings):
             self.encoder, map_location="cpu", weights_only=False, mmap=True
         )
         resolved = strip_removed_config(saved["hyper_parameters"]["config"])
+        paths = resolved.get("paths", {})
+        if (
+            paths.get("data_root")
+            and not Path(paths["data_root"]).exists()
+            and Path("data").exists()
+        ):
+            paths["data_root"] = str(Path("data").resolve())
+        if (
+            paths.get("output_root")
+            and not Path(paths["output_root"]).exists()
+            and Path("outputs").exists()
+        ):
+            paths["output_root"] = str((Path("outputs") / "training").resolve())
         prefix = (
             "joint.model."
             if any(name.startswith("joint.model.") for name in saved["state_dict"])

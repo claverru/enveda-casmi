@@ -8,13 +8,6 @@ import numpy as np
 import polars as pl
 import torch
 import torch.nn.functional as F
-from pydantic import Field
-from pydantic_settings import CliApp
-from tqdm import tqdm
-
-from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.mist.model import Mist
-from enveda_casmi.modular.bundles import bank_memory
 from enveda_casmi.modular.fp_union import (
     ADDUCT_SHARES,
     BitRefiner,
@@ -22,6 +15,13 @@ from enveda_casmi.modular.fp_union import (
     base_logits,
     clipped_logit,
 )
+from pydantic import Field
+from pydantic_settings import CliApp
+from tqdm import tqdm
+
+from enveda_casmi.cli import CLISettings, describe
+from enveda_casmi.mist.model import Mist
+from enveda_casmi.modular.bundles import bank_memory
 from enveda_casmi.modular.joint import JointModel
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -32,6 +32,7 @@ from eval_fp_max import (
     checkpoint_config,
     static_arm,
 )
+from finetune_mist import validate_manifest_fold
 from train_fp_max_stage_b import (
     CACHE,
     REFINER_BATCH,
@@ -79,6 +80,9 @@ class OofRefinerCLI(CLISettings):
     )
     output: Path = Field(description="Folder to write")
     limit: int | None = Field(default=None, description="Smoke molecule limit")
+    fold: int = Field(
+        default=0, ge=0, description="Validation fold held out (0..fold_count-1)"
+    )
 
     def cli_cmd(self) -> None:
         run(self)
@@ -337,14 +341,21 @@ def run(cli: OofRefinerCLI) -> None:
     device = torch.device("cuda")
     torch.manual_seed(SEED)
     config = checkpoint_config(cli.checkpoint)
+    if config.validation.fold != cli.fold:
+        raise ValueError(
+            f"{cli.checkpoint} was trained for fold {config.validation.fold}, not {cli.fold}"
+        )
+    validate_manifest_fold(cli.annotations, cli.fold)
     joint = JointModel.load(cli.checkpoint, config, False)
     joint.model.denoiser = None
     joint.model.diffusion = None
     if cli.mist is not None:
         joint.fingerprint = Mist.load(cli.mist, device)
     joint.to(device).eval()
-    suites = FpSuites(config)
-    kept, stats = stage_b_molecules(config, suites, cli.annotations, cli.limit)
+    suites = FpSuites(config, fold=cli.fold)
+    kept, stats = stage_b_molecules(
+        config, suites, cli.annotations, cli.limit, fold=cli.fold
+    )
     folds_np = block_folds(kept)
     non_enamine_np = ~kept["enamine"].to_numpy()
     stats["non_enamine_rows"] = int(non_enamine_np.sum())
@@ -352,7 +363,7 @@ def run(cli: OofRefinerCLI) -> None:
     print(json.dumps(stats), flush=True)
     bank_memory(joint, config, device, suites.excluded)
     suite_encoded, suite_masked = suites.masked_encoded(joint, device)
-    molecules = stage_b_set(config, suites, kept)
+    molecules = stage_b_set(config, suites, kept, fold=cli.fold)
     encoding = time.perf_counter()
     encoded, masked = molecules.masked_encoded(joint, device)
     encode_seconds = time.perf_counter() - encoding
@@ -446,6 +457,7 @@ def run(cli: OofRefinerCLI) -> None:
     )
     torch.save(
         {
+            "fold": cli.fold,
             "folds": FOLDS,
             "gates": [g.state_dict() for g in gates],
             "refiners": [r.state_dict() for r in refiners],
@@ -494,6 +506,7 @@ def run(cli: OofRefinerCLI) -> None:
     }
     (eval_dir / "report.json").write_text(json.dumps(eval_payload, indent=2))
     report = {
+        "fold": cli.fold,
         "checkpoint": str(cli.checkpoint),
         "mist": None if cli.mist is None else str(cli.mist),
         "molecules": stats,
@@ -512,7 +525,7 @@ def run(cli: OofRefinerCLI) -> None:
             f"oth={s['novel_other']['cos']:.4f} "
             f"b133={s['bench133']['cos']:.4f} "
             f"out86={s['bench133/out86_tz']['cos']:.4f} "
-            f"lnp={s['bench133/f0_large_np']['cos']:.4f} "
+            f"lnp={s[f'bench133/f{cli.fold}_large_np']['cos']:.4f} "
             f"bce_c={s['novel_coconut']['bce']:.5f}",
             flush=True,
         )
