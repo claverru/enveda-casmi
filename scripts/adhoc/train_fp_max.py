@@ -1,4 +1,5 @@
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -69,22 +70,17 @@ from train_joint_pipeline import (
 JOINT = Path("outputs/kaggle/joint-definitive-fold0/dataset")
 CHECKPOINT = "joint.pt"
 DECODER_PARTS = ("model.denoiser.", "model.diffusion.")
-NEW_CROSS_PARTS = (
-    "model.encoder.predictor.cross_own.",
-    "model.encoder.predictor.fusion.cos_scale",
-    "model.encoder.predictor.fusion.smooth_cos_scale",
-)
 ENCODER_LEARNING_RATE = 3e-5
-HEAD_LEARNING_RATE = 1e-4
-WEIGHT_DECAY = 1e-2
+WEIGHT_DECAY = 0.0
+L2_SP = 1.0
 GRADIENT_CLIP = 2.0
 WARMUP_STEPS = 300
-MAX_EPOCHS = 8
+MAX_EPOCHS = 6
 PATIENCE = 3
 COOLDOWN_FRACTION = 0.5
 BASE_WEIGHT = 1.0
 ENCODER_WEIGHT = 0.5
-FORMULA_WEIGHT = 0.25
+FORMULA_WEIGHT = 0.15
 FRAGMENT_DROP_SHARE = 0.35
 FRAGMENT_DROP_RANGE = (0.50, 0.85)
 SPECTRA_PER_MOLECULE = 16
@@ -96,13 +92,13 @@ PEAK_AUG_PROB = 0.50
 PEAK_DROP_PROB = 0.10
 PEAK_JITTER_STD = 0.15
 PROTECTED_PEAKS = 5
-E180_WEIGHT = 0.50
-NP_WEIGHT = 2.0
-N_FREE_FACTOR = 1.6
-NON_PROTONATED_FACTOR = 1.3
-HEAVY_FACTOR = 1.3
+E180_WEIGHT = 0.35
+NP_WEIGHT = 3.0
+N_FREE_FACTOR = 2.0
+NON_PROTONATED_FACTOR = 1.5
+HEAVY_FACTOR = 1.5
 HEAVY_MASS = 450.0
-WEIGHT_RANGE = (0.50, 3.5)
+WEIGHT_RANGE = (0.35, 6.0)
 NITROGEN = 2
 PROTONATED = 0
 E180 = "enveda-180"
@@ -118,22 +114,21 @@ BANK_SKIP_ROW = np.iinfo(np.int64).max
 
 class FpMaxCLI(CLISettings):
     model_config = describe(
-        "FP-Max v5 Stage A, fold-0: pure-fingerprint fine-tune of the joint-definitive "
-        "encoder upgraded to cross_own=True (zero-init BitFusion(cos_gate=True) + "
-        "cross-spectrum OwnBitHead, hidden dropout 0.15, EMA 0.998, weight decay 1e-2, "
-        "light encoder peak augmentation with BANK_SKIP_ROW guard) against a frozen "
-        "merged-64 MIST (--mist standalone checkpoint or joint.pt MIST, eval mode, "
-        "no_grad), no decoder. Loss: 1.0 L_fp(base) + 0.5 L_fp(enc) + 0.25 formula "
-        "NLL + retrieval; kNN dropout 0.25, MIST modality dropout 0.15, MIST fragment "
-        "drop 0.35 in [0.50, 0.85]. Mildly rebalanced draws (e180 0.50, NP 2.0, N-free "
-        "x1.6, non-MH x1.3, heavy x1.3, clamped [0.50, 3.5]) with strict leak-free "
-        "filtering against fold-0 hold-out, bench-main, bench-ead-confirm and bench133. "
-        "AdamW (encoder 3e-5, new cross/cos params 1e-4, wd 1e-2, 300-step warmup). "
-        "Evaluates EMA weights on freshly rebuilt strict bank every epoch into "
-        "fp-reads.jsonl, selecting best.ckpt and best_ema.ckpt on "
-        "0.50*base.novel_coconut + 0.30*base.bench133 + 0.20*base.novel_other (patience "
-        "3, up to 8 epochs); --cooldown-from best.ckpt writes EMA weights into "
-        "final_cooldown.ckpt"
+        "FP-Max v6 Stage A, fold-0: pure-fingerprint fine-tune of the joint-definitive "
+        "encoder in its native cross_own=False architecture (OwnBitHead hidden dropout "
+        "0.15, decoupled L2-SP 1.0 toward joint.pt multi-dim weights, EMA 0.998, light "
+        "encoder peak augmentation with BANK_SKIP_ROW guard) against a frozen merged-64 "
+        "MIST (--mist standalone checkpoint or joint.pt MIST, eval mode, no_grad), no "
+        "decoder. Loss: 1.0 L_fp(base) + 0.5 L_fp(enc) + 0.15 formula NLL + retrieval; "
+        "kNN dropout 0.25, MIST modality dropout 0.15, MIST fragment drop 0.35 in "
+        "[0.50, 0.85]. Rebalanced draws (e180 0.35, NP 3.0, N-free x2.0, non-MH x1.5, "
+        "heavy x1.5, clamped [0.35, 6.0]) with strict leak-free filtering against "
+        "fold-0 hold-out, bench-main, bench-ead-confirm and bench133. AdamW (encoder "
+        "3e-5, wd 0.0 + L2-SP 1.0, 300-step warmup). Evaluates EMA weights on freshly "
+        "rebuilt strict bank every epoch into fp-reads.jsonl, selecting best.ckpt and "
+        "best_ema.ckpt on 0.50*base.novel_coconut + 0.30*base.bench133 + "
+        "0.20*base.novel_other (patience 3, up to 6 epochs); --cooldown-from best.ckpt "
+        "writes EMA weights into final_cooldown.ckpt"
     )
 
     joint: Path = Field(
@@ -301,7 +296,7 @@ def drawn_shares(dataset: FpMaxDataset, sampler) -> dict:
     }
 
 
-def load_upgraded_joint(
+def load_base_joint(
     joint_dir: Path, config: ExperimentConfig, mist_path: Path | None
 ) -> tuple[JointModel, dict]:
     path = joint_dir / CHECKPOINT
@@ -328,7 +323,6 @@ def load_upgraded_joint(
         name
         for name in loaded.missing_keys
         if not name.endswith(REBUILT_BUFFERS)
-        and not name.startswith(NEW_CROSS_PARTS)
         and (mist_path is None or not name.startswith("fingerprint."))
     ]
     if missing or loaded.unexpected_keys:
@@ -345,12 +339,8 @@ def load_upgraded_joint(
     joint.fingerprint.requires_grad_(False)
     joint.fingerprint.eval()
     joint.model.encoder.predictor.own.hidden_dropout = HIDDEN_DROPOUT
-    joint.model.encoder.predictor.cross_own.hidden_dropout = HIDDEN_DROPOUT
     report = {
         "loaded": len(state),
-        "new_cross_keys": sum(
-            name.startswith(NEW_CROSS_PARTS) for name in loaded.missing_keys
-        ),
         "unmatched": len(missing) + len(loaded.unexpected_keys),
     }
     return joint, report
@@ -365,7 +355,12 @@ class FpMaxModule(ClippedModule):
         self.config = config
         self.steps = steps
         self.per_epoch = per_epoch
-        self.joint, self.load_report = load_upgraded_joint(cli.joint, config, cli.mist)
+        self.joint, self.load_report = load_base_joint(cli.joint, config, cli.mist)
+        self.anchor = {
+            name: param.detach().float().clone()
+            for name, param in self.joint.model.named_parameters()
+            if param.requires_grad and param.ndim >= 2
+        }
         self.ema = {
             name: param.detach().float().clone()
             for name, param in self.joint.model.named_parameters()
@@ -564,8 +559,29 @@ class FpMaxModule(ClippedModule):
             )
         return total
 
+    @torch.no_grad()
+    def apply_l2_sp(self) -> None:
+        lr = self.trainer.optimizers[0].param_groups[0]["lr"]
+        for name, param in self.joint.model.named_parameters():
+            if name in self.anchor:
+                anchor = self.anchor[name]
+                if anchor.device != param.device:
+                    anchor = self.anchor[name] = anchor.to(param.device)
+                param.add_(anchor.to(dtype=param.dtype) - param, alpha=lr * L2_SP)
+
+    @torch.no_grad()
+    def anchor_rms(self) -> float:
+        sq, n = 0.0, 0
+        for name, param in self.joint.model.named_parameters():
+            if name in self.anchor:
+                anchor = self.anchor[name].to(device=param.device, dtype=torch.float32)
+                sq += float((param.detach().float() - anchor).pow(2).sum())
+                n += param.numel()
+        return round(math.sqrt(sq / max(n, 1)), 5)
+
     def optimizer_step(self, *args, **kwargs) -> None:
         super().optimizer_step(*args, **kwargs)
+        self.apply_l2_sp()
         self.update_ema()
 
     def configure_gradient_clipping(
@@ -582,6 +598,7 @@ class FpMaxModule(ClippedModule):
         started = time.perf_counter()
         backup = self.swap_ema()
         try:
+            drift = self.anchor_rms()
             refresh_memory(self.joint.model.encoder, self.bank)
             report, _, _, masked = self.suites.measure(
                 self.joint, self.device, READ_ARMS
@@ -590,8 +607,6 @@ class FpMaxModule(ClippedModule):
             fusion_params = {
                 "raw_knn": round(float(fusion.raw_knn.detach()), 4),
                 "raw_smooth": round(float(fusion.raw_smooth.detach()), 4),
-                "cos_scale": round(float(fusion.cos_scale.detach()), 4),
-                "smooth_cos_scale": round(float(fusion.smooth_cos_scale.detach()), 4),
             }
         finally:
             self.restore_raw(backup)
@@ -618,6 +633,7 @@ class FpMaxModule(ClippedModule):
             "score": round(score, 5),
             "best": round(self.best, 5),
             "stale": self.stale,
+            "anchor_rms": drift,
             "fusion": fusion_params,
             "arms": report,
         }
@@ -635,6 +651,7 @@ class FpMaxModule(ClippedModule):
                 {
                     "step": self.global_step,
                     "score": round(score, 5),
+                    "anchor_rms": drift,
                     "fusion": fusion_params,
                 }
             ),
@@ -726,20 +743,9 @@ class FpMaxModule(ClippedModule):
         }
 
     def configure_optimizers(self):
-        new_params, base_params = [], []
-        for name, param in self.joint.model.named_parameters():
-            if not param.requires_grad:
-                continue
-            full = f"model.{name}"
-            if full.startswith(NEW_CROSS_PARTS):
-                new_params.append(param)
-            else:
-                base_params.append(param)
         optimizer = torch.optim.AdamW(
-            [
-                {"params": base_params, "lr": ENCODER_LEARNING_RATE},
-                {"params": new_params, "lr": HEAD_LEARNING_RATE},
-            ],
+            [p for p in self.joint.model.parameters() if p.requires_grad],
+            lr=ENCODER_LEARNING_RATE,
             weight_decay=WEIGHT_DECAY,
             fused=True,
         )
@@ -764,8 +770,7 @@ def run(cli: FpMaxCLI) -> None:
         )
     config = config.model_copy(
         update={
-            "model": config.model.model_copy(update={"cross_own": True}),
-            "trainer": config.trainer.model_copy(update={"num_workers": cli.workers}),
+            "trainer": config.trainer.model_copy(update={"num_workers": cli.workers})
         }
     )
     require_inputs(
