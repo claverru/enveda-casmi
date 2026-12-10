@@ -97,17 +97,24 @@ def _eval_suites_folded(
             t for items in swapped_suites.values() for e in items for t in e.texts
         )
 
-    def init_acc(suite_map: dict[str, list]) -> dict[str, list[list[list]]]:
+    parsed_cache = predictor.parse_unique_smiles(all_smis)
+
+    def init_acc(suite_map: dict[str, list], swap: bool) -> dict[str, list[list[list]]]:
         return {
             name: [
-                [[np.zeros(len(e.texts), dtype=np.float64), 0.0] for _ in e.queries]
-                for e in items
+                [
+                    [np.zeros(len(e.texts), dtype=np.float64), 0.0]
+                    for _ in (
+                        items[(i + 1) % len(items)] if swap and len(items) > 1 else e
+                    ).queries
+                ]
+                for i, e in enumerate(items)
             ]
             for name, items in suite_map.items()
         }
 
-    main_acc = init_acc(suites)
-    sw_acc = init_acc(swapped_suites) if swapped_suites else {}
+    main_acc = init_acc(suites, swap=False)
+    sw_acc = init_acc(swapped_suites, swap=True) if swapped_suites else {}
     valid_masks: dict[str, list[np.ndarray]] = {}
 
     def accum_suites(
@@ -156,7 +163,10 @@ def _eval_suites_folded(
 
     for m_idx in range(n_models):
         fold_cache = predictor.prepare_candidate_cache(
-            all_smis, batch_size=batch_size, model_indices=[m_idx]
+            all_smis,
+            batch_size=batch_size,
+            model_indices=[m_idx],
+            parsed_cache=parsed_cache,
         )
         accum_suites(suites, main_acc, fold_cache, m_idx, swap=False)
         if swapped_suites:
@@ -164,18 +174,21 @@ def _eval_suites_folded(
         del fold_cache
 
     def finalize(
-        suite_map: dict[str, list], acc: dict[str, list[list[list]]]
+        suite_map: dict[str, list], acc: dict[str, list[list[list]]], swap: bool
     ) -> dict[str, list[tuple[bool, list]]]:
         reads: dict[str, list[tuple[bool, list]]] = {}
         for s_name, items in suite_map.items():
             s_out = []
             for idx, entry in enumerate(items):
                 vmask = valid_masks[s_name][idx]
-                src_items = (
-                    [(q[0]) for q in items[(idx + 1) % len(items)].queries]
-                    if suite_map is swapped_suites and len(items) > 1
-                    else [q[0] for q in entry.queries]
-                )
+                src_items = [
+                    q[0]
+                    for q in (
+                        items[(idx + 1) % len(items)]
+                        if swap and len(items) > 1
+                        else entry
+                    ).queries
+                ]
                 cond_reads = []
                 for c_idx, adduct in enumerate(src_items):
                     raw_sum, cov_sum = acc[s_name][idx][c_idx]
@@ -186,8 +199,8 @@ def _eval_suites_folded(
             reads[s_name] = s_out
         return reads
 
-    main_reads = finalize(suites, main_acc)
-    sw_reads = finalize(swapped_suites, sw_acc) if swapped_suites else {}
+    main_reads = finalize(suites, main_acc, swap=False)
+    sw_reads = finalize(swapped_suites, sw_acc, swap=True) if swapped_suites else {}
     return main_reads, sw_reads
 
 

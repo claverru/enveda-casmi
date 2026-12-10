@@ -316,12 +316,7 @@ class SpecFluxPredictor:
             has_missing_ce=has_missing_ce,
         )
 
-    def prepare_candidate_cache(
-        self,
-        smiles_list: list[str],
-        batch_size: int = 64,
-        model_indices: list[int] | None = None,
-    ) -> dict:
+    def parse_unique_smiles(self, smiles_list: list[str]) -> dict:
         unique_smis = sorted(set(smiles_list))
         parsed: list[tuple[str, MolGraph, CleavedMol]] = []
         valid_smis: set[str] = set()
@@ -330,6 +325,19 @@ class SpecFluxPredictor:
             if g is not None:
                 parsed.append((smi, g, cleave_lability_sorted(g)))
                 valid_smis.add(smi)
+        by_smi = {smi: i for i, (smi, _, _) in enumerate(parsed)}
+        return {"parsed": parsed, "by_smi": by_smi, "valid_smis": valid_smis}
+
+    def prepare_candidate_cache(
+        self,
+        smiles_list: list[str],
+        batch_size: int = 64,
+        model_indices: list[int] | None = None,
+        parsed_cache: dict | None = None,
+    ) -> dict:
+        if parsed_cache is None:
+            parsed_cache = self.parse_unique_smiles(smiles_list)
+        parsed = parsed_cache["parsed"]
         encoded = (
             self.encode_unique_molecules(
                 [p[1] for p in parsed],
@@ -346,11 +354,10 @@ class SpecFluxPredictor:
                 )
             }
         )
-        by_smi = {smi: i for i, (smi, _, _) in enumerate(parsed)}
         return {
             "parsed": parsed,
-            "by_smi": by_smi,
-            "valid_smis": valid_smis,
+            "by_smi": parsed_cache["by_smi"],
+            "valid_smis": parsed_cache["valid_smis"],
             "encoded": encoded,
         }
 
