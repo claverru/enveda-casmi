@@ -35,6 +35,7 @@ from enveda_casmi.data.dataset import (
     token_layout,
 )
 from enveda_casmi.data.spectra import PEAK_COLUMNS, spectrum_arrays, spectrum_features
+from enveda_casmi.evaluation.metrics import MAX_GUESSES
 from enveda_casmi.inference.plausibility import implausible
 from enveda_casmi.modeling import msgpt
 from enveda_casmi.modular.fingerprints import (
@@ -43,6 +44,20 @@ from enveda_casmi.modular.fingerprints import (
 )
 from enveda_casmi.modular.formulas import FORMULA_TOP
 from enveda_casmi.modular.joint import JointModel, load_memory
+from enveda_casmi.ranking.cleavage import cleavage_of
+from enveda_casmi.ranking.dataset import (
+    VALIDATION_ROOT,
+    heavy_signature,
+    molecule_spectra,
+)
+from scripts.pipeline.cleavage_rerank import (
+    Candidate,
+    Gates,
+    Molecule,
+    load_model,
+    rerank,
+    score_groups,
+)
 
 TEAM = Path("outputs/experiments/team-merge")
 UNITS = [Path(f"outputs/kaggle/joint-definitive-fold{k}/dataset") for k in range(5)]
@@ -78,6 +93,10 @@ MIST_BATCH = 256
 ENCODE_BATCH = 16
 SAMPLE_BATCH = 256
 ADAPTERS = ("nplib1-adapter", "mist-oof-adapter")
+S117 = Gates(0.25, 1.5, 0.85, 5, 2.0, "tail", "centred")
+TOP_SEATS = (1, 3)
+EXPERIMENT = Path("configs/baseline.yaml")
+RANKER = Path("outputs/kaggle/cleavage-ranker-v2/dataset/cleavage-ranker.pt")
 
 
 def murcko(molecule: Chem.Mol, least: int) -> str:
@@ -669,6 +688,7 @@ def generate(
     index: dict,
     device: torch.device,
     adapted: Path | None,
+    stock_only: bool,
 ) -> pl.DataFrame:
     output.mkdir(parents=True, exist_ok=True)
     path = output / "samples.parquet"
@@ -731,15 +751,21 @@ def generate(
         return [[[] for _ in range(draws)] for _ in members]
 
     checkpoints = (
-        {name: MSGPT / file for name, file in CHECKPOINTS.items()}
-        if adapted is None
-        else {"adapted": adapted}
+        {"stock": MSGPT / CHECKPOINTS["stock"]}
+        if adapted is None and stock_only
+        else (
+            {name: MSGPT / file for name, file in CHECKPOINTS.items()}
+            if adapted is None
+            else {"adapted": adapted}
+        )
     )
+    same_fp = bool(np.array_equal(values["fold0"], values["mean"]))
+    fp_names = ("fold0",) if same_fp else ("fold0", "mean")
     queries = {
         (name, draws): band_queries(values[name], draws)
         if adapted is None
         else msgpt.soft_queries(values[name], draws)
-        for name in ("fold0", "mean")
+        for name in fp_names
         for draws in (DRAWS, DRAWS // 2)
     }
     formulas = {DRAWS: values["draws"], DRAWS // 2: values["half"]}
@@ -798,7 +824,17 @@ def generate(
                 blank(everyone, ORACLE_DRAWS),
             )
         members = bench if checkpoint in ADAPTERS else everyone
-        for name, arm in (("fold0", "flat-fold0"), ("mean", "flat-5fold")):
+        flat_arms = (
+            (("fold0", "flat-fold0"),)
+            if same_fp
+            else (("fold0", "flat-fold0"), ("mean", "flat-5fold"))
+        )
+        prefix_arms = (
+            (("fold0", "prefix-fold0"),)
+            if same_fp
+            else (("fold0", "prefix-fold0"), ("mean", "prefix-5fold"))
+        )
+        for name, arm in flat_arms:
             run(
                 checkpoint,
                 arm,
@@ -810,7 +846,7 @@ def generate(
             )
         if checkpoint in ADAPTERS:
             continue
-        for name, arm in (("fold0", "prefix-fold0"), ("mean", "prefix-5fold")):
+        for name, arm in prefix_arms:
             run(
                 checkpoint,
                 arm,
@@ -847,6 +883,117 @@ def generate(
             )
         )
     return samples
+
+
+def ranked_crv2(
+    draws: pl.DataFrame,
+    cohort: list[dict],
+    ranker: Path,
+    experiment: Path,
+    device: torch.device,
+) -> dict:
+    def first_hit(flags: list[bool]) -> float:
+        return next((1 / place for place, hit in enumerate(flags, 1) if hit), 0.0)
+
+    def open_molecule(name: str, smiles: list[str]) -> Molecule:
+        cleavages = [cleavage_of(text) for text in smiles]
+        members: dict[tuple, list[int]] = {}
+        for seat, found in enumerate(cleavages):
+            if found is not None:
+                members.setdefault(heavy_signature(found.graph), []).append(seat)
+        return Molecule(
+            name,
+            ";".join(smiles),
+            [
+                Candidate(text, None, 0.0, False, False, False, False, False)
+                for text in smiles
+            ],
+            0,
+            0.0,
+            0.0,
+            [seats for seats in members.values() if len(seats) >= 2],
+            cleavages,
+        )
+
+    tags = {c["mid"]: c["tag"] for c in cohort}
+    source = {mid: mid.split("::", 1)[1] for mid in tags}
+    model = load_model(ranker, experiment, device)
+    spectra = {}
+    for bench_name in ("bench-main", "bench-ead-confirm"):
+        spectra |= molecule_spectra(TEAM / bench_name / "test.parquet")
+    fold0 = [source[mid] for mid, tag in tags.items() if tag not in BENCH]
+    spectra |= molecule_spectra(VALIDATION_ROOT / "test.parquet", fold0)
+    exact = draws.group_by("arm", "mid").agg(pl.col("truth").any())
+    exact = {(arm, mid): hit for arm, mid, hit in exact.iter_rows()}
+    ordered = draws.sort(["count", "first"], descending=[True, False])
+    lists = {
+        key: part.head(MAX_GUESSES)
+        for key, part in ordered.partition_by(
+            ["arm", "mid"], as_dict=True, maintain_order=True
+        ).items()
+    }
+    opened = {
+        key: open_molecule("|".join(key), part["smiles"].to_list())
+        for key, part in lists.items()
+    }
+    own = {
+        m.mid: spectra[source[key[1]]]
+        for key, m in opened.items()
+        if source[key[1]] in spectra
+    }
+    logits = score_groups(model, list(opened.values()), own, device)
+    report = {}
+    for arm in sorted({arm for arm, _ in lists}):
+        scopes: dict[str, list[dict]] = {}
+        for mid, tag in tags.items():
+            part = lists.get((arm, mid))
+            flags = [] if part is None else part["truth"].to_list()
+            order = [] if part is None else rerank(opened[(arm, mid)], logits, S117)[0]
+            after = first_hit([flags[seat] for seat in order])
+            row = {
+                "exact": bool(exact.get((arm, mid), False)),
+                "mrr25_draw_count": first_hit(flags),
+                "mrr25_crv2": after,
+                **{f"crv2_top{seat}": after >= 1 / seat for seat in TOP_SEATS},
+            }
+            for scope in (tag, *(["bench"] if tag in BENCH else []), "all"):
+                scopes.setdefault(scope, []).append(row)
+        report[arm] = {
+            scope: {
+                "molecules": len(rows),
+                "exact_hits": sum(r["exact"] for r in rows),
+                **{
+                    f"crv2_top{seat}_hits": sum(r[f"crv2_top{seat}"] for r in rows)
+                    for seat in TOP_SEATS
+                },
+                "mrr25_draw_count": round(
+                    float(np.mean([r["mrr25_draw_count"] for r in rows])), 4
+                ),
+                "mrr25_crv2": round(float(np.mean([r["mrr25_crv2"] for r in rows])), 4),
+            }
+            for scope, rows in scopes.items()
+        }
+    return report
+
+
+def apply_bench(
+    cohort: list[dict], values: dict, bench: Path, arm: str, static_mix: float
+) -> dict:
+    saved = np.load(bench)
+    if [c["mid"] for c in cohort] != list(saved["mids"]):
+        raise ValueError("bench133.npz rows differ from the MSGPT cohort")
+    if static_mix > 0.0:
+        oof = np.clip(saved["arm_oof_refiner"].astype(np.float32), 1e-6, 1.0 - 1e-6)
+        stat = np.clip(saved["arm_static"].astype(np.float32), 1e-6, 1.0 - 1e-6)
+        blend = (1.0 - static_mix) * np.log(oof / (1.0 - oof)) + static_mix * np.log(
+            stat / (1.0 - stat)
+        )
+        fp = (1.0 / (1.0 + np.exp(-blend))).astype(np.float32)
+    else:
+        fp = saved[f"arm_{arm}"].astype(np.float32)
+    values = dict(values)
+    values["fold0"] = values["mean"] = fp
+    return values
 
 
 def inputs(folder: Path, device: torch.device) -> tuple[list[dict], dict]:
@@ -915,6 +1062,31 @@ class EvalMsGpt(CLISettings):
         description="msgpt.pt of train_msgpt_np.py: replaces the stock arms with soft predicted bits "
         "and scaffold prefixes with every free site open",
     )
+    stock_only: bool = Field(
+        default=False,
+        description="When --adapted is omitted, evaluate only stock ms_gpt_mlm.pt",
+    )
+    bench: Path | None = Field(
+        default=None,
+        description="Optional bench133.npz to swap fold0/mean fingerprints to an FP-Max arm",
+    )
+    arm: str = Field(default="oof_refiner", description="Arm of bench133.npz")
+    static_mix: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Optional logit blend weight on arm_static vs arm_oof_refiner",
+    )
+    rank_crv2: bool = Field(
+        default=False,
+        description="Also rank draws.parquet with CleavageRanker v2 and write crv2.json",
+    )
+    ranker: Path = Field(
+        default=RANKER, description="Packaged cleavage-ranker.pt for --rank-crv2"
+    )
+    experiment: Path = Field(
+        default=EXPERIMENT, description="Experiment config for --rank-crv2"
+    )
     reference: Path = Field(
         default=Path("outputs/experiments/decoder-inpaint/reference"),
         description="Folder of the masked reference index",
@@ -926,10 +1098,14 @@ class EvalMsGpt(CLISettings):
         print(f"code {enveda_casmi.__file__}", flush=True)
         device = torch.device("cuda")
         cohort, values = inputs(self.inputs, device)
+        if self.bench is not None:
+            values = apply_bench(cohort, values, self.bench, self.arm, self.static_mix)
         excluded = {c["key"] for c in cohort} | {c["ik14"] for c in cohort}
         index = reference_index(self.reference, excluded, 2)
         print(f"encoded at {time.perf_counter() - started:.0f}s", flush=True)
-        samples = generate(self.output, cohort, values, index, device, self.adapted)
+        samples = generate(
+            self.output, cohort, values, index, device, self.adapted, self.stock_only
+        )
         print(f"sampled at {time.perf_counter() - started:.0f}s", flush=True)
         results = {
             "code": enveda_casmi.__file__,
@@ -980,7 +1156,30 @@ class EvalMsGpt(CLISettings):
                     flush=True,
                 )
         (self.output / "results.json").write_text(json.dumps(results, indent=1))
-        pl.DataFrame(draws).write_parquet(self.output / "draws.parquet")
+        draws_df = pl.DataFrame(draws)
+        draws_df.write_parquet(self.output / "draws.parquet")
+        if self.rank_crv2:
+            report = ranked_crv2(draws_df, cohort, self.ranker, self.experiment, device)
+            for arm, scopes in report.items():
+                for scope in (*COHORTS, "bench", "all"):
+                    if scope in scopes:
+                        print(
+                            f"crv2 {arm:24s} {scope:15s} {json.dumps(scopes[scope])}",
+                            flush=True,
+                        )
+            (self.output / "crv2.json").write_text(
+                json.dumps(
+                    {
+                        "adapted": None if self.adapted is None else str(self.adapted),
+                        "bench": None if self.bench is None else str(self.bench),
+                        "arm": self.arm if self.bench is not None else None,
+                        "static_mix": self.static_mix,
+                        "ranker": str(self.ranker),
+                        "arms": report,
+                    },
+                    indent=1,
+                )
+            )
         print(
             f"done in {time.perf_counter() - started:.0f}s -> {self.output}", flush=True
         )

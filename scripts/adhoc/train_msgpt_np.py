@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 from datetime import UTC, datetime
@@ -63,7 +64,10 @@ class TrainMsGptNp(CLISettings):
         tokenizer = msgpt.Tokenizer(TOKENIZER)
         model = msgpt.MsGpt.from_checkpoint(self.start, tokenizer.size)
         adapted = add_lora(model) if stage["lora"] else 0
-        dataset = SafeDataset(self.data / stage["data"], tokenizer.start, tokenizer.end)
+        data_dir = (
+            self.data if (self.data / "tokens.npy").exists() else self.data / stage["data"]
+        )
+        dataset = SafeDataset(data_dir, tokenizer.start, tokenizer.end)
         batches = loader(dataset, self.batch, self.seed, self.workers)
         total = len(batches)
         module = Adaptation(
@@ -71,22 +75,18 @@ class TrainMsGptNp(CLISettings):
         )
         trained = sum(p.numel() for p in model.parameters() if p.requires_grad)
         self.output.mkdir(parents=True, exist_ok=True)
-        (self.output / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "settings": self.model_dump(mode="json"),
-                    "stage": stage,
-                    "rows": len(dataset),
-                    "steps": total,
-                    "trained_parameters": trained,
-                    "lora_layers": adapted,
-                    "git_revision": git_revision(),
-                    "started": datetime.now(UTC).isoformat(),
-                },
-                indent=2,
-            )
-            + "\n"
-        )
+        manifest = {
+            "settings": self.model_dump(mode="json"),
+            "data_dir": str(data_dir),
+            "stage": stage,
+            "rows": len(dataset),
+            "steps": total,
+            "trained_parameters": trained,
+            "lora_layers": adapted,
+            "git_revision": git_revision(),
+            "started": datetime.now(UTC).isoformat(),
+        }
+        (self.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         print(
             f"{self.stage}: {len(dataset)} rows, {total} steps, "
             f"{trained / 1e6:.1f}M trained parameters, {adapted} LoRA layers",
@@ -127,7 +127,17 @@ class TrainMsGptNp(CLISettings):
         )
         if stage["lora"]:
             merge_lora(model)
-        msgpt.save_checkpoint(model, self.output / "msgpt.pt")
+        out_path = self.output / "msgpt.pt"
+        msgpt.save_checkpoint(model, out_path)
+        sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+        manifest |= {
+            "msgpt_sha256": sha256,
+            "steps_completed": trainer.global_step,
+            "seconds": round(seconds, 1),
+            "finished": datetime.now(UTC).isoformat(),
+        }
+        (self.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print(f"saved {out_path} sha256={sha256}", flush=True)
 
 
 if __name__ == "__main__":
