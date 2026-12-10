@@ -34,7 +34,6 @@ from eval_fp_max import (
 )
 from train_fp_max_stage_b import (
     CACHE,
-    HALF,
     REFINER_BATCH,
     REFINER_EPOCHS,
     REFINER_LEARNING_RATE,
@@ -79,40 +78,51 @@ class OofRefinerCLI(CLISettings):
         description="Standalone Mist.load checkpoint to replace joint.fingerprint",
     )
     output: Path = Field(description="Folder to write")
-    folds: int = Field(
-        default=FOLDS, ge=2, description="Number of block-disjoint OOF folds"
-    )
     limit: int | None = Field(default=None, description="Smoke molecule limit")
 
     def cli_cmd(self) -> None:
         run(self)
 
 
-def block_folds(kept: pl.DataFrame, folds: int) -> np.ndarray:
-    if folds == FOLDS and "inner_fold" in kept.columns:
-        assigned = kept["inner_fold"].to_numpy().astype(np.int64)
-        if set(np.unique(assigned).tolist()) == set(range(FOLDS)):
-            blocks_per_fold = [
-                set(
-                    kept.filter(pl.Series(assigned == k))
-                    .select(pl.col("blocks").explode().drop_nulls())["blocks"]
-                    .to_list()
-                )
-                for k in range(FOLDS)
-            ]
-            for i in range(FOLDS):
-                for j in range(i + 1, FOLDS):
-                    overlap = blocks_per_fold[i] & blocks_per_fold[j]
-                    if overlap:
-                        raise ValueError(
-                            f"inner_fold {i}/{j} share {len(overlap)} blocks"
-                        )
-            return assigned
+def block_folds(kept: pl.DataFrame) -> np.ndarray:
+    if "inner_fold" not in kept.columns:
+        raise ValueError("hold-out molecules table missing inner_fold column")
+    assigned = kept["inner_fold"].to_numpy().astype(np.int64)
+    counts = np.bincount(assigned, minlength=FOLDS)
+    if (assigned < 0).any() or (assigned >= FOLDS).any() or (counts < 2).any():
+        raise ValueError(f"invalid inner_fold counts: {counts.tolist()}")
+    blocks_per_fold = [
+        set(
+            kept.filter(pl.Series(assigned == k))
+            .select(pl.col("blocks").explode().drop_nulls())["blocks"]
+            .to_list()
+        )
+        for k in range(FOLDS)
+    ]
+    for i in range(FOLDS):
+        for j in range(i + 1, FOLDS):
+            overlap = blocks_per_fold[i] & blocks_per_fold[j]
+            if overlap:
+                raise ValueError(f"inner_fold {i}/{j} share {len(overlap)} blocks")
+    return assigned
+
+
+def inner_split(
+    kept: pl.DataFrame, train_indices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     keys = kept["metric_key"].str.slice(0, 14).to_list()
-    return np.array(
-        [int.from_bytes(key.encode()[-4:], "little") % folds for key in keys],
-        dtype=np.int64,
+    is_inner_val = np.array(
+        [
+            int.from_bytes(keys[i].encode()[-4:], "little") % 10 == 0
+            for i in train_indices
+        ],
+        dtype=bool,
     )
+    if not is_inner_val.any() or is_inner_val.all():
+        cut = max(1, len(train_indices) // 10)
+        is_inner_val = np.zeros(len(train_indices), dtype=bool)
+        is_inner_val[:cut] = True
+    return train_indices[~is_inner_val], train_indices[is_inner_val]
 
 
 def weighted_fp_loss(
@@ -137,22 +147,24 @@ def fit_balanced_platt(
     has_mist: torch.Tensor,
     weight: torch.Tensor,
 ) -> tuple[float, float]:
-    valid = has_mist.bool()
-    raw = clipped_logit(mist[valid].float())
-    tgt = truth[valid].float()
-    w = weight[valid].float()
-    scale = torch.tensor(0.69, device=raw.device, requires_grad=True)
-    shift = torch.tensor(-0.35, device=raw.device, requires_grad=True)
+    valid = torch.nonzero(has_mist.bool(), as_tuple=False).flatten()
+    total_w = weight[valid].float().sum().clamp_min(1e-8)
+    scale = torch.tensor(0.69, device=mist.device, requires_grad=True)
+    shift = torch.tensor(-0.35, device=mist.device, requires_grad=True)
     opt = torch.optim.LBFGS([scale, shift], lr=0.5, max_iter=30)
 
     def closure():
         opt.zero_grad()
-        bce = F.binary_cross_entropy_with_logits(
-            scale * raw + shift, tgt, reduction="none"
-        ).mean(dim=-1)
-        loss = (bce * w).sum() / w.sum().clamp_min(1e-8)
-        loss.backward()
-        return loss
+        total = torch.zeros((), device=mist.device)
+        for part in valid.split(4096):
+            raw = clipped_logit(mist[part].float())
+            bce = F.binary_cross_entropy_with_logits(
+                scale * raw + shift, truth[part].float(), reduction="none"
+            ).mean(dim=-1)
+            loss = (bce * weight[part].float()).sum() / total_w
+            loss.backward()
+            total = total + loss.detach()
+        return total
 
     opt.step(closure)
     return float(scale.detach().clamp(0.3, 1.5)), float(shift.detach().clamp(-2.0, 2.0))
@@ -333,7 +345,7 @@ def run(cli: OofRefinerCLI) -> None:
     joint.to(device).eval()
     suites = FpSuites(config)
     kept, stats = stage_b_molecules(config, suites, cli.annotations, cli.limit)
-    folds_np = block_folds(kept, cli.folds)
+    folds_np = block_folds(kept)
     non_enamine_np = ~kept["enamine"].to_numpy()
     stats["non_enamine_rows"] = int(non_enamine_np.sum())
     stats["enamine_rows"] = int((~non_enamine_np).sum())
@@ -347,8 +359,8 @@ def run(cli: OofRefinerCLI) -> None:
     marginal = joint.model.encoder.memory.marginal().float().cpu()
     shares = torch.from_numpy(np.load(SHARES)).float()
     cli.output.mkdir(parents=True, exist_ok=True)
-    arrays = {
-        "encoder_logits": encoded.encoder_logits,
+    cache = {
+        "encoder_logits": encoded.encoder_logits.half(),
         "mist": encoded.mist,
         "context": encoded.context,
         "formula": encoded.formula,
@@ -361,17 +373,10 @@ def run(cli: OofRefinerCLI) -> None:
         non_enamine=non_enamine_np,
         mids=np.array(molecules.mids),
         structures=kept["structure"].to_numpy(),
-        **{
-            name: (value.half() if name in HALF else value).cpu().numpy()
-            for name, value in arrays.items()
-        },
+        **{name: value.cpu().numpy() for name, value in cache.items()},
     )
     del joint, encoded
     torch.cuda.empty_cache()
-    cache = {
-        name: value.half() if name in HALF else value for name, value in arrays.items()
-    }
-    folds_t = torch.from_numpy(folds_np).to(device)
     non_enamine_t = torch.from_numpy(non_enamine_np).to(device)
     weights_t = torch.where(
         non_enamine_t,
@@ -382,19 +387,24 @@ def run(cli: OofRefinerCLI) -> None:
         cache["encoder_logits"].shape, dtype=torch.float16, device="cpu"
     )
     gates, refiners, fold_reports = [], [], []
-    for fold in range(cli.folds):
-        val_rows = torch.nonzero(folds_t == fold, as_tuple=False).flatten()
-        train_rows = torch.nonzero(folds_t != fold, as_tuple=False).flatten()
-        ctx = cache["context"][train_rows].float()
+    for fold in range(FOLDS):
+        outer_val_np = np.flatnonzero(folds_np == fold)
+        outer_train_np = np.flatnonzero(folds_np != fold)
+        fit_np, inner_val_np = inner_split(kept, outer_train_np)
+        outer_val = torch.from_numpy(outer_val_np).to(device)
+        outer_train = torch.from_numpy(outer_train_np).to(device)
+        fit_rows = torch.from_numpy(fit_np).to(device)
+        inner_val = torch.from_numpy(inner_val_np).to(device)
+        ctx = cache["context"][outer_train].float()
         mean = ctx.mean(dim=0).cpu()
         scale = ctx.std(dim=0).clamp_min(SCALE_FLOOR).cpu()
         mean[:ADDUCT_SHARES] = 0.0
         scale[:ADDUCT_SHARES] = 1.0
         m_scale, m_shift = fit_balanced_platt(
-            cache["mist"][train_rows],
-            cache["truth"][train_rows],
-            cache["has_mist"][train_rows],
-            weights_t[train_rows],
+            cache["mist"][outer_train],
+            cache["truth"][outer_train],
+            cache["has_mist"][outer_train],
+            weights_t[outer_train],
         )
         gate = frozen_clean_gate(mean, scale, m_scale, m_shift, device)
         refiner, f_rep = train_fold_refiner(
@@ -405,10 +415,16 @@ def run(cli: OofRefinerCLI) -> None:
             cache,
             weights_t,
             non_enamine_t,
-            train_rows,
-            val_rows,
+            fit_rows,
+            inner_val,
             device,
         )
+        oof_sc, oof_ne, oof_en = balanced_val_score(
+            gate, refiner, cache, outer_val, non_enamine_t
+        )
+        f_rep["oof_score"] = round(oof_sc, 5)
+        f_rep["oof_non_enamine"] = round(oof_ne, 5)
+        f_rep["oof_enamine"] = round(oof_en, 5)
         f_rep["mist_scale"] = round(m_scale, 4)
         f_rep["mist_shift"] = round(m_shift, 4)
         fold_reports.append(f_rep)
@@ -416,9 +432,9 @@ def run(cli: OofRefinerCLI) -> None:
         with torch.no_grad():
             parts = [
                 refiner_forward(gate, refiner, cache, part).half().cpu()
-                for part in val_rows.split(REFINER_BATCH * 4)
+                for part in outer_val.split(REFINER_BATCH * 4)
             ]
-            oof_logits[val_rows.cpu()] = torch.cat(parts)
+            oof_logits[outer_val.cpu()] = torch.cat(parts)
         gates.append(gate)
         refiners.append(refiner)
     np.savez(
@@ -430,7 +446,7 @@ def run(cli: OofRefinerCLI) -> None:
     )
     torch.save(
         {
-            "folds": cli.folds,
+            "folds": FOLDS,
             "gates": [g.state_dict() for g in gates],
             "refiners": [r.state_dict() for r in refiners],
             "means": [g.mean.cpu() for g in gates],
