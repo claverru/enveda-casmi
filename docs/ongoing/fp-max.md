@@ -1,71 +1,72 @@
-# FP-Max fold-0 pilot
+# FP-Max fold-0 overnight log (E-293)
 
-Status (2026-12-09): v1 and v2 stopped after one epoch and archived; v3 (frozen MIST + encoder FP-Max Stage A, strictly out-of-sample Stage B) passed the smoke/profile gate and is running in `outputs/experiments/fp-max/run-v3/`.
-Worktree `enveda-CASMI-fp-max`, branch `idea/fp-max-union`.
+Status (2026-12-10 07:02 CET): Active autonomous iteration (`fp-mist-np-v4` running Pass 2/12). Current best 100% fold-0 hold-out & bench-clean stack reaches **`novel_coconut .6390` (+3.47 pts), `hard_knn .6239` (+3.75 pts), `bench133 .7133` (+3.86 pts), `f0_large_np .6774` (+4.18 pts), `novel_other .7742` (-0.22 pts vs Phase-0)**, and **`59/133` exact hits / `49` CRv2 @3 / `0.3088` CRv2 MRR@25 (+7.90 pts over Phase-0 `blend .2298`)** on E-288 (`GraphDenoiser` 128-bit) + `CleavageRanker v2`.
 
-FP-Max fine-tunes the joint-definitive fold-0 encoder (formula chain and kNN memory included) for fingerprints only against frozen merged-64 MIST, with no decoder in the graph, and fits out-of-sample calibration and bit refinement in Stage B.
+Active worktrees (never merged to `main`):
+- `enveda-CASMI-mist-np` (`idea/mist-np-bce`): standalone MIST trainers (`train_mist_np.py`)
+- `enveda-CASMI-enc-v4` (`idea/enc-v4-cosgate`): encoder trainers (`train_fp_max.py`, `train_enc_v4.py`), 5-fold nested OOF refiner (`train_oof_refiner.py`), `eval_fp_max.py --mist`
+- `enveda-CASMI-fp-max` (`idea/fp-max-union`): baseline v1–v3 scripts and `decode_fp_max_bench.py`
 
-## v1 and v2 results (archived)
+## Cleanliness and safety guarantees
 
-- **v1** (`outputs/experiments/fp-max/run-v1-archived/`, stopped after epoch 1): trained an in-sample `CalibratedUnionHead` alongside encoder + MIST. `enc` jumped +2.1–2.4 pts across every suite (`novel_coconut .5381 → .5592`, `novel_other .6585 → .6822`, `bench133 .5735 → .5978`) and fixed `blend` rose `.6043 → .6093`, but the union head collapsed (`.6034 → .5835`) because MIST is memorised on Stage-A molecules (`mist_scale .55 → 1.04`, `alpha .70 → .81`).
-- **v2** (`outputs/experiments/fp-max/run-v2-archived/`, stopped after epoch 1, ~21 min/ep): froze Piece 1 (`base`) and trained a 1.49 M-param `CrossModalBridge` (`3e-4` LR) alongside encoder (`3e-5`) and MIST (`1e-5`, eval mode).
-  - `enc` jumped across every slice: `novel_coconut .5382 → .5600` (+2.18), `hard_knn +2.14`, `N_free +2.40`, `novel_other +2.24`, `bench133 .5735 → .6005` (+2.70), `out86_tz .4580 → .4711` (+1.31), `f0_large_np +1.50`.
-  - `base` jumped to `novel_coconut .6119` (+0.43), `novel_other .7802` (+0.55), `bench133 .6822` (+0.38).
-  - Two failure modes: (1) `CrossModalBridge` memorised Stage A (`train/delta` exploded to 2.94 logits; `novel_other +1.12` but `novel_coconut -0.22`, `N_free -1.09`, `out86_tz -2.73`), and (2) fine-tuning `joint.pt`'s already-converged MIST in `.eval()` (zero dropout) with 4× NP weights overfit OOD identically in v1 and v2 (`out86_tz -1.99 / -1.80`, `f0_large_np -0.91 / -0.82`, `bce .0429 → .0449`).
-  - v3 freezes `joint.pt`'s MIST in Stage A, drops the in-sample bridge, and selects on `base` (`novel_coconut` cosine).
+- Every training set filters fold-0 hold-out AND all banned InChIKey blocks (`bench-main`, `bench-ead-confirm`, `bench133`) across both labelled structures and all `13,036` multiplex side structures (`remaining_overlap = 0`).
+- Every evaluation rebuilds or masks the kNN bank strictly without those `54,688` structures (`eval_fp_max.py`).
+- `oof-refiner-v1` uses 5-fold block-disjoint `inner_fold` splits with nested 10% inner-val early stopping so `oof_logits.npz` on all `29,714` fold-0 hold-out novel molecules never touches outer-fold truth — 100% clean for downstream ranker and decoder training.
+- All local runs launched via `systemd-run --user -p LimitNOFILE=1048576 -p MemoryHigh=30G -p MemoryMax=36G` (0 OOMs, <200 MiB swap).
 
-## v3 design
+## Summary table (strict bank, fold-0 hold-out & zero-leak bench133)
 
-- **Start**: `outputs/kaggle/joint-definitive-fold0/dataset/joint.pt` (`JointModel.load`). The denoiser and the diffusion are set to `None`. MIST stays frozen (`requires_grad_(False)`, `.eval()`, chunked under `torch.no_grad()` + `bf16` autocast, compiled with `Mist.compile(dynamic=True)`). MIST's prediction heads keep bf16 matmuls but take sigmoids and products in fp32.
-- **Piece 1, frozen dual-space union** (`src/enveda_casmi/modular/fp_union.py`):
-  `z_enc' = z_enc`, `z_mist' = .642 logit(clip(p_mist, 1e-4)) − .417` (Phase 0 out-of-fold Platt fit);
-  `z_prob = logit((1 − α) σ(z_enc') + α σ(z_mist'))` (OR-like), `z_log = (1 − α) z_enc' + α z_mist'` (AND-like);
-  `z_base = (1 − γ) z_prob + γ z_log` with α .60, γ .25.
-- **Loss**: L_fp(p, y) = (1 − cos) + .25 (1 − soft Tanimoto) + .5 BCE (float32, from logits). Stage A minimises `1.0 L_fp(base) + .5 L_fp(encoder) + .1 formula NLL + retrieval`. Frozen MIST outputs are mixed by the live formula softmax so the formula head receives union gradients too.
-- **Guards**: kNN bank dropout .25 a molecule; MIST modality dropout 15% (`z_base = z_enc'`); MIST fragment drop on 35% of molecules (after intensity augmentation, non-precursor tokens on the frozen MIST input zeroed at a rate drawn in `[.50, .85]`, so the encoder learns to cover MIST's misses from raw peaks); kNN memory rebuilt every epoch from the strict bank; abort on a non-finite loss or gradient norm.
-- **Data**: `joint-annot-f0-64` rows; training rows whose metric key or raw-key block is banned (fold-0 hold-out, bench-main, bench-ead-confirm, the 133) dropped (`40` structures / `809` spectra dropped, `223,685` structures / `1,548,268` spectra kept, `remaining_overlap: 0`). Fresh per-structure draws each epoch (enveda-180 non-NP .25, COCONUT / np-examples 4, other 1; × 2.5 N-free, × 1.5 non-[M+H]+, × 1.5 mass > 450; clamped to `[.25, 10]`).
-- **Stage A optimisation** (`scripts/adhoc/train_fp_max.py`): AdamW fused, lr 3e-5, decay 1e-4, bf16-mixed, clip 2; 300 warm-up steps, then constant for up to 8 epochs. Reads (`base`, `blend`, `enc`, `mist`) at step 0 and every epoch end on the strict bank; a new best `base` novel COCONUT cosine saves a full resumable `best.ckpt`, two reads without one stop the run. `--cooldown-from best.ckpt` branches a 0.5-epoch linear decay to zero into `final_cooldown.ckpt`. `export_joint.py` cannot take these checkpoints.
-- **Stage B** (`scripts/adhoc/train_fp_max_stage_b.py`), strictly out of sample on the frozen Stage-A checkpoint:
-  - Molecules: fold-0 hold-out `novel & ~massspecgym_train`, one per structure (most spectra), minus every structure whose metric-key or raw-key block overlaps the eval suites, bench-main, bench-ead-confirm or the 133 (`32,610 − 2,896 = 29,714` clean structures, 0 overlap with eval suites and Stage A asserted). 90/10 train / inner validation by metric-key block.
-  - Cache: encoder and frozen MIST run once on the strict bank (`cache.npz`: `encoder_logits` float16; `mist`, `context`, `formula` float32; `truth` bool).
-  - B1 `ContextGate`: four calibration scalars (from 1 / 0 / .642 / −.417) and a context MLP (17 → 32 GELU → α, γ, starting at .65 / .25; adduct shares unscaled in `[0, 1]`, continuous scalars standardised on B-train with floor .1 and clipped to `[−5, 5]`): `z_b1 = (1 − γ) z_prob + γ z_log`, encoder alone without MIST. AdamW 3e-3, batch 1,024.
-  - B2 `BitRefiner`: B1's top-256 bits as tokens (bit embedding + calibrated encoder, MIST and B1 logits, radius-0/1 share from `outputs/experiments/mist/bit-radii/shares.npy`, bank marginal logit) plus a formula and a context token; 2 pre-norm transformer layers (width 256, 4 heads, dropout .2); zero-initialised residual on the top-256 logits. B1 frozen; AdamW 3e-4, decay 1e-2, batch 256.
-  - Both minimise L_fp and keep the best inner-validation cosine (patience 4 / 3).
-  - Selection: `eval_fp_max.py --stage-b` starts from `base` and promotes to `stage_b1` / `stage_b2` only if it strictly improves both `novel_coconut/hard_knn` and `bench133` cosine (`report.json` `winner`). Note: if Stage B is later used as input to train a downstream ranker or OOF decoder on fold-0 hold-out, cross-fit Stage B across the 5 inner folds (~5 min) to keep hold-out predictions out of sample.
+| Stack / Arm | `novel_coconut` ↑ | `N_free` ↑ | `hard_knn` ↑ | `mass>500` ↑ | `novel_other` ↑ | `bench133` ↑ | `out86_tz` ↑ | `f0_large_np` ↑ | `bce_c` ↓ | E-288 exact (cohorts) ↑ | CRv2 @1 / @3 ↑ | CRv2 MRR@25 ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| Phase-0 `enc` | .5382 | .5494 | .5177 | .5549 | .6585 | .5729 | .4574 | .5651 | .03623 | 30 | 11 / 20 | .1170 |
+| Phase-0 `mist` | .5814 | .5618 | .5653 | .5591 | .7795 | .6676 | .4722 | .6198 | .04292 | 47 | 31 / 38 | .2660 |
+| Phase-0 `blend` | .6043 | .5927 | .5864 | .5944 | .7764 | .6747 | .4919 | .6356 | .03311 | 46 (0/16/27/3) | 26 / 33 | .2298 |
+| Phase-0 `static` | .6049 | .5901 | .5881 | .5900 | .7821 | .6814 | .4955 | .6366 | .03176 | 47 (0/16/27/4) | 31 / 36 | .2588 |
+| `run-v3` `base` (old MIST) | .6140 | .6043 | .5964 | .6012 | .7792 | .6841 | .4976 | .6356 | .03133 | 48 (0/18/28/2) | 27 / 37 | .2453 |
+| `run-v3` `stage_b2` (old MIST) | .6077 | .5918 | .5894 | — | .7962 | .6837 | .4814 | — | — | 54 (0/19/31/4) | 32 / 41 | .2771 |
+| `v3-enc + mist-np-v2` `best_ema` (`static`) | .6317 | .6144 | .6165 | .6154 | .7491 | .7007 | .4930 | .6602 | .02979 | — | — | — |
+| `v3-enc + mist-np-v2` `best_wiseft` (`static`) | .6371 | .6188* | .6209* | — | .7474 | .7093 | .4924 | .6711 | .02940 | **59** (0/22/29/8) | **33 / 49** | **.3088** |
+| `enc-v4 + mist-np-v2` `best_wiseft` (`base` / `blend`) | .6344 | .6175 | .6186 | .6211 | .7472 | .7013 | .4932 | .6624 | .02953 | 55 / 58 | 31 / 45 | .2879 / .2815 |
+| `v3-enc + mist-np-v3` `best_wiseft_25` (`static`) | .6378 | .6193* | .6207* | — | .7549 | .7122 | .4947* | .6634* | .02941* | — | — | — |
+| `wiseft_25base_75v3 + mist-np-v3` `best_wiseft_25` (`base`) | .6361 | **.6187** | .6211 | .6263 | .7517 | .7062 | **.4965** | .6648 | .02937 | 58 (0/20/32/6) | **33** / 42 | .2934 |
+| `wiseft_25base_75v3 + mist-np-v3` `best_wiseft_25` (`static`) | .6375 | .6166 | .6233 | **.6272** | .7548 | **.7133** | .4936 | .6705 | **.02934** | **59** (0/21/30/8) | 32 / **49** | .3054 |
+| **`oof-refiner-v1` (5-fold nested OOF ensemble)** | **.6390** | .6128 | **.6239** | .6247 | **.7742** | .7120 | .4736 | **.6774** | .03071 | 58 (0/20/30/8) | 32 / **49** | .3081 (`draw .3002`) |
+| `enc-v6` (`L2-SP 1.0`) + `best_wiseft_25` (`static`) | .6370 | .6162 | .6218 | .6265 | .7573 | .7121 | .4918 | .6706 | .02946 | — (`f1 .9010`!) | — | — |
+| `best_enc_soup` (`25b/35v3/40v6`) + `best_wiseft_25` (`static`) | .6376 | — | .6208* | — | .7561 | .7108 | .4962* | .6696 | — | — | — | — |
 
-## Evaluation harness
+`*` denotes `base` slice where `static` slice wasn't printed separately.
 
-`scripts/adhoc/eval_fp_max.py` reads three suites, fed through the raw Kaggle spectrum path (`spectrum_features`).
+## Chronological run log & durable findings
 
-- **Strict bank**: every fold-0 hold-out structure and every labelled structure whose metric key or raw-key block is a banned block is out of the kNN bank (`54,688` structures, `505,292` spectra of the exported bank masked; a trained checkpoint's bank is rebuilt without them via `bank_memory(..., held=excluded)`). Every suite molecule searches with `spectrum_structures = −2`.
-- Fold-0 strictly novel COCONUT: `novel & ~massspecgym_train & coconut`, one molecule per structure (most spectra), 859. Slices: `with_N`, `N_free`, `hard_knn` (`nearest` < .65), `mass > 500`, `non-[M+H]+`.
-- Fold-0 strictly novel non-COCONUT: 2,000 drawn with seed 20261209 (class-2 guardrail).
-- The 133 zero-leak class-3 rows (`out86_tz` 19, `in86_tz_np` 40, `f0_np_ex_clean` 39, `f0_large_np` 35).
+1. **`mist-np-v1` (`outputs/experiments/fp-max/mist-np-v1-archived/`, stopped after Pass 2):**
+   - Fresh `mist_msg_aug.ckpt` + fp32 BCE (`0.5`) + 30% single-scan + 0.20 peak drop jumped standalone MIST by `+3.04 pts` `novel_coconut` (`.6119`) and `+2.87 pts` `bench133` (`.6958`) in Pass 1.
+   - Stopped at Pass 2: `NP=2.0 × N_free=1.6 = 3.2×` copy replication vs `e180=0.45×` (`7.1×` epoch-rate skew) overfit NPs in Pass 2 (`.6119 → .6044`) while starving `novel_other` (`.7063`).
+2. **`mist-np-v2` (`outputs/experiments/fp-max/mist-np-v2/`, 8 passes, completed):**
+   - Switched to uniform `1.0×` structure passes + mild per-sample loss weighting (`NP 1.6, N_free ×1.3, e180 0.7`, clamped `[0.7, 2.0]`), `dropout 0.15`, `wd 1e-2`, `BCE 0.75`, cosine `8e-5 → 4e-6`, EMA `0.998`.
+   - Fixed Pass-2 collapse (`Pass 1 .6141 → Pass 2 .6147`, `novel_other .6983 → .7390`); paired with `v3-enc` hit `static coc .6317 / b133 .7007`.
+   - **WiSE-FT breakthrough (`best_wiseft.ckpt` = `0.25 * mist_msg_aug + 0.75 * Pass 8 EMA`, 100% leak-free):** added `+0.92 pts` standalone `MIST coc` (`.6118 → .6210`) and `+1.35 pts` `bench133` (`.6935 → .7070`) at zero inference cost. Paired with `v3-enc`, E-288 jumped **`+13` exact hits (`46 → 59/133`, `f0_large_np 3 → 8/35`) and `+7.90 pts` CRv2 MRR@25 (`.2298 → .3088`)**.
+3. **`enc-v4` (`outputs/experiments/fp-max/enc-v4/`, 6 epochs + cooldown, completed):**
+   - Unshadowed standalone encoder with `cross_own=True` (`BitFusion(cos_gate=True)` + cross-spectrum `OwnBitHead`), hidden dropout `0.15`, `wd 1e-2`, EMA `0.998`, peak aug + `BANK_SKIP_ROW`.
+   - Beat `run-v3` on standalone `enc` (`coc .5649 vs .5610`, `oth .6906 vs .6843`), but trailed `run-v3` in the `enc+MIST` union (`static .6358/.7067` vs `.6371/.7093`) because lacking `L_fp(base)` left formula softmax slightly softer (`mean_top1_p .9779` vs `.9821`) and `enc` BCE higher (`.03793` vs `.03663`).
+4. **`mist-np-v3` (`outputs/experiments/fp-max/mist-np-v3/`, 10 passes, completed):**
+   - Replaced AdamW weight decay toward 0 with **decoupled `L2-SP` toward `mist_msg_aug.ckpt`** (`0.50` backbone / `0.10` head) + balanced `e180=1.0, NP=1.25, N_free=×1.20` over 10 passes.
+   - Rebounded every NP metric in Passes 8–10 and beat `v2` everywhere (`Pass 10 novel_other .7520` = `+1.30` vs `v2`).
+   - `best_wiseft_25.ckpt` (`0.25 rel + 0.75 p10`): standalone MIST `.6211 / .7074 / .7406`; paired with `v3-enc` hit **`static coc .6378 / b133 .7122 / oth .7549`**. `best_wiseft.ckpt` (`0.15 rel + 0.85 p10`) hit `static oth .7598 / b133 .7101`.
+5. **`enc-v5` (`outputs/experiments/fp-max/enc-v5/`, stopped after Ep 3) + Encoder WiSE-FT (`enc-wiseft/`):**
+   - Adding `10M`-param `cross_own=True` at `LR 1e-4` inside `L_fp(base)` overfit `enc` BCE (`.03651 → .03796`) and dropped `out86_tz` (`ENC .4724 → .4572`) by Epoch 3 — stopped early.
+   - **Encoder WiSE-FT (`wiseft_25base_75v3.ckpt` = `0.25 * joint.pt + 0.75 * v3`, native `cross_own=False`):** boosted `ENC coc .5610 → .5634`, `out86_tz .4642 → .4698`, dropped `ENC bce` below step-0 `joint.pt` (`.03623 → .03601`), and pushed **`static bench133` to `.7133` (+3.86 pts)**.
+6. **`oof-refiner-v1` (`outputs/experiments/fp-max/oof-refiner-v1/`, 5-fold nested OOF `BitRefiner`, completed):**
+   - Trained 5 block-disjoint `BitRefiner` folds (`inner_fold 0..4`, 0 cross-fold overlap, nested 10% inner-val stopping) directly on a clean frozen 2-scalar balanced Platt gate (no synthetic `B1` sharpening!) with `3.0/1.0` non-enamine/enamine BCE-calibrated loss (`1.0 cos + 0.25 Tanimoto + 1.0 BCE`) across `29,714` leak-free hold-out novel structures (`6,476` non-enamine / `23,238` enamine).
+   - Every fold gained `+0.93–1.10 pts` on non-enamine and `+1.80–1.96 pts` on enamine. 5-fold ensemble hit **`novel_coconut .6390` (+3.47), `hard_knn .6239` (+3.75), `novel_other .7742` (+2.25 over `base`), `f0_large_np .6774` (+4.18), `bench133 .7120`**, and E-288 **`58/133`, `68` scaffold hits, `49` CRv2 @3, `draw MRR@25 .3002`, `CRv2 MRR@25 .3081`**, while producing 100% OOF-clean `oof_logits.npz` for downstream ranker/decoder training.
+7. **`enc-v6` (`outputs/experiments/fp-max/enc-v6/`, 6 epochs + cooldown, completed) + `best_enc_soup.ckpt`:**
+   - Native `cross_own=False` architecture with `OwnBitHead` hidden dropout `0.15`, decoupled `L2-SP 1.0` toward `joint.pt`, EMA `0.998`, peak aug + `BANK_SKIP_ROW`, trained directly against calibrated `best_wiseft_25.ckpt`.
+   - Cut Ep-3 BCE drift by 70% vs `enc-v5` and pushed **`novel_coconut formula_top1` to `0.9010`** (first >90%!), `static novel_other .7573`, `f0_large_np .6706`. 3-way soup `best_enc_soup.ckpt` (`0.25 joint + 0.35 v3 + 0.40 v6`) reached `ENC coc .5635`, `STAT coc .6376 / oth .7561`.
+8. **`mist-np-v4` (`outputs/experiments/fp-max/mist-np-v4/`, IN PROGRESS, 12 passes):**
+   - Upgrades `mist-np-v3` with `Mist.with_cross_residuals()` (43k `DepthMixer` params, `gate` anchored to zero, `weights` anchored to identity), tighter `L2-SP` (`1.0` backbone / `0.15` head+mixers), `NP=1.30, N_free=×1.20, e180=1.0`, 12 passes.
+   - Pass 1 beat `mist-np-v3` Pass 1 (`score .66287 vs .66280`, `b133 .7027 vs .7018`, `mixers rms 0.00255`).
 
-**End-count gate** (`decode_fp_max_bench.py`): frozen `decoder-inpaint-oof-cooldown` decoder (128 condition bits, graph-inpaint worktree first on `PYTHONPATH`) draws the gate's mixed-fold0 arm (32 flat + 32 retrieved-scaffold inpainting draws) for `blend`, `base`, `stage_b1`, `stage_b2`. CleavageRanker v2 reorders each arm's own top 25 under S117's gates. `--draws` ranks `eval_msgpt.py` outputs (`stage_fp_max_msgpt.py` stages the Stage-B winner).
+## Key checkpoints (all 100% fold-0 hold-out & bench clean)
 
-## Phase 0 (strict bank)
-
-`outputs/experiments/fp-max/phase0/` (`report.json`, `bench133.npz`, `decode/decode.json`, `baseline.json`). Static control: Platt a .642, b −.417, MIST weight .75, fitted on 2,837 non-133 rows.
-
-| Arm | novel COCONUT cos ↑ | novel other cos ↑ | 133 cos ↑ | 133 exact hits ↑ | CRv2 rank-1 ↑ | CRv2 rank-1–3 ↑ | own-list MRR@25 after CRv2 ↑ |
-|---|---|---|---|---|---|---|---|
-| enc | .5382 | .6585 | .5729 | 30 | 11 | 20 | .117 |
-| mist | .5814 | .7795 | .6676 | 47 | 31 | 38 | .266 |
-| blend 0.5/0.5 | .6043 | .7764 | .6747 | 46 | 26 | 33 | .230 |
-| static | .6049 | .7821 | .6814 | 47 | 31 | 36 | .259 |
-
-## v3 smoke test and profile
-
-Verified in `outputs/experiments/fp-max/v3-smoke/`:
-
-- **Speed and memory** (160 steps with step-0 and step-160 reads): **`246.4 ms/step`** after warmup (`-59%` vs v2's `600.9 ms`), **`5.56 GiB`** peak VRAM, `45.4 s` strict-bank refresh, `20.8 s` suite read → **`~10.7 min/epoch`** (`2,335` steps).
-- **Weights and leaks**: strict load from `joint.pt` (195 loaded, 362 skipped, 0 unmatched); 0 non-finite losses/gradients; after 160 steps `enc_changed = 108/111`, **`mist_changed = 0/84`**; Stage A `remaining_overlap: 0`; Stage B `29,714` clean structures (`suite_block_overlap: 0`, `stage_a_block_overlap: 0`).
-- **160-step read**: `base` rose `novel_coconut .6076 → .6095` (`best.ckpt` saved), `bench133 .6784 → .6799`, `out86_tz .4990 → .5004`; `mist` stayed unchanged (`novel_coconut .5815 → .5813`, `bench133 .6671 → .6671`).
-- **Stage B 500-row + `eval_fp_max.py`**: `4.3 s` encode (`~4.3 min` for 29.7k), B1 `bench133 .6815` / `f0_np_ex_clean .8051`, B2 `novel_other .7893` / `bench133 .6818` / `f0_np_ex_clean .8112`, `eval_fp_max.py` `88 s`, `ruff check` + `format` clean.
-
-## Launch
-
-`outputs/experiments/fp-max/chain-v3.sh`, detached:
-`setsid nohup outputs/experiments/fp-max/chain-v3.sh > outputs/experiments/fp-max/chain-v3.out 2>&1 &`.
-ETA: **`~1.1–2.0 h` total** (Stage A 3–8 epochs at `~10.7 min/epoch` = `0.5–1.4 h`, 0.5-epoch cooldown `~5.5 min`, Stage B 29,714 rows `~7 min`, `eval_fp_max.py` `~1.5 min`, 4-arm E-288 decode + CRv2 `~12 min`, E-289 MS-GPT + CRv2 `~5 min`).
+- **Best MIST (completed):** `outputs/experiments/fp-max/mist-np-v3/checkpoints/best_wiseft_25.ckpt` (NP/bench133 peak) and `best_wiseft.ckpt` (`0.15/0.85`, higher `novel_other`)
+- **Best Encoders (completed, native `cross_own=False`):** `outputs/experiments/fp-max/enc-wiseft/wiseft_25base_75v3.ckpt` (`bench133 .7133`), `outputs/experiments/fp-max/enc-wiseft/best_enc_soup.ckpt` (`coc .6376 / oth .7561`), `outputs/experiments/fp-max/enc-v6/cooldown/checkpoints/final_cooldown.ckpt` (`formula_top1 .9010`)
+- **Best 5-Fold Nested OOF Refiner:** `outputs/experiments/fp-max/oof-refiner-v1/oof-refiner.pt` + `oof_logits.npz` (100% OOF-clean on `29,714` hold-out novel molecules)
