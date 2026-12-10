@@ -1,6 +1,8 @@
 import json
 import math
-from dataclasses import dataclass
+import multiprocessing
+import time
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 
@@ -17,14 +19,15 @@ from enveda_casmi.crossencoder.derivatives import TRANSFORMS
 from enveda_casmi.data.spectra import mass_corrections
 from enveda_casmi.formulas import EXACT_MASSES
 from enveda_casmi.specflux.chemistry import (
-    ACTIVATION_CLASSES,
     ACTIVATION_TO_ID,
     ADDUCT_TO_ID,
+    ELEMENT_TO_ID,
     FRAG_SCALARS_DIM,
-    INSTRUMENT_CLASSES,
     INSTRUMENT_TO_ID,
+    MAX_ATOMS,
     MAX_CARRIERS,
     NUM_DH,
+    OTHER_ELEMENT,
     PRECURSOR_SHIFT_TABLE,
     TEST_ADDUCTS,
     ChannelCVocab,
@@ -1810,6 +1813,132 @@ def _regioisomer_edits(
     return out
 
 
+_POOL_BUCKETS: dict[int, list[tuple[str, str]]] = {}
+_POOL_BANNED: set[str] = set()
+_POOL_GEN = None
+_POOL_FP_CACHE: dict[str, set[int]] = {}
+_POOL_FORM_CACHE: dict[str, tuple[tuple[int, ...], bool] | None] = {}
+_LAYOUT_VOCAB_C: ChannelCVocab | None = None
+
+
+def _mol_formula_and_fp(
+    smi: str,
+) -> tuple[tuple[tuple[int, ...], bool] | None, set[int]]:
+    if smi in _POOL_FORM_CACHE and smi in _POOL_FP_CACHE:
+        return _POOL_FORM_CACHE[smi], _POOL_FP_CACHE[smi]
+    try:
+        raw = Chem.MolFromSmiles(smi)
+    except (ValueError, RuntimeError, TypeError):
+        raw = None
+    if raw is None:
+        _POOL_FORM_CACHE[smi] = None
+        _POOL_FP_CACHE[smi] = set()
+        return None, set()
+    try:
+        mol = Chem.RemoveHs(raw)
+    except (ValueError, RuntimeError, TypeError):
+        _POOL_FORM_CACHE[smi] = None
+        _POOL_FP_CACHE[smi] = set()
+        return None, set()
+    n_atoms = mol.GetNumAtoms()
+    if n_atoms < 1 or n_atoms > MAX_ATOMS or len(Chem.GetMolFrags(mol)) != 1:
+        _POOL_FORM_CACHE[smi] = None
+        _POOL_FP_CACHE[smi] = set()
+        return None, set()
+    counts = [0] * (1 + OTHER_ELEMENT)
+    has_other = False
+    for atom in mol.GetAtoms():
+        counts[0] += int(atom.GetTotalNumHs())
+        eid = ELEMENT_TO_ID.get(atom.GetSymbol(), OTHER_ELEMENT)
+        if eid < OTHER_ELEMENT:
+            counts[eid + 1] += 1
+        else:
+            has_other = True
+    f_val = (tuple(counts), has_other)
+    bits = set(_POOL_GEN.GetFingerprint(mol).GetOnBits())
+    _POOL_FORM_CACHE[smi] = f_val
+    _POOL_FP_CACHE[smi] = bits
+    return f_val, bits
+
+
+def _init_pool_worker(
+    buckets: dict[int, list[tuple[str, str]]], banned: set[str]
+) -> None:
+    global _POOL_BUCKETS, _POOL_BANNED, _POOL_GEN, _POOL_FP_CACHE, _POOL_FORM_CACHE
+    _POOL_BUCKETS = buckets
+    _POOL_BANNED = banned
+    _POOL_GEN = morgan_generator(2, 2048)
+    _POOL_FP_CACHE = {}
+    _POOL_FORM_CACHE = {}
+
+
+def _mine_truth_pool_worker(
+    task: tuple[str, str, float, int],
+) -> tuple[tuple[str, str, float], list[str]]:
+    truth_smi, mk14, mass, top_tanimoto = task
+    mbin = math.floor(mass * 2000.0 + 0.5)
+    pool = (
+        _POOL_BUCKETS.get(mbin - 1, [])
+        + _POOL_BUCKETS.get(mbin, [])
+        + _POOL_BUCKETS.get(mbin + 1, [])
+    )
+    truth_form, truth_bits = _mol_formula_and_fp(truth_smi)
+    if not truth_bits or truth_form is None:
+        return (truth_smi, mk14, mass), []
+
+    scored_pool: list[tuple[float, str]] = []
+    seen_mk = {mk14}
+    for cand_mk14, smi in pool:
+        if cand_mk14 in seen_mk or cand_mk14 in _POOL_BANNED:
+            continue
+        cand_form, dbits = _mol_formula_and_fp(smi)
+        if cand_form != truth_form or not dbits:
+            continue
+        seen_mk.add(cand_mk14)
+        inter = len(truth_bits & dbits)
+        union = len(truth_bits | dbits)
+        tan = inter / union if union else 0.0
+        scored_pool.append((tan, smi))
+        if len(scored_pool) >= 256:
+            break
+
+    scored_pool.sort(key=lambda x: -x[0])
+    cands = [smi for _, smi in scored_pool[:top_tanimoto]]
+    for rs in _regioisomer_edits(truth_smi, mk14, _POOL_BANNED, max_edits=2):
+        if rs not in cands:
+            r_form, _ = _mol_formula_and_fp(rs)
+            if r_form == truth_form:
+                cands.append(rs)
+    return (truth_smi, mk14, mass), cands
+
+
+def _init_layout_worker(vocab_c: ChannelCVocab | None) -> None:
+    global _LAYOUT_VOCAB_C
+    _LAYOUT_VOCAB_C = vocab_c
+
+
+def _featurize_layout_worker(
+    task: tuple[str, list[tuple[int, int]]],
+) -> tuple[
+    str,
+    MolGraph | None,
+    CleavedMol | None,
+    dict[tuple[int, int], SparseSpecLayout],
+]:
+    smi, cond_pairs = task
+    g = featurize_molecule(smi)
+    if g is None:
+        return smi, None, None, {}
+    cl = cleave_lability_sorted(g)
+    layouts = {
+        (aid, act_id): build_sparse_layout(cl, aid, act_id, _LAYOUT_VOCAB_C)
+        for aid, act_id in cond_pairs
+    }
+    g_slim = replace(g, mol=None)
+    cl_slim = replace(cl, graph=g_slim)
+    return smi, g_slim, cl_slim, layouts
+
+
 def mine_stage2_hard_isomers(
     store: SpectrumBundleStore,
     data_root: Path,
@@ -1818,7 +1947,10 @@ def mine_stage2_hard_isomers(
     top_tanimoto: int = 32,
     keep_k: int = 8,
     seed: int = 42,
+    workers: int = 12,
+    chunk_size: int = 4_000,
 ) -> list[tuple[str, list[str]]]:
+    t_start = time.perf_counter()
     rng = np.random.default_rng(seed)
     banned = store.banned_keys
     struct_dir = find_prepared_dir(data_root, "structures-v2")
@@ -1842,67 +1974,36 @@ def mine_stage2_hard_isomers(
     if len(indices) > max_bundles:
         indices = rng.choice(indices, size=max_bundles, replace=False, p=store.weights)
 
-    gen = morgan_generator(2, 2048)
-    fp_cache: dict[str, set[int]] = {}
+    sampled_bundles = [store.bundles[i] for i in indices.tolist()]
+    truth_keys = sorted(
+        {(b["smiles"], b["mk14"], float(b["mass"])) for b in sampled_bundles}
+    )
+    tasks_p1 = [(smi, mk14, mass, top_tanimoto) for smi, mk14, mass in truth_keys]
 
-    def fp_bits(smi: str) -> set[int]:
-        if smi not in fp_cache:
-            m = Chem.MolFromSmiles(smi)
-            fp_cache[smi] = (
-                set() if m is None else set(gen.GetFingerprint(m).GetOnBits())
-            )
-        return fp_cache[smi]
-
-    formula_cache: dict[str, tuple[tuple[int, ...], bool] | None] = {}
-
-    def get_formula(smi: str) -> tuple[tuple[int, ...], bool] | None:
-        if smi not in formula_cache:
-            g = featurize_molecule(smi)
-            formula_cache[smi] = (
-                None
-                if g is None
-                else (tuple(g.parent_formula.tolist()), g.parent_has_other)
-            )
-        return formula_cache[smi]
+    cands_by_truth: dict[tuple[str, str, float], list[str]] = {}
+    if workers > 1 and len(tasks_p1) > 1:
+        with multiprocessing.get_context("spawn").Pool(
+            workers, initializer=_init_pool_worker, initargs=(buckets, banned)
+        ) as pool:
+            for k, v in pool.map(_mine_truth_pool_worker, tasks_p1, chunksize=64):
+                cands_by_truth[k] = v
+    else:
+        _init_pool_worker(buckets, banned)
+        for task in tasks_p1:
+            k, v = _mine_truth_pool_worker(task)
+            cands_by_truth[k] = v
 
     pending: list[tuple[dict, list[str]]] = []
-    for b_idx in indices.tolist():
-        b = store.bundles[b_idx]
-        mbin = math.floor(b["mass"] * 2000.0 + 0.5)
-        pool = (
-            buckets.get(mbin - 1, [])
-            + buckets.get(mbin, [])
-            + buckets.get(mbin + 1, [])
-        )
-        truth_bits = fp_bits(b["smiles"])
-        truth_form = get_formula(b["smiles"])
-        if not truth_bits or truth_form is None:
-            continue
-        scored_pool: list[tuple[float, str]] = []
-        seen_mk = {b["mk14"]}
-        for mk14, smi in pool:
-            if mk14 in seen_mk or mk14 in banned:
-                continue
-            if get_formula(smi) != truth_form:
-                continue
-            seen_mk.add(mk14)
-            dbits = fp_bits(smi)
-            if not dbits:
-                continue
-            inter = len(truth_bits & dbits)
-            union = len(truth_bits | dbits)
-            tan = inter / union if union else 0.0
-            scored_pool.append((tan, smi))
-            if len(scored_pool) >= 256:
-                break
-        scored_pool.sort(key=lambda x: -x[0])
-        cands = [smi for _, smi in scored_pool[:top_tanimoto]]
-        regio = _regioisomer_edits(b["smiles"], b["mk14"], banned, max_edits=2)
-        for rs in regio:
-            if rs not in cands and get_formula(rs) == truth_form:
-                cands.append(rs)
+    for b in sampled_bundles:
+        cands = cands_by_truth.get((b["smiles"], b["mk14"], float(b["mass"])), [])
         if cands:
             pending.append((b, cands))
+
+    print(
+        f"Stage-2 pool mining: {len(truth_keys):,} unique truths -> "
+        f"{len(pending):,} non-empty bundles in {time.perf_counter() - t_start:.1f}s "
+        f"({workers} workers)"
+    )
 
     results: list[tuple[str, list[str]]] = []
     if predictor is None:
@@ -1910,45 +2011,125 @@ def mine_stage2_hard_isomers(
             results.append((b["bundle_key"], cands[:keep_k]))
         return results
 
-    chunk_size = 2000
-    for c_start in range(0, len(pending), chunk_size):
-        p_chunk = pending[c_start : c_start + chunk_size]
-        chunk_smis = sorted(
-            {smi for _, cands in p_chunk if len(cands) > keep_k for smi in cands}
+    vocab_c = predictor.vocabs[0]
+    t_score_start = time.perf_counter()
+    n_chunks = (len(pending) + chunk_size - 1) // chunk_size
+
+    def score_chunk(p_chunk: list[tuple[dict, list[str]]], layout_pool, c_idx: int):
+        t_c0 = time.perf_counter()
+        smi_pairs: dict[str, set[tuple[int, int]]] = {}
+        need_score = []
+        for p_idx, (b, cands) in enumerate(p_chunk):
+            if len(cands) > keep_k:
+                need_score.append((p_idx, b, cands))
+                pair = (int(b["adduct_id"]), int(b["activation_id"]))
+                for smi in cands:
+                    smi_pairs.setdefault(smi, set()).add(pair)
+
+        if not need_score:
+            for b, cands in p_chunk:
+                results.append((b["bundle_key"], cands[:keep_k]))
+            return
+
+        l_tasks = [(smi, sorted(pairs)) for smi, pairs in smi_pairs.items()]
+        if layout_pool is not None:
+            l_out = layout_pool.map(_featurize_layout_worker, l_tasks, chunksize=32)
+        else:
+            l_out = [_featurize_layout_worker(t) for t in l_tasks]
+
+        t_c1 = time.perf_counter()
+        parsed_by_smi: dict[str, tuple[MolGraph, CleavedMol]] = {}
+        layouts_by_key: dict[tuple[str, int, int], SparseSpecLayout] = {}
+        enc_smis: list[str] = []
+        enc_graphs: list[MolGraph] = []
+        for smi, g_slim, cl_slim, lay_map in l_out:
+            if g_slim is None or cl_slim is None:
+                continue
+            parsed_by_smi[smi] = (g_slim, cl_slim)
+            enc_smis.append(smi)
+            enc_graphs.append(g_slim)
+            for (aid, act_id), ly in lay_map.items():
+                layouts_by_key[(smi, aid, act_id)] = ly
+
+        encoded_cache = (
+            predictor.encode_unique_molecules(
+                enc_graphs, batch_size=128, model_indices=[0]
+            )[0]
+            if enc_graphs
+            else []
         )
-        chunk_cache = (
-            predictor.prepare_candidate_cache(chunk_smis, batch_size=64)
-            if chunk_smis
-            else None
-        )
-        for b, cands in p_chunk:
-            if len(cands) > keep_k and chunk_cache is not None:
-                queries = []
-                for sp in b["spectra"]:
-                    raw_m, raw_i = store.get_spectrum_peaks(
-                        sp["source"], sp["row"], sp.get("peak_shift", 0.0)
-                    )
-                    queries.append(
-                        {
-                            "mzs": raw_m,
-                            "intensities": raw_i,
-                            "ce_steps": sp["ce_steps"],
-                            "adduct": TEST_ADDUCTS[b["adduct_id"]],
-                            "activation": ACTIVATION_CLASSES[b["activation_id"]],
-                            "instrument": INSTRUMENT_CLASSES[b["instrument_id"]],
-                            "timstof": b["instrument_id"] == 1,
-                            "precursor_mz": sp["precursor_mz"],
-                        }
-                    )
-                cand_scores, _ = predictor.score_smiles_against_queries(
-                    cands, queries, cache=chunk_cache
+        smi_to_enc_idx = {smi: i for i, smi in enumerate(enc_smis)}
+        t_c2 = time.perf_counter()
+
+        bundle_specs: list[dict] = []
+        for _, b, cands in need_score:
+            obs_mzs, obs_probs, prec_survs, tau_ms, ce_lists = [], [], [], [], []
+            for sp in b["spectra"]:
+                raw_m, raw_i = store.get_spectrum_peaks(
+                    sp["source"], sp["row"], sp.get("peak_shift", 0.0)
                 )
-                order = np.argsort(-cand_scores)[:keep_k]
+                fm, fp, ps, tm = _filter_peaks_arr(raw_m, raw_i, sp["precursor_mz"])
+                obs_mzs.append(fm)
+                obs_probs.append(fp)
+                prec_survs.append(ps)
+                tau_ms.append(tm)
+                ce_lists.append(list(sp["ce_steps"][:MAX_CE_STEPS]))
+            bundle_specs.append(
+                {
+                    "cands": cands,
+                    "adduct_id": int(b["adduct_id"]),
+                    "activation_id": int(b["activation_id"]),
+                    "instrument_id": int(b["instrument_id"]),
+                    "obs_mzs": obs_mzs,
+                    "obs_probs": obs_probs,
+                    "ce_steps": ce_lists,
+                    "prec_surv": prec_survs,
+                    "tau_m": tau_ms,
+                    "precursor_mz": float(b["spectra"][0]["precursor_mz"]),
+                }
+            )
+
+        scored_lists = predictor.score_bundles_batched(
+            bundle_specs,
+            parsed_by_smi,
+            layouts_by_key,
+            encoded_cache,
+            smi_to_enc_idx,
+            model_idx=0,
+            base_graph_batch=128,
+        )
+        score_map = {
+            p_idx: arr
+            for (p_idx, _, _), arr in zip(need_score, scored_lists, strict=True)
+        }
+        for p_idx, (b, cands) in enumerate(p_chunk):
+            if p_idx in score_map:
+                order = np.argsort(-score_map[p_idx])[:keep_k]
                 picked = [cands[i] for i in order]
             else:
                 picked = cands[:keep_k]
             if picked:
                 results.append((b["bundle_key"], picked))
+
+        t_c3 = time.perf_counter()
+        done_b = min(len(pending), (c_idx + 1) * chunk_size)
+        elapsed_s = t_c3 - t_score_start
+        eta_min = (elapsed_s * (len(pending) - done_b) / max(done_b, 1)) / 60.0
+        print(
+            f"Stage-2 score chunk {c_idx + 1}/{n_chunks} | {done_b:,}/{len(pending):,} | "
+            f"cpu={t_c1 - t_c0:.1f}s enc={t_c2 - t_c1:.1f}s score={t_c3 - t_c2:.1f}s | ETA={eta_min:.1f}m"
+        )
+
+    if workers > 1 and pending:
+        with multiprocessing.get_context("spawn").Pool(
+            workers, initializer=_init_layout_worker, initargs=(vocab_c,)
+        ) as layout_pool:
+            for c_idx, c_start in enumerate(range(0, len(pending), chunk_size)):
+                score_chunk(pending[c_start : c_start + chunk_size], layout_pool, c_idx)
+    else:
+        _init_layout_worker(vocab_c)
+        for c_idx, c_start in enumerate(range(0, len(pending), chunk_size)):
+            score_chunk(pending[c_start : c_start + chunk_size], None, c_idx)
     return results
 
 

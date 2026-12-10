@@ -256,7 +256,7 @@ def bucket_width(num_atoms: int) -> int:
 
 @dataclass(frozen=True)
 class MolGraph:
-    mol: Chem.Mol
+    mol: Chem.Mol | None
     atoms: np.ndarray
     charges: np.ndarray
     hydrogens: np.ndarray

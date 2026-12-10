@@ -11,6 +11,7 @@ from enveda_casmi.specflux.chemistry import (
     ChannelCVocab,
     CleavedMol,
     MolGraph,
+    SparseSpecLayout,
     bucket_width,
     build_sparse_layout,
     cleave_lability_sorted,
@@ -18,10 +19,12 @@ from enveda_casmi.specflux.chemistry import (
 )
 from enveda_casmi.specflux.data import (
     MAX_SPECTRA_PER_BUNDLE,
+    _collate_spectra_fields,
     _filter_peaks_arr,
     _truncate_ce_steps,
     classify_instrument,
     collate_candidate_graphs,
+    width_scaled_batch_size,
 )
 from enveda_casmi.specflux.model import (
     EnergyDepthClassifier,
@@ -634,3 +637,163 @@ class SpecFluxPredictor:
             cov = float(np.mean(truth_covs)) if truth_covs else 0.0
             return raw_scores, z_scores, cov
         return raw_scores, z_scores
+
+    @torch.inference_mode()
+    def score_bundles_batched(
+        self,
+        bundle_specs: list[dict],
+        parsed_by_smi: dict[str, tuple[MolGraph, CleavedMol]],
+        layouts_by_key: dict[tuple[str, int, int], SparseSpecLayout],
+        encoded_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        smi_to_enc_idx: dict[str, int],
+        model_idx: int = 0,
+        base_graph_batch: int = 128,
+    ) -> list[np.ndarray]:
+        scores_out = [
+            np.full(len(bs["cands"]), -1e9, dtype=np.float64) for bs in bundle_specs
+        ]
+        width_groups: dict[int, list[tuple[int, list[tuple[int, str]]]]] = {}
+        for bi, bs in enumerate(bundle_specs):
+            aid = int(bs["adduct_id"])
+            act_id = int(bs["activation_id"])
+            valid_slots = [
+                (ci, smi)
+                for ci, smi in enumerate(bs["cands"])
+                if smi in parsed_by_smi
+                and smi in smi_to_enc_idx
+                and (smi, aid, act_id) in layouts_by_key
+            ]
+            if not valid_slots or not any(len(m) > 0 for m in bs["obs_mzs"]):
+                continue
+            max_n = max(len(parsed_by_smi[smi][0].atoms) for _, smi in valid_slots)
+            w = bucket_width(max_n)
+            width_groups.setdefault(w, []).append((bi, valid_slots))
+
+        if not width_groups:
+            return scores_out
+
+        c_dtype = encoded_cache[0][0].dtype
+        dim_n = encoded_cache[0][1].shape[-1]
+        dim_e = encoded_cache[0][2].shape[-1]
+
+        for w in sorted(width_groups):
+            entries = width_groups[w]
+            max_graphs = max(34, width_scaled_batch_size(w, base_graph_batch))
+            batches: list[list[tuple[int, list[tuple[int, str]]]]] = []
+            cur_batch: list[tuple[int, list[tuple[int, str]]]] = []
+            cur_g = 0
+            for item in entries:
+                ng = len(item[1])
+                if cur_batch and cur_g + ng > max_graphs:
+                    batches.append(cur_batch)
+                    cur_batch = [item]
+                    cur_g = ng
+                else:
+                    cur_batch.append(item)
+                    cur_g += ng
+            if cur_batch:
+                batches.append(cur_batch)
+
+            for batch_bundles in batches:
+                flat_items: list[dict] = []
+                flat_enc: list[int] = []
+                flat_n: list[int] = []
+                owner_list: list[int] = []
+                spec_items: list[dict] = []
+                slot_map: list[tuple[int, int]] = []
+                for q_i, (bi, valid_slots) in enumerate(batch_bundles):
+                    bs = bundle_specs[bi]
+                    aid = int(bs["adduct_id"])
+                    act_id = int(bs["activation_id"])
+                    inst_id = int(bs["instrument_id"])
+                    spec_items.append(
+                        {
+                            "obs_mzs": bs["obs_mzs"],
+                            "obs_probs": bs["obs_probs"],
+                            "ce_steps": bs["ce_steps"],
+                            "prec_surv": bs["prec_surv"],
+                            "tau_m": bs["tau_m"],
+                            "precursor_mz": bs["precursor_mz"],
+                        }
+                    )
+                    for orig_ci, smi in valid_slots:
+                        g, cl = parsed_by_smi[smi]
+                        ly = layouts_by_key[(smi, aid, act_id)]
+                        flat_items.append(
+                            {
+                                "graph": g,
+                                "cleaved": cl,
+                                "layout": ly,
+                                "adduct_id": aid,
+                                "activation_id": act_id,
+                                "instrument_id": inst_id,
+                            }
+                        )
+                        flat_enc.append(smi_to_enc_idx[smi])
+                        flat_n.append(len(g.atoms))
+                        owner_list.append(q_i)
+                        slot_map.append((bi, orig_ci))
+
+                collated = collate_candidate_graphs(flat_items)
+                spec_fields = _collate_spectra_fields(spec_items)
+                total_g = len(flat_items)
+                max_n = int(collated["atoms"].shape[1])
+
+                mg_cpu = torch.stack([encoded_cache[e_i][0] for e_i in flat_enc])
+                nd_cpu = torch.zeros((total_g, max_n, dim_n), dtype=c_dtype)
+                ed_cpu = torch.zeros((total_g, max_n, max_n, dim_e), dtype=c_dtype)
+                for row_i, (e_i, n_at) in enumerate(zip(flat_enc, flat_n, strict=True)):
+                    nd_cpu[row_i, :n_at] = encoded_cache[e_i][1]
+                    ed_cpu[row_i, :n_at, :n_at] = encoded_cache[e_i][2]
+
+                mg_b = mg_cpu.to(device=self.device, dtype=torch.float32)
+                nd_b = nd_cpu.to(device=self.device, dtype=torch.float32)
+                ed_b = ed_cpu.to(device=self.device, dtype=torch.float32)
+                owner = torch.tensor(owner_list, device=self.device, dtype=torch.long)
+
+                ce_vals_b = spec_fields["ce_vals"].to(self.device)[owner]
+                ce_mask_b = spec_fields["ce_mask"].to(self.device)[owner]
+                obs_mz_b = spec_fields["obs_mz"].to(self.device)[owner]
+                obs_prob_b = spec_fields["obs_prob"].to(self.device)[owner]
+                obs_mask_b = spec_fields["obs_mask"].to(self.device)[owner]
+                prec_surv_b = spec_fields["prec_surv"].to(self.device)[owner]
+                tau_m_b = spec_fields["tau_m"].to(self.device)[owner]
+                spec_mask_b = spec_fields["spec_mask"].to(self.device)[owner]
+                prec_mz_b = spec_fields["precursor_mz"].to(self.device)[owner]
+
+                preds = self._predict_collated(
+                    collated,
+                    ce_vals_b,
+                    ce_mask_b,
+                    obs_mz_b,
+                    obs_prob_b,
+                    obs_mask_b,
+                    prec_mz_b,
+                    prec_surv_b,
+                    model_idx=model_idx,
+                    cached_backbone=(mg_b, nd_b, ed_b),
+                    has_missing_ce=spec_fields["has_missing_ce"],
+                )
+                flat_scores = (
+                    score_candidate_bundle(
+                        preds,
+                        preds["bin_mz"],
+                        preds["bin_valid"],
+                        obs_mz_b,
+                        obs_prob_b,
+                        obs_mask_b,
+                        tau_m_b,
+                        prec_surv_b,
+                        ce_vals_b,
+                        ce_mask_b,
+                        spec_mask_b,
+                        precursor_mz=prec_mz_b,
+                        has_multi_ce=spec_fields["has_multi_ce"],
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
+                for row_i, (bi, orig_ci) in enumerate(slot_map):
+                    scores_out[bi][orig_ci] = float(flat_scores[row_i])
+        return scores_out

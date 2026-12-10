@@ -310,6 +310,9 @@ class MineStage2(BaseModel):
     keep_k: int = Field(
         default=8, gt=0, le=16, description="Hard isomers kept per bundle"
     )
+    workers: int = Field(
+        default=12, ge=0, description="CPU worker processes for Stage-2 mining"
+    )
     seed: int = Field(default=42, description="Random seed")
 
     def cli_cmd(self) -> None:
@@ -329,6 +332,7 @@ class MineStage2(BaseModel):
             max_bundles=self.max_bundles,
             keep_k=self.keep_k,
             seed=self.seed,
+            workers=self.workers,
         )
         save_stage2_lists(lists, out_path)
         print(f"Mined {len(lists):,} Stage-2 isomer lists -> {out_path}")
