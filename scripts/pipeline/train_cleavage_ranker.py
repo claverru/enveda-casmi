@@ -262,14 +262,18 @@ class Prepare(BaseModel):
     model_config = describe(
         "Build the list cache: spectra arrays, same-formula rivals ranked by S98's "
         "strictly out-of-fold scores (score_s98_oof.py), FormulaIndex COCONUT "
-        "top-ups, fold 0 validation lists on S98's top same-formula rivals, rival "
-        "similarity and the leak report"
+        "top-ups, held-out fold validation lists on S98's top same-formula rivals, "
+        "rival similarity and the leak report"
     )
 
     output: Path = Field(default=DATA, description="New cache directory")
+    val_fold: int = Field(
+        default=0, ge=0, le=4, description="Held-out fold for validation"
+    )
+    device: str = Field(default="cpu", description="Device for FormulaIndex build")
 
     def cli_cmd(self) -> None:
-        prepare(self.output, torch.device("cuda"))
+        prepare(self.output, torch.device(self.device), val_fold=self.val_fold)
 
 
 class Profile(BaseModel):
@@ -521,7 +525,7 @@ class TrainCleavageRankerCLI(CLISettings):
     model_config = describe(
         "Peak-indexed cleavage-grounded top-25 isomer ranker on the pretrained "
         "GraphEncoder and GeMS-A spectrum backbone: prepare builds the same-formula "
-        "list cache (fold 1-4 definitive holdouts, fold 0 validation), profile runs "
+        "list cache for any held-out fold (--val-fold 0..4), profile runs "
         "the smoke and timings, fit trains and exports cleavage-ranker.pt"
     )
 

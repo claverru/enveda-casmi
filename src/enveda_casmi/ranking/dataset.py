@@ -44,10 +44,13 @@ from enveda_casmi.ranking.cleavage import (
 RDLogger.DisableLog("rdApp.*")
 
 RUNS = Path("outputs/experiments/one-model-ranker")
-TRAIN_FOLDS = (1, 2, 3, 4)
-VALIDATION_FOLD = 0
-TRAIN_ROOTS = tuple(RUNS / f"fold{fold}-definitive/holdout" for fold in TRAIN_FOLDS)
-VALIDATION_ROOT = RUNS / "fold0-definitive-v2/holdout"
+FOLD_ROOTS = (
+    RUNS / "fold0-definitive-v2/holdout",
+    RUNS / "fold1-definitive/holdout",
+    RUNS / "fold2-definitive/holdout",
+    RUNS / "fold3-definitive/holdout",
+    RUNS / "fold4-definitive/holdout",
+)
 S98_OOF = Path("outputs/experiments/cleavage-ranker/s98-oof")
 INNER_FOLDS = 5
 PACK = Path("packs/definitive")
@@ -99,6 +102,7 @@ MISSING_ENERGY = -1.0
 FINGERPRINT = morgan_generator(2, 2048)
 ITEMS = "items.parquet"
 STRUCTURES = "structures.parquet"
+BLOCKED = "blocked.parquet"
 MANIFEST = "manifest.json"
 SPECTRUM_ARRAYS = ("mzs", "intensities", "precursors", "adducts", "energies", "spans")
 
@@ -485,24 +489,29 @@ def rival_similarity(directory: Path) -> dict:
     }
 
 
-def prepare(output: Path, device: torch.device) -> None:
+def prepare(output: Path, device: torch.device, val_fold: int = 0) -> None:
     from enveda_casmi.data.isomer_pretraining import formula_index
 
+    if not 0 <= val_fold < len(FOLD_ROOTS):
+        raise ValueError(
+            f"val_fold must be in 0..{len(FOLD_ROOTS) - 1}, got {val_fold}"
+        )
+    train_folds = tuple(fold for fold in range(len(FOLD_ROOTS)) if fold != val_fold)
+    train_roots = tuple(FOLD_ROOTS[fold] for fold in train_folds)
+    validation_root = FOLD_ROOTS[val_fold]
     output.mkdir(parents=True, exist_ok=False)
     bench = bench_keys()
-    held_fold = fold_keys(VALIDATION_ROOT)
+    held_fold = fold_keys(validation_root)
     excluded = bench | held_fold
     table = StructureTable({}, [], [])
     parts = [
         fold_items(root, fold, source, output, excluded, table)
         for source, (fold, root) in enumerate(
-            tqdm(list(zip(TRAIN_FOLDS, TRAIN_ROOTS, strict=True)), desc="folds")
+            tqdm(list(zip(train_folds, train_roots, strict=True)), desc="folds")
         )
     ]
     validation = validation_pick(
-        fold_items(
-            VALIDATION_ROOT, VALIDATION_FOLD, len(TRAIN_ROOTS), output, bench, table
-        ),
+        fold_items(validation_root, val_fold, len(train_roots), output, bench, table),
         bench,
     )
     items = pl.concat(
@@ -529,7 +538,7 @@ def prepare(output: Path, device: torch.device) -> None:
     )
     train_keys = set(items.filter(pl.col("split") == "train")["metric_key"].to_list())
     bench_sets = {
-        "fold0": held_fold,
+        f"fold{val_fold}": held_fold,
         "bench-ood": set(
             pl.read_parquet(BENCH_KEYS, columns=["ik14"])["ik14"].to_list()
         ),
@@ -543,7 +552,7 @@ def prepare(output: Path, device: torch.device) -> None:
         },
     }
     raw = set()
-    for root in TRAIN_ROOTS:
+    for root in train_roots:
         raw |= fold_keys(root)
     items.drop("truth_smiles", "truth_key", "truth_formula").write_parquet(
         output / ITEMS
@@ -555,6 +564,7 @@ def prepare(output: Path, device: torch.device) -> None:
             "documented": table.documented,
         }
     ).write_parquet(output / STRUCTURES)
+    pl.DataFrame({"key": sorted(excluded)}).write_parquet(output / BLOCKED)
     checked = items.filter(pl.col("split") == "validation")
     wrong = checked.select(
         pl.col("rival_ranks").list.slice(0, DECOYS).list.min() < pl.col("truth_rank")
@@ -562,13 +572,15 @@ def prepare(output: Path, device: torch.device) -> None:
     (output / MANIFEST).write_text(
         json.dumps(
             {
+                "val_fold": val_fold,
+                "train_folds": list(train_folds),
                 "train_items": int((items["split"] == "train").sum()),
                 "train_keys": len(train_keys),
                 "validation_items": int((items["split"] == "validation").sum()),
                 "structures": len(table.smiles),
                 "overlap_before_exclusion": overlap_report(raw, bench_sets),
                 "overlap": overlap_report(train_keys, bench_sets),
-                "roots": [str(root) for root in (*TRAIN_ROOTS, VALIDATION_ROOT)],
+                "roots": [str(root) for root in (*train_roots, validation_root)],
                 "s98_oof": str(S98_OOF),
                 "validation_s98_wrong": float(wrong.mean()),
                 "rival_similarity": rival_similarity(output),
@@ -747,7 +759,7 @@ class Lists(Dataset):
         self.derivative_decoys = derivative_decoys and self.training
         self.mode = mode
         self.blocked: set[str] = (
-            bench_keys() | fold_keys(VALIDATION_ROOT)
+            set(pl.read_parquet(directory / BLOCKED)["key"].to_list())
             if self.derivative_decoys
             else set()
         )
