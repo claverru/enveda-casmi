@@ -13,12 +13,18 @@ from pydantic import Field
 from pydantic_settings import CliApp
 from rdkit import Chem
 
+from enveda_casmi.chemistry import metric_key
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.modeling.graph_encoder import load_graph_encoder
 from enveda_casmi.specflux.chemistry import (
     ADDUCT_TO_ID,
+    CARRIER_H2O_LOSS,
+    DH_VALUES,
     MIN_ION_MASS,
+    NL_FORMULA_VECS,
     NL_NAMES,
+    PRECURSOR_SHIFT_TABLE,
+    PROTON_MASS,
     build_sparse_layout,
     cleave_lability_sorted,
     featurize_molecule,
@@ -26,22 +32,30 @@ from enveda_casmi.specflux.chemistry import (
 from enveda_casmi.specflux.data import (
     Stage1BundleDataset,
     Stage2ListDataset,
+    _regioisomer_edits,
     banned_keys_for_fold,
     collate_stage1,
     collate_stage2,
     find_prepared_dir,
     load_fold_training_bundles,
     mine_channel_c_vocab,
+    split_val_bundles,
 )
 from enveda_casmi.specflux.inference import SpecFluxPredictor
-from enveda_casmi.specflux.model import SpecFluxConfig, SpecFluxModel
+from enveda_casmi.specflux.model import (
+    MISSING_CE_GRID_EAD,
+    SpecFluxConfig,
+    SpecFluxModel,
+)
 from enveda_casmi.specflux.scoring import (
     fit_energy_depth_classifier,
     resolve_batch_energies,
+    score_spectrum_pair,
 )
-from enveda_casmi.specflux.trainer import SpecFluxLightningModule, SpecFluxTrainSettings
-
-os_env_guard = True
+from enveda_casmi.specflux.trainer import (
+    SpecFluxLightningModule,
+    SpecFluxTrainSettings,
+)
 
 
 def _worker_prep(args: tuple[str, int, int]) -> tuple[bool, int, int, float, int]:
@@ -86,14 +100,18 @@ def _check_smarts_specificity() -> dict[str, list[str]]:
 
 
 def _check_dehydrated_carriers(
-    data_root: Path, banned: set[str], max_specs: int = 200
+    data_root: Path, fold: int, banned: set[str], max_specs: int = 200
 ) -> dict[str, float]:
     spec_dir = find_prepared_dir(data_root, "spectra-v3")
     struct_dir = find_prepared_dir(data_root, "structures-v2")
     roles_dir = find_prepared_dir(data_root, "roles-v2")
+    roles_path = (
+        roles_dir / "roles.parquet"
+        if fold == 0
+        else roles_dir / f"fold-{fold}" / "roles.parquet"
+    )
     roles = pl.read_parquet(
-        roles_dir / "roles.parquet",
-        columns=["structure", "metric_key", "smiles", "role"],
+        roles_path, columns=["structure", "metric_key", "smiles", "role"]
     ).filter(pl.col("role") == "training")
     labels = pl.read_parquet(
         struct_dir / "labels.parquet", columns=["normalized_smiles", "structure"]
@@ -151,19 +169,24 @@ def _check_dehydrated_carriers(
     return {
         "n_spectra": float(len(shares)),
         "mean_total_explained": float(np.mean(shares)) if shares else 0.0,
-        "mean_dehyd_carrier_share": float(np.mean(dehyd_shares))
-        if dehyd_shares
-        else 0.0,
+        "mean_dehyd_carrier_share": (
+            float(np.mean(dehyd_shares)) if dehyd_shares else 0.0
+        ),
     }
 
 
 def _check_coconut_mw500_dropout(
-    data_root: Path, n_samples: int = 500
+    data_root: Path, fold: int, n_samples: int = 500
 ) -> dict[str, float]:
     roles_dir = find_prepared_dir(data_root, "roles-v2")
-    roles = pl.read_parquet(
-        roles_dir / "roles.parquet", columns=["smiles", "mass", "coconut"]
-    ).filter(pl.col("coconut") & (pl.col("mass") >= 500.0))
+    roles_path = (
+        roles_dir / "roles.parquet"
+        if fold == 0
+        else roles_dir / f"fold-{fold}" / "roles.parquet"
+    )
+    roles = pl.read_parquet(roles_path, columns=["smiles", "mass", "coconut"]).filter(
+        pl.col("coconut") & (pl.col("mass") >= 500.0)
+    )
     if roles.height > n_samples:
         roles = roles.sample(n=n_samples, seed=42)
     connected = 0
@@ -195,9 +218,171 @@ def _check_coconut_mw500_dropout(
     }
 
 
-def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
+def _check_p0_p1_regressions(store, data_root: Path) -> None:
+    banned = store.banned_keys
+    train_mks = {b["mk14"] for b in store.bundles} | {
+        b["inchikey14"] for b in store.bundles
+    }
+    for bench in ("bench-ead", "bench-multims2", "bench-ext"):
+        mp = data_root / "prepared" / bench / "molecules.parquet"
+        if mp.exists():
+            for smi, mk in pl.read_parquet(
+                mp, columns=["smiles", "metric_key"]
+            ).iter_rows():
+                cmk = metric_key(smi)
+                assert mk[:14] not in train_mks, f"Leak {bench} metric_key {mk}"
+                if cmk:
+                    assert cmk[:14] not in train_mks, f"Leak {bench} canonical {cmk}"
+    for tm in ("bench-main", "bench-ead-confirm"):
+        mp = (
+            data_root.parent
+            / "outputs"
+            / "experiments"
+            / "team-merge"
+            / tm
+            / "metadata.parquet"
+        )
+        if mp.exists():
+            for mk, mk26, smi in pl.read_parquet(
+                mp, columns=["metric_key", "metric_key_rdkit26", "smiles"]
+            ).iter_rows():
+                assert mk[:14] not in train_mks, f"Leak {tm} mk {mk}"
+                assert mk26[:14] not in train_mks, f"Leak {tm} mk26 {mk26}"
+                cmk = metric_key(smi)
+                if cmk:
+                    assert cmk[:14] not in train_mks, f"Leak {tm} canonical {cmk}"
+
+    for b in store.bundles[:100]:
+        edits = _regioisomer_edits(b["smiles"], b["mk14"], banned, max_edits=2)
+        g_orig = featurize_molecule(b["smiles"])
+        assert g_orig is not None
+        for es in edits:
+            g_ed = featurize_molecule(es)
+            assert g_ed is not None
+            assert np.array_equal(g_ed.parent_formula, g_orig.parent_formula)
+            emk = metric_key(es)
+            assert emk is not None and emk[:14] not in banned
+
+    gluc = featurize_molecule("OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O")
+    assert gluc is not None
+    cl_gluc = cleave_lability_sorted(gluc)
+    ly_nh4 = build_sparse_layout(cl_gluc, ADDUCT_TO_ID["[M+NH4]+"], 0, None)
+    mh_pos = gluc.neutral_mass + PROTON_MASS
+    assert np.min(np.abs(ly_nh4.bin_mz - mh_pos)) < 1e-4
+
+    ly_cl = build_sparse_layout(cl_gluc, ADDUCT_TO_ID["[M+Cl]-"], 0, None)
+    mh_neg = gluc.neutral_mass - PROTON_MASS
+    assert np.min(np.abs(ly_cl.bin_mz - mh_neg)) < 1e-4
+
+    chol = featurize_molecule(
+        "CC(C)CCC[C@@H](C)[C@H]1CC[C@H]2[C@@H]3CC=C4C[C@@H](O)CC[C@]4(C)[C@H]3CC[C@@]21C"
+    )
+    assert chol is not None
+    cl_chol = cleave_lability_sorted(chol)
+    ly_form = build_sparse_layout(cl_chol, ADDUCT_TO_ID["[M+CH2O2-H]-"], 0, None)
+    assert np.min(np.abs(ly_form.bin_mz - (chol.neutral_mass - PROTON_MASS))) < 1e-4
+
+    benz = featurize_molecule("O=C(O)c1ccccc1")
+    assert benz is not None
+    cl_benz = cleave_lability_sorted(benz)
+    ly_benz = build_sparse_layout(cl_benz, ADDUCT_TO_ID["[M-H]-"], 0, None)
+    ai, ci, di = np.nonzero(ly_benz.ab_valid_mask)
+    for a_i, c_i, d_i in zip(ai, ci, di, strict=True):
+        if a_i == 0:
+            continue
+        f_i = ly_benz.active_frag_idx[a_i]
+        k_i = ly_benz.active_nl_idx[a_i]
+        rem_h = (
+            int(cl_benz.frag_formula[f_i, 0])
+            - int(NL_FORMULA_VECS[k_i, 0])
+            - 2 * int(CARRIER_H2O_LOSS[ADDUCT_TO_ID["[M-H]-"], c_i])
+            + int(DH_VALUES[d_i])
+        )
+        assert rem_h >= 1, f"Negative-H ion generated: rem_h={rem_h}"
+
+    pent = featurize_molecule("CCCCCO")
+    assert pent is not None
+    cl_pent = cleave_lability_sorted(pent)
+    ly_pent = build_sparse_layout(cl_pent, ADDUCT_TO_ID["[M-H2O+H]+"], 0, None)
+    max_mz_pent = pent.neutral_mass + float(
+        PRECURSOR_SHIFT_TABLE[ADDUCT_TO_ID["[M-H2O+H]+"]]
+    )
+    assert np.all(ly_pent.bin_mz <= max_mz_pent + 2.01)
+
+    p_lin = torch.zeros((1, 60))
+    p_lin[0, :10] = 0.08
+    p_lin[0, 10:] = 0.004
+    p_sqrt = (torch.sqrt(p_lin + 1e-8) - 1e-4).clamp(min=0.0)
+    p_sqrt = p_sqrt / p_sqrt.sum(dim=-1, keepdim=True)
+    p_exist = torch.cat([torch.full((1, 10), 0.9), torch.full((1, 50), 0.02)], dim=1)
+    pred_mz = torch.linspace(100.0, 218.0, 60).unsqueeze(0)
+    pred_val = torch.ones((1, 60), dtype=torch.bool)
+    obs_prob = torch.full((1, 10), 0.1)
+    obs_val = torch.ones((1, 10), dtype=torch.bool)
+    tau_m = torch.tensor([0.005])
+    s_hit, _ = score_spectrum_pair(
+        p_lin,
+        p_sqrt,
+        p_exist,
+        pred_mz,
+        pred_val,
+        pred_mz[:, :10],
+        obs_prob,
+        obs_val,
+        tau_m,
+    )
+    obs_all, _ = score_spectrum_pair(
+        p_lin,
+        p_sqrt,
+        p_exist,
+        pred_mz,
+        pred_val,
+        pred_mz,
+        torch.full((1, 60), 1.0 / 60.0),
+        torch.ones((1, 60), dtype=torch.bool),
+        tau_m,
+    )
+    assert float(obs_all) > float(s_hit), (
+        f"LLR hit monotonicity broken: {float(obs_all)} <= {float(s_hit)}"
+    )
+
+    zero_sqrt = (torch.sqrt(torch.tensor([0.0]) + 1e-8) - 1e-4).clamp(min=0.0)
+    assert float(zero_sqrt) < 1e-6
+
+    ce_res, _ = resolve_batch_energies(
+        torch.full((1, 1, 1), -1.0),
+        torch.ones((1, 1, 1), dtype=torch.bool),
+        torch.tensor([1]),
+        torch.tensor([1]),
+        torch.tensor([[[100.0]]]),
+        torch.tensor([[[1.0]]]),
+        torch.tensor([[[True]]]),
+        torch.tensor([300.0]),
+        torch.tensor([[0.1]]),
+    )
+    assert torch.allclose(ce_res[0, 0, :5], torch.tensor(MISSING_CE_GRID_EAD))
+
+    m_16 = SpecFluxLightningModule(
+        SpecFluxTrainSettings(stage=1, precision="16-mixed"), pretrained=False
+    )
+    opt_16 = m_16.configure_optimizers()["optimizer"]
+    assert not opt_16.defaults.get("fused", False)
+    print("E2E [0/6] All P0/P1 regression assertions PASSED")
+
+
+def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) -> None:
     t0 = time.perf_counter()
-    energy_clf = fit_energy_depth_classifier(store, max_samples=2000, epochs=5, seed=42)
+    _check_p0_p1_regressions(store, data_root)
+    train_store, val_store = split_val_bundles(store)
+    assert len(val_store.bundles) > 0
+    assert not (
+        {b["mk14"] for b in train_store.bundles}
+        & {b["mk14"] for b in val_store.bundles}
+    )
+
+    energy_clf = fit_energy_depth_classifier(
+        train_store, max_samples=2000, epochs=5, seed=42
+    )
 
     ref_enc = load_graph_encoder(graph_weights, device="cpu").eval()
     cfg = SpecFluxConfig(
@@ -258,17 +443,19 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
         f"Warm-start drift too high: {drift_g}, {drift_n}, {drift_e}"
     )
 
-    multi_ce_idx = [i for i, b in enumerate(store.bundles) if len(b["spectra"]) >= 2][
+    multi_ce_idx = [
+        i for i, b in enumerate(train_store.bundles) if len(b["spectra"]) >= 2
+    ][:4]
+    other_idx = [i for i, b in enumerate(train_store.bundles) if i not in multi_ce_idx][
         :4
     ]
-    other_idx = [i for i, b in enumerate(store.bundles) if i not in multi_ce_idx][:4]
     picked_idx = (multi_ce_idx + other_idx)[:8]
-    ds1 = Stage1BundleDataset(store, vocab_c=vocab_c, dropout_rate=0.0, seed=42)
+    ds1 = Stage1BundleDataset(train_store, vocab_c=vocab_c, dropout_rate=0.0, seed=42)
     items8 = [ds1[i] for i in picked_idx]
     b8 = collate_stage1(items8)
 
     s1_mod = SpecFluxLightningModule(
-        SpecFluxTrainSettings(model=cfg, stage=1),
+        SpecFluxTrainSettings(model=cfg, stage=1, precision="32-true"),
         pretrained=True,
         energy_clf=energy_clf,
     ).train()
@@ -281,9 +468,7 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
             if not p.requires_grad:
                 continue
             if freeze_c and n.startswith("model.channel_c."):
-                assert p.grad is None or float(p.grad.abs().sum()) == 0.0, (
-                    f"Frozen Channel C grad nonzero on {n}"
-                )
+                assert p.grad is None, f"Frozen Channel C grad not None on {n}"
                 continue
             assert p.grad is not None and torch.isfinite(p.grad).all(), (
                 f"Missing/non-finite grad on {n}"
@@ -314,7 +499,7 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
     loss_frozen.backward()
     _check_grads(s1_mod, freeze_c=True)
     print(
-        f"E2E [2/6] Stage-1 (A_C=0) loss={float(loss_frozen):.4f}, non-C grads 100% finite & nonzero"
+        f"E2E [2/6] Stage-1 (A_C=0) loss={float(loss_frozen.detach()):.4f}, channel_c.grad=None & non-C grads finite"
     )
 
     s1_mod.zero_grad(set_to_none=True)
@@ -326,7 +511,7 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
     _check_grads(s1_mod, freeze_c=False)
 
     rand_mod = SpecFluxLightningModule(
-        SpecFluxTrainSettings(model=cfg, stage=1),
+        SpecFluxTrainSettings(model=cfg, stage=1, precision="32-true"),
         pretrained=False,
         energy_clf=energy_clf,
     ).train()
@@ -341,25 +526,25 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
             and float(p.grad.abs().sum()) > 0.0
         ), f"Random-init missing/zero grad on {n}"
     print(
-        f"E2E [3/6] Stage-1 (A_C unfrozen) loss={float(loss_unfrozen):.4f}, ALL 100% params finite & nonzero grad (verified on pretrained & random-init)"
+        f"E2E [3/6] Stage-1 (A_C unfrozen) loss={float(loss_unfrozen.detach()):.4f}, ALL 100% params finite & nonzero grad"
     )
 
     synth_lists = [
         (
-            idx,
+            train_store.bundles[idx]["bundle_key"],
             [
-                store.bundles[picked_idx[(j + 1) % len(picked_idx)]]["smiles"]
+                train_store.bundles[picked_idx[(j + 1) % len(picked_idx)]]["smiles"]
                 for _ in range(3)
             ],
         )
         for j, idx in enumerate(picked_idx[:2])
     ]
     ds2 = Stage2ListDataset(
-        store, synth_lists, vocab_c=vocab_c, dropout_rate=0.0, seed=42
+        train_store, synth_lists, vocab_c=vocab_c, dropout_rate=0.0, seed=42
     )
     b2 = collate_stage2([ds2[0], ds2[1]])
     s2_mod = SpecFluxLightningModule(
-        SpecFluxTrainSettings(model=cfg, stage=2),
+        SpecFluxTrainSettings(model=cfg, stage=2, precision="32-true"),
         pretrained=False,
         energy_clf=energy_clf,
     ).train()
@@ -370,7 +555,7 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
     loss_s2.backward()
     _check_grads(s2_mod, freeze_c=False, check_raw_tau=True)
     print(
-        f"E2E [4/6] Stage-2 loss={float(loss_s2):.4f}, tau={float(s2_mod.current_tau()):.4f}, ALL grads finite & nonzero"
+        f"E2E [4/6] Stage-2 loss={float(loss_s2.detach()):.4f}, tau={float(s2_mod.current_tau()):.4f}, ALL grads finite & nonzero"
     )
 
     eval_items = items8[:4]
@@ -381,12 +566,14 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
             b_full["ce_vals"],
             b_full["ce_mask"],
             b_full["instrument_id"],
+            b_full["activation_id"],
             b_full["obs_mz"],
             b_full["obs_prob"],
             b_full["obs_mask"],
             b_full["precursor_mz"],
             b_full["prec_surv"],
             energy_clf=energy_clf,
+            has_missing_ce=b_full["has_missing_ce"],
         )
         out_b4 = s1_mod.model(b_full, ce_f, cw_f, freeze_channel_c=False)
 
@@ -398,12 +585,14 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
                     sub_b["ce_vals"],
                     sub_b["ce_mask"],
                     sub_b["instrument_id"],
+                    sub_b["activation_id"],
                     sub_b["obs_mz"],
                     sub_b["obs_prob"],
                     sub_b["obs_mask"],
                     sub_b["precursor_mz"],
                     sub_b["prec_surv"],
                     energy_clf=energy_clf,
+                    has_missing_ce=sub_b["has_missing_ce"],
                 )
                 out_s = s1_mod.model(sub_b, ce_s, cw_s, freeze_channel_c=False)
                 for j in range(bs):
@@ -432,13 +621,16 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
         torch.save(
             {
                 "config": cfg.model_dump(mode="json"),
+                "graph_config": s2_mod.model.backbone.encoder.config.model_dump(
+                    mode="json"
+                ),
                 "state_dict": s2_mod.model.state_dict(),
                 "energy_clf": energy_clf.state_dict(),
                 "vocab_c": {
-                    "frag_formulas": vocab_c.frag_formulas,
-                    "nl_formulas": vocab_c.nl_formulas,
-                    "frag_masses": vocab_c.frag_masses,
-                    "nl_masses": vocab_c.nl_masses,
+                    "frag_formulas": torch.from_numpy(vocab_c.frag_formulas),
+                    "nl_formulas": torch.from_numpy(vocab_c.nl_formulas),
+                    "frag_masses": torch.from_numpy(vocab_c.frag_masses),
+                    "nl_masses": torch.from_numpy(vocab_c.nl_masses),
                 },
                 "tau_learn": float(s2_mod.current_tau().item()),
             },
@@ -458,10 +650,10 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
             ],
             check=True,
         )
-        predictor = SpecFluxPredictor.load(
-            [export_dir / "fold-0.pt"], device="cpu", use_fp16=False
-        )
-        cands = [store.bundles[i]["smiles"] for i in picked_idx[:4]]
+        predictor = SpecFluxPredictor.load([export_dir], device="cpu", use_fp16=False)
+        cands = [train_store.bundles[i]["smiles"] for i in picked_idx[:3]] + [
+            "INVALID_SMILES"
+        ]
         real_q = [
             {
                 "mzs": items8[0]["obs_mzs"][0],
@@ -483,17 +675,22 @@ def _run_e2e_cpu_checks(store, vocab_c, graph_weights: Path) -> None:
                 "activation": "CID",
                 "instrument": "timsTOF",
                 "timstof": True,
-                "precursor_mz": items8[0]["precursor_mz"],
+                "precursor_mz": items8[3]["precursor_mz"],
             }
         ]
-        raw_r, z_r = predictor.score_smiles_against_queries(cands, real_q, batch_size=2)
+        raw_r, z_r, cov_r = predictor.score_smiles_against_queries(
+            cands, real_q, batch_size=2, return_truth_coverage=True
+        )
         raw_s, z_s = predictor.score_smiles_against_queries(cands, swap_q, batch_size=2)
         assert np.all(np.isfinite(raw_r)) and np.all(np.isfinite(z_r))
         assert np.all(np.isfinite(raw_s)) and np.all(np.isfinite(z_s))
-        assert abs(float(z_r.mean())) < 1e-5 and abs(float(z_r.std()) - 1.0) < 1e-4
+        assert z_r[-1] < float(np.min(z_r[:3])), (
+            f"Invalid candidate z={z_r[-1]} not below valid min"
+        )
+        assert abs(float(z_r[:3].mean())) < 1e-5
         print(
-            f"E2E [6/6] Export fp16 + reload + scorer round-trip OK in {time.perf_counter() - t0:.2f}s | "
-            f"real_z={np.round(z_r, 3).tolist()} swapped_z={np.round(z_s, 3).tolist()}"
+            f"E2E [6/6] Export fp16 + weights_only + scorer round-trip OK in {time.perf_counter() - t0:.2f}s | "
+            f"cov={cov_r:.3f} real_z={np.round(z_r, 3).tolist()} swapped_z={np.round(z_s, 3).tolist()}"
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -526,12 +723,14 @@ class ProfileSpecFluxPrepCLI(CLISettings):
         smarts_res = _check_smarts_specificity()
         print("SMARTS specificity check:", smarts_res)
 
-        coc_res = _check_coconut_mw500_dropout(self.data_root, n_samples=500)
+        coc_res = _check_coconut_mw500_dropout(self.data_root, self.fold, n_samples=500)
         print("COCONUT MW>=500 dropout check:", coc_res)
         assert coc_res["dropout_rate"] == 0.0, f"Unexpected dropout: {coc_res}"
 
         banned = banned_keys_for_fold(self.fold, self.data_root)
-        dehyd_res = _check_dehydrated_carriers(self.data_root, banned, max_specs=200)
+        dehyd_res = _check_dehydrated_carriers(
+            self.data_root, self.fold, banned, max_specs=200
+        )
         print("Dehydrated carrier check ([M-H2O+H]+ / [M-2H2O+H]+):", dehyd_res)
 
         store = load_fold_training_bundles(
@@ -542,7 +741,7 @@ class ProfileSpecFluxPrepCLI(CLISettings):
             max_raw_rows=100_000,
         )
         print(
-            f"Loaded {len(store.bundles):,} fold-{self.fold} bundles (max_raw_rows=100k + multiplex + multims2); "
+            f"Loaded {len(store.bundles):,} fold-{self.fold} bundles (strided 100k raw + multiplex + multims2); "
             f"e180 weight share={float(store.weights[[b['ingest_lib'] == 'enveda-180' for b in store.bundles]].sum()):.4f}"
         )
 
@@ -589,7 +788,7 @@ class ProfileSpecFluxPrepCLI(CLISettings):
             f"total_elapsed={time.perf_counter() - t0:.2f}s"
         )
         if self.verify_e2e:
-            _run_e2e_cpu_checks(store, vocab_c, self.graph_weights)
+            _run_e2e_cpu_checks(store, vocab_c, self.data_root, self.graph_weights)
 
 
 if __name__ == "__main__":

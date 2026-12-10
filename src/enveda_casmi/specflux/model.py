@@ -38,7 +38,8 @@ from enveda_casmi.specflux.chemistry import (
 
 TOP_C_FRAGS_DEFAULT = 2048
 TOP_C_NLS_DEFAULT = 1024
-MISSING_CE_GRID = (15.0, 25.0, 35.0, 50.0, 65.0)
+MISSING_CE_GRID_CID = (15.0, 25.0, 35.0, 50.0, 65.0)
+MISSING_CE_GRID_EAD = (12.0, 16.0, 20.0, 24.0, 30.0)
 ATTN_MASK_VAL = -1e4
 
 
@@ -268,13 +269,10 @@ class SpecFluxBackbone(nn.Module):
             else:
                 nodes, edges, globals_ = layer(nodes, edges, globals_, mask)
 
+        node_sum = summarise(nodes.float(), node_mask).to(globals_.dtype)
+        edge_sum = summarise(edges.float(), pairs).to(globals_.dtype)
         molecule = enc.readout_norm(
-            enc.readout(
-                torch.cat(
-                    [globals_, summarise(nodes, node_mask), summarise(edges, pairs)],
-                    dim=-1,
-                )
-            )
+            enc.readout(torch.cat([globals_, node_sum, edge_sum], dim=-1))
         )
         return molecule, nodes, edges
 
@@ -575,28 +573,38 @@ class ChannelCHead(nn.Module):
 
 
 class EnergyDepthClassifier(nn.Module):
-    def __init__(self, grid: tuple[float, ...] = MISSING_CE_GRID):
+    def __init__(
+        self,
+        grid_cid: tuple[float, ...] = MISSING_CE_GRID_CID,
+        grid_ead: tuple[float, ...] = MISSING_CE_GRID_EAD,
+    ):
         super().__init__()
         self.register_buffer(
-            "ce_grid", torch.tensor(grid, dtype=torch.float32), persistent=True
+            "ce_grid_cid", torch.tensor(grid_cid, dtype=torch.float32), persistent=True
+        )
+        self.register_buffer(
+            "ce_grid_ead", torch.tensor(grid_ead, dtype=torch.float32), persistent=True
         )
         self.net = nn.Sequential(
-            nn.Linear(NUM_INSTRUMENTS + 3, 16),
+            nn.Linear(NUM_INSTRUMENTS + NUM_ACTIVATIONS + 3, 16),
             nn.GELU(),
-            nn.Linear(16, len(grid)),
+            nn.Linear(16, len(grid_cid)),
         )
 
     def forward(
         self,
         instrument_id: torch.Tensor,
+        activation_id: torch.Tensor,
         prec_share: torch.Tensor,
         weighted_mz_over_prec: torch.Tensor,
         log1p_peaks: torch.Tensor,
     ) -> torch.Tensor:
         inst_oh = F.one_hot(instrument_id.long(), NUM_INSTRUMENTS).float()
+        act_oh = F.one_hot(activation_id.long(), NUM_ACTIVATIONS).float()
         feats = torch.cat(
             [
                 inst_oh,
+                act_oh,
                 torch.stack(
                     [prec_share, weighted_mz_over_prec, log1p_peaks], dim=-1
                 ).float(),
@@ -640,7 +648,12 @@ def _eval_fragment_curve(
 
 
 class SpecFluxModel(nn.Module):
-    def __init__(self, config: SpecFluxConfig, pretrained: bool = True):
+    def __init__(
+        self,
+        config: SpecFluxConfig,
+        pretrained: bool = True,
+        graph_config: GraphEncoderConfig | None = None,
+    ):
         super().__init__()
         self.config = config
         if pretrained and config.graph_weights.exists():
@@ -648,18 +661,23 @@ class SpecFluxModel(nn.Module):
                 config.graph_weights, grad_checkpointing=config.grad_checkpointing
             )
         else:
-            saved = (
-                torch.load(config.graph_weights, map_location="cpu", weights_only=True)
-                if config.graph_weights.exists()
-                else None
-            )
-            g_cfg = (
-                GraphEncoderConfig.model_validate(saved["config"])
-                if saved is not None
-                else GraphEncoderConfig(
-                    dim=384, edge_dim=64, depth=6, heads=8, ffn_mult=2, rrwp_steps=8
+            if graph_config is not None:
+                g_cfg = graph_config
+            else:
+                saved = (
+                    torch.load(
+                        config.graph_weights, map_location="cpu", weights_only=True
+                    )
+                    if config.graph_weights.exists()
+                    else None
                 )
-            )
+                g_cfg = (
+                    GraphEncoderConfig.model_validate(saved["config"])
+                    if saved is not None
+                    else GraphEncoderConfig(
+                        dim=384, edge_dim=64, depth=6, heads=8, ffn_mult=2, rrwp_steps=8
+                    )
+                )
             self.backbone = SpecFluxBackbone(
                 g_cfg, grad_checkpointing=config.grad_checkpointing
             )
@@ -727,7 +745,16 @@ class SpecFluxModel(nn.Module):
             batch["frag_mask"],
         )
         for layer in self.frag_transformer:
-            frag_states = layer(frag_states, batch["frag_mask"])
+            if (
+                self.config.grad_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+            ):
+                frag_states = checkpoint(
+                    layer, frag_states, batch["frag_mask"], use_reentrant=False
+                )
+            else:
+                frag_states = layer(frag_states, batch["frag_mask"])
 
         ab_params = self.channel_ab(
             frag_states,
@@ -738,14 +765,29 @@ class SpecFluxModel(nn.Module):
             batch["active_mask"],
             batch["ab_valid_mask"],
         )
-        c_params = self.channel_c(
-            g_cf,
-            h_charge,
-            cond,
-            batch["c_vocab_idx"],
-            batch["c_valid_mask"],
-            freeze_channel_c=freeze_channel_c,
-        )
+        if freeze_channel_c:
+            z = torch.zeros(
+                batch["c_vocab_idx"].shape,
+                dtype=torch.float32,
+                device=frag_states.device,
+            )
+            c_params = {
+                "amp": z,
+                "u_on": z,
+                "d_u": torch.ones_like(z),
+                "beta_on": torch.full_like(z, 2.0),
+                "beta_dec": torch.ones_like(z),
+                "b_exist": z,
+            }
+        else:
+            c_params = self.channel_c(
+                g_cf,
+                h_charge,
+                cond,
+                batch["c_vocab_idx"],
+                batch["c_valid_mask"],
+                freeze_channel_c=False,
+            )
         return ab_params, c_params
 
     def evaluate_energies(
@@ -755,78 +797,101 @@ class SpecFluxModel(nn.Module):
         batch: dict,
         ce_vals: torch.Tensor,
         ce_weights: torch.Tensor,
+        use_channel_c: bool = True,
     ) -> dict[str, torch.Tensor]:
         b, s, e_steps = ce_vals.shape
         max_p = int(batch["max_p"])
         device = ce_vals.device
         u = normalize_collision_energy(ce_vals.float(), batch["activation_id"])
 
-        g0 = ab_params["a0"].view(b, 1, 1) * torch.sigmoid(
-            -ab_params["beta0"].view(b, 1, 1) * (u - ab_params["u50_0"].view(b, 1, 1))
-        )
-        g_ab = _eval_fragment_curve(
-            u,
-            ab_params["amp"],
-            ab_params["u_on"],
-            ab_params["d_u"],
-            ab_params["beta_on"],
-            ab_params["beta_dec"],
-        )
-        g_ab = g_ab.clone()
-        g_ab[..., 0] = g0
-
-        p_ion = ab_params["p_car"].unsqueeze(-1) * ab_params["p_dh"]
-        ion_flux = g_ab.unsqueeze(-1).unsqueeze(-1) * p_ion.unsqueeze(1).unsqueeze(2)
+        p_ion = (ab_params["p_car"].unsqueeze(-1) * ab_params["p_dh"]).float()
         b_exist_ab = ab_params["b_exist"].clone()
         b_exist_ab[:, 0] = ab_params["b_exist0"]
-        rate_ab = ion_flux * torch.exp(b_exist_ab.clamp(-10.0, 6.0)).view(
-            b, 1, 1, -1, 1, 1
-        )
+        exp_exist_ab = torch.exp(b_exist_ab.clamp(-10.0, 6.0)).view(b, 1, -1, 1, 1)
+        idx_ab = batch["ab_scatter_idx"].reshape(b, 1, -1).expand(b, s, -1)
 
-        ion_flux_flat = ion_flux.reshape(b, s, e_steps, -1)
-        rate_ab_flat = rate_ab.reshape(b, s, e_steps, -1)
-        idx_ab = batch["ab_scatter_idx"].reshape(b, 1, 1, -1).expand(b, s, e_steps, -1)
+        s_peak_ab = (
+            torch.sigmoid(0.5 * ab_params["beta_on"] * ab_params["d_u"])
+            * torch.sigmoid(0.5 * ab_params["beta_dec"] * ab_params["d_u"])
+        ).clamp(min=0.05)
 
-        buf_g = torch.zeros(
-            (b, s, e_steps, max_p + 1), dtype=torch.float32, device=device
-        )
-        buf_r = torch.zeros(
-            (b, s, e_steps, max_p + 1), dtype=torch.float32, device=device
-        )
-        buf_g.scatter_add_(3, idx_ab, ion_flux_flat.float())
-        buf_r.scatter_add_(3, idx_ab, rate_ab_flat.float())
+        if use_channel_c:
+            exp_exist_c = torch.exp(c_params["b_exist"].clamp(-10.0, 6.0)).unsqueeze(1)
+            idx_c = batch["c_scatter_idx"].view(b, 1, -1).expand(b, s, -1)
+            s_peak_c = (
+                torch.sigmoid(0.5 * c_params["beta_on"] * c_params["d_u"])
+                * torch.sigmoid(0.5 * c_params["beta_dec"] * c_params["d_u"])
+            ).clamp(min=0.05)
 
-        g_c = _eval_fragment_curve(
-            u,
-            c_params["amp"],
-            c_params["u_on"],
-            c_params["d_u"],
-            c_params["beta_on"],
-            c_params["beta_dec"],
-        )
-        rate_c = g_c * torch.exp(c_params["b_exist"].clamp(-10.0, 6.0)).unsqueeze(
-            1
-        ).unsqueeze(2)
-        idx_c = batch["c_scatter_idx"].view(b, 1, 1, -1).expand(b, s, e_steps, -1)
-        buf_g.scatter_add_(3, idx_c, g_c.float())
-        buf_r.scatter_add_(3, idx_c, rate_c.float())
+        p_lin = torch.zeros((b, s, max_p), dtype=torch.float32, device=device)
+        log_1m_p_exist = torch.zeros((b, s, max_p), dtype=torch.float32, device=device)
 
-        g_bin_steps = buf_g[..., :max_p]
-        r_bin_steps = buf_r[..., :max_p]
+        for e_idx in range(e_steps):
+            u_e = u[:, :, e_idx]
+            g0_e = ab_params["a0"].view(b, 1) * torch.sigmoid(
+                -ab_params["beta0"].view(b, 1) * (u_e - ab_params["u50_0"].view(b, 1))
+            )
+            u_exp = u_e.unsqueeze(-1)
+            rise_ab = torch.sigmoid(
+                ab_params["beta_on"].unsqueeze(1)
+                * (u_exp - ab_params["u_on"].unsqueeze(1))
+            )
+            fall_ab = torch.sigmoid(
+                -ab_params["beta_dec"].unsqueeze(1)
+                * (u_exp - (ab_params["u_on"] + ab_params["d_u"]).unsqueeze(1))
+            )
+            g_ab_e = (
+                ab_params["amp"].unsqueeze(1)
+                * rise_ab
+                * fall_ab
+                / s_peak_ab.unsqueeze(1)
+            )
+            g_ab_e = g_ab_e.clone()
+            g_ab_e[..., 0] = g0_e
 
-        w = ce_weights.float().unsqueeze(-1)
-        p_lin_steps = g_bin_steps / (g_bin_steps.sum(dim=-1, keepdim=True) + 1e-8)
-        p_lin = (p_lin_steps * w).sum(dim=2)
+            ion_flux_e = g_ab_e.unsqueeze(-1).unsqueeze(-1) * p_ion.unsqueeze(1)
+            rate_ab_e = ion_flux_e * exp_exist_ab
+
+            buf_g = torch.zeros((b, s, max_p + 1), dtype=torch.float32, device=device)
+            buf_r = torch.zeros((b, s, max_p + 1), dtype=torch.float32, device=device)
+            buf_g.scatter_add_(2, idx_ab, ion_flux_e.reshape(b, s, -1).float())
+            buf_r.scatter_add_(2, idx_ab, rate_ab_e.reshape(b, s, -1).float())
+
+            if use_channel_c:
+                rise_c = torch.sigmoid(
+                    c_params["beta_on"].unsqueeze(1)
+                    * (u_exp - c_params["u_on"].unsqueeze(1))
+                )
+                fall_c = torch.sigmoid(
+                    -c_params["beta_dec"].unsqueeze(1)
+                    * (u_exp - (c_params["u_on"] + c_params["d_u"]).unsqueeze(1))
+                )
+                g_c_e = (
+                    c_params["amp"].unsqueeze(1)
+                    * rise_c
+                    * fall_c
+                    / s_peak_c.unsqueeze(1)
+                )
+                rate_c_e = g_c_e * exp_exist_c
+                buf_g.scatter_add_(2, idx_c, g_c_e.float())
+                buf_r.scatter_add_(2, idx_c, rate_c_e.float())
+
+            g_bin_e = buf_g[..., :max_p]
+            r_bin_e = buf_r[..., :max_p]
+            w_e = ce_weights[:, :, e_idx].float().unsqueeze(-1)
+            p_lin_e = g_bin_e / (g_bin_e.sum(dim=-1, keepdim=True) + 1e-8)
+            p_lin = p_lin + p_lin_e * w_e
+            log_1m_p_exist = log_1m_p_exist - r_bin_e * w_e
+
         bin_valid = batch["bin_valid"].unsqueeze(1)
         p_lin = p_lin * bin_valid
         p_lin = p_lin / (p_lin.sum(dim=-1, keepdim=True) + 1e-8) * bin_valid
 
-        sqrt_raw = torch.sqrt(p_lin + 1e-8) * bin_valid
+        sqrt_raw = (torch.sqrt(p_lin + 1e-8) - 1e-4).clamp(min=0.0) * bin_valid
         p_sqrt = sqrt_raw / (sqrt_raw.sum(dim=-1, keepdim=True) + 1e-8) * bin_valid
 
-        log_1m_p_exist = -(r_bin_steps * w).sum(dim=2)
         p_exist = (-torch.expm1(log_1m_p_exist.clamp(min=-30.0))).clamp(
-            1e-7, 1.0 - 1e-7
+            0.0, 1.0 - 1e-7
         ) * bin_valid
 
         prec_idx = (
@@ -860,6 +925,13 @@ class SpecFluxModel(nn.Module):
         ab_params, c_params = self.predict_condition_params(
             mol_global, nodes, edges, batch, freeze_channel_c=freeze_channel_c
         )
-        out = self.evaluate_energies(ab_params, c_params, batch, ce_vals, ce_weights)
+        out = self.evaluate_energies(
+            ab_params,
+            c_params,
+            batch,
+            ce_vals,
+            ce_weights,
+            use_channel_c=not freeze_channel_c,
+        )
         out["c_amp"] = c_params["amp"]
         return out

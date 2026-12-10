@@ -22,16 +22,8 @@ from enveda_casmi.evaluation.glacier_ood import (
     seen_keys,
     stratified,
 )
-from enveda_casmi.specflux.chemistry import (
-    ACTIVATION_TO_ID,
-    ADDUCT_TO_ID,
-    build_sparse_layout,
-    cleave_lability_sorted,
-    featurize_molecule,
-)
 from enveda_casmi.specflux.data import find_prepared_dir
 from enveda_casmi.specflux.inference import SpecFluxPredictor
-from enveda_casmi.specflux.scoring import standardize_query_scores
 
 
 def _truth_precursor_mz(truth_smiles: str, adduct: str) -> float:
@@ -43,44 +35,19 @@ def _truth_precursor_mz(truth_smiles: str, adduct: str) -> float:
     )
 
 
-def _truth_coverage(
-    truth_smiles: str,
-    adduct: str,
-    activation: str,
-    q_mz: np.ndarray,
-    q_int: np.ndarray,
-    vocab_c,
-) -> float:
-    if len(q_mz) == 0 or float(q_int.sum()) <= 0.0:
-        return 0.0
-    g = featurize_molecule(truth_smiles)
-    if g is None or adduct not in ADDUCT_TO_ID:
-        return 0.0
-    cl = cleave_lability_sorted(g)
-    ly = build_sparse_layout(
-        cl, ADDUCT_TO_ID[adduct], ACTIVATION_TO_ID.get(activation, 0), vocab_c
-    )
-    bins = np.sort(ly.bin_mz.astype(np.float64))
-    if len(bins) == 0:
-        return 0.0
-    m = np.asarray(q_mz, dtype=np.float64)
-    v = np.asarray(q_int, dtype=np.float64)
-    tols = np.maximum(15e-6 * m, 0.010)
-    lo = np.searchsorted(bins, m - tols, side="left")
-    hi = np.searchsorted(bins, m + tols, side="right")
-    return float(v[hi > lo].sum() / max(float(v.sum()), 1e-12))
-
-
 def _eval_entries(
     predictor: SpecFluxPredictor,
     entries: list,
     batch_size: int,
     activation: str = "CID",
     swap: bool = False,
+    cand_cache: dict | None = None,
 ) -> list[tuple[bool, list]]:
+    if cand_cache is None:
+        all_smis = [t for e in entries for t in e.texts]
+        cand_cache = predictor.prepare_candidate_cache(all_smis, batch_size=batch_size)
     out = []
     n = len(entries)
-    vocab_c = predictor.vocabs[0] if predictor.vocabs else None
     for idx, entry in enumerate(entries):
         src_entry = entries[(idx + 1) % n] if swap and n > 1 else entry
         cond_reads = []
@@ -99,12 +66,12 @@ def _eval_entries(
                     "precursor_mz": prec_mz,
                 }
             ]
-            raw_s, _ = predictor.score_smiles_against_queries(
-                entry.texts, queries, batch_size=batch_size
-            )
-            z_s = standardize_query_scores(raw_s)
-            cov = _truth_coverage(
-                entry.texts[0], adduct, activation, q_mz, q_int, vocab_c
+            _, z_s, cov = predictor.score_smiles_against_queries(
+                entry.texts,
+                queries,
+                batch_size=batch_size,
+                cache=cand_cache,
+                return_truth_coverage=True,
             )
             cond_reads.append((adduct, z_s, cov))
         out.append((entry.strict, cond_reads))
@@ -122,6 +89,16 @@ class EvalSpecFluxCLI(CLISettings):
     data_root: Path = Field(default=Path("data"), description="Data root")
     fold: int = Field(
         default=0, ge=0, le=4, description="Reference fold for role table"
+    )
+    v14_held_out: Path = Field(
+        default=Path(
+            "outputs/experiments/forward-models/glacier-finetune-all-adducts-tail/held_out.parquet"
+        ),
+        description="Glacier v14 held_out.parquet for strict OOD filtering",
+    )
+    e180_root: Path = Field(
+        default=Path("outputs/experiments/one-model-ranker/external/e180-replay-roles"),
+        description="e180 replay directory",
     )
     batch_size: int = Field(default=64, gt=0, description="Inference batch size")
     fp16: bool = Field(default=True, description="Run CUDA inference in fp16")
@@ -146,13 +123,9 @@ class EvalSpecFluxCLI(CLISettings):
             else roles_dir / f"fold-{self.fold}" / "roles.parquet"
         )
         roles = pl.read_parquet(roles_path)
-        v14_held = Path(
-            "outputs/experiments/forward-models/glacier-finetune-all-adducts-tail/held_out.parquet"
-        )
-        seen = seen_keys(roles, v14_held)
+        seen = seen_keys(roles, self.v14_held_out)
         prepared = self.data_root / "prepared"
         ext = prepared / "bench-ext"
-        e180 = Path("outputs/experiments/one-model-ranker/external/e180-replay-roles")
 
         suites = {
             "reframe_timstof": load_entries(
@@ -168,15 +141,27 @@ class EvalSpecFluxCLI(CLISettings):
                 seen,
             ),
             "e180_timstof": stratified(
-                load_entries(e180, pl.col("class") == E180_CLASS, PACK, seen),
+                load_entries(self.e180_root, pl.col("class") == E180_CLASS, PACK, seen),
                 E180_MOLECULES,
                 SEED,
             ),
         }
 
+        all_suite_smis = [
+            t for items in suites.values() for e in items for t in e.texts
+        ]
+        suite_cache = predictor.prepare_candidate_cache(
+            all_suite_smis, batch_size=self.batch_size
+        )
+
         reads = {
             name: _eval_entries(
-                predictor, items, self.batch_size, activation="CID", swap=False
+                predictor,
+                items,
+                self.batch_size,
+                activation="CID",
+                swap=False,
+                cand_cache=suite_cache,
             )
             for name, items in suites.items()
         }
@@ -204,20 +189,30 @@ class EvalSpecFluxCLI(CLISettings):
         if self.swapped:
             sw_reads = {
                 name: _eval_entries(
-                    predictor, items[:100], self.batch_size, activation="CID", swap=True
+                    predictor,
+                    items[:100],
+                    self.batch_size,
+                    activation="CID",
+                    swap=True,
+                    cand_cache=suite_cache,
                 )
                 for name, items in suites.items()
             }
             sw_m = metrics(sw_reads, False)
             report["swapped/reframe_mrr"] = sw_m["ood/reframe_timstof_mrr"]
             report["swapped/ext_np_mrr"] = sw_m["ood/ext_np_mrr"]
+            report["swapped/e180_timstof_mrr"] = sw_m["ood/e180_timstof_mrr"]
 
         if self.check_batch_invariance and suites["reframe_timstof"]:
             probe = suites["reframe_timstof"][:8]
-            ref_reads = _eval_entries(predictor, probe, 1, activation="CID")
+            ref_reads = _eval_entries(
+                predictor, probe, 1, activation="CID", cand_cache=suite_cache
+            )
             max_diff = 0.0
             for bs in (16, 64):
-                alt_reads = _eval_entries(predictor, probe, bs, activation="CID")
+                alt_reads = _eval_entries(
+                    predictor, probe, bs, activation="CID", cand_cache=suite_cache
+                )
                 for (_, r_c), (_, a_c) in zip(ref_reads, alt_reads, strict=True):
                     for (_, rs, _), (_, as_, _) in zip(r_c, a_c, strict=True):
                         max_diff = max(max_diff, float(np.max(np.abs(rs - as_))))

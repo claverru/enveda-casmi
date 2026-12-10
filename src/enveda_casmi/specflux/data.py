@@ -1,19 +1,19 @@
 import json
+import math
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import torch
 from rdkit import Chem
+from rdkit.Chem import AllChem, Descriptors
 from torch.utils.data import Dataset, Sampler
 
-from enveda_casmi.chemistry import (
-    SHIFTS,
-    metric_key,
-    morgan_generator,
-)
+from enveda_casmi.chemistry import SHIFTS, metric_key, morgan_generator, split_hash
 from enveda_casmi.crossencoder.derivatives import TRANSFORMS
+from enveda_casmi.data.spectra import mass_corrections
 from enveda_casmi.formulas import EXACT_MASSES
 from enveda_casmi.specflux.chemistry import (
     ACTIVATION_CLASSES,
@@ -46,6 +46,45 @@ MAX_PRECURSOR_PPM = 20.0
 TOP_C_FRAGS = 2048
 TOP_C_NLS = 1024
 E180_MAX_SHARE = 0.20
+
+REGIO_TRANSFORM_PAIRS = (
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (4, 6),
+    (7, 8),
+    (9, 10),
+    (11, 12),
+    (13, 14),
+    (15, 16),
+    (17, 18),
+    (19, 20),
+    (21, 22),
+    (23, 24),
+    (25, 26),
+    (27, 28),
+    (29, 30),
+    (31, 32),
+    (33, 34),
+    (35, 36),
+    (37, 38),
+    (39, 40),
+    (41, 42),
+    (43, 44),
+    (45, 46),
+    (47, 48),
+)
+
+
+@cache
+def _compiled_regio_pairs() -> tuple[tuple, ...]:
+    return tuple(
+        (
+            AllChem.ReactionFromSmarts(TRANSFORMS[inv_idx][1]),
+            AllChem.ReactionFromSmarts(TRANSFORMS[fwd_idx][1]),
+        )
+        for inv_idx, fwd_idx in REGIO_TRANSFORM_PAIRS
+    )
 
 
 def find_prepared_dir(data_root: Path, prefix: str) -> Path:
@@ -99,7 +138,27 @@ def _corrected_monomer_adducts(rows: pl.DataFrame, max_ppm: float) -> pl.DataFra
     )
 
 
-def banned_keys_for_fold(fold: int, data_root: Path) -> set[str]:
+def _add_smiles_keys(smiles: str | None, banned: set[str]) -> None:
+    if not smiles:
+        return
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is not None:
+        try:
+            ik = Chem.MolToInchiKey(mol)
+            if ik and len(ik) >= 14:
+                banned.add(ik[:14])
+        except (ValueError, RuntimeError):
+            pass
+    mk = metric_key(smiles)
+    if mk and len(mk) >= 14:
+        banned.add(mk[:14])
+
+
+def banned_keys_for_fold(
+    fold: int, data_root: Path, outputs_root: Path | None = None
+) -> set[str]:
+    if outputs_root is None:
+        outputs_root = data_root.parent / "outputs"
     roles_dir = find_prepared_dir(data_root, "roles-v2")
     roles_path = (
         roles_dir / "roles.parquet"
@@ -131,15 +190,22 @@ def banned_keys_for_fold(fold: int, data_root: Path) -> set[str]:
             for mk, smi in bmols.iter_rows():
                 if mk and len(mk) >= 14:
                     banned.add(mk[:14])
-                if smi:
-                    m = Chem.MolFromSmiles(smi)
-                    if m is not None:
-                        try:
-                            ik = Chem.MolToInchiKey(m)
-                            if ik and len(ik) >= 14:
-                                banned.add(ik[:14])
-                        except (ValueError, RuntimeError):
-                            pass
+                _add_smiles_keys(smi, banned)
+
+    for tm_bench in ("bench-main", "bench-ead-confirm"):
+        meta_path = (
+            outputs_root / "experiments" / "team-merge" / tm_bench / "metadata.parquet"
+        )
+        if meta_path.exists():
+            meta = pl.read_parquet(
+                meta_path,
+                columns=["metric_key", "raw_ik14", "metric_key_rdkit26", "smiles"],
+            )
+            for mk, rik, mk26, smi in meta.iter_rows():
+                for val in (mk, rik, mk26):
+                    if val and len(val) >= 14:
+                        banned.add(val[:14])
+                _add_smiles_keys(smi, banned)
 
     all_rows = roles.select(["metric_key", "raw_keys"]).to_dicts()
     while True:
@@ -242,11 +308,7 @@ def load_multims2_mgf(
         if smi not in smiles_cache:
             mk = metric_key(smi)
             mol = Chem.MolFromSmiles(smi)
-            mass_val = 0.0
-            if mol is not None:
-                from rdkit.Chem import Descriptors
-
-                mass_val = float(Descriptors.ExactMolWt(mol))
+            mass_val = float(Descriptors.ExactMolWt(mol)) if mol is not None else 0.0
             smiles_cache[smi] = (mk, mass_val)
         mk, mass_val = smiles_cache[smi]
         if mk is None or len(mk) < 14 or mk[:14] in banned_keys:
@@ -267,19 +329,25 @@ def load_multims2_mgf(
                 return
         mz_arr = np.asarray(mzs_buf, dtype=np.float32)
         in_arr = np.asarray(ints_buf, dtype=np.float32)
-        keep = (mz_arr > 0) & (in_arr > 0) & (mz_arr <= prec_mz + 2.0)
+        keep = (
+            np.isfinite(mz_arr)
+            & np.isfinite(in_arr)
+            & (mz_arr > 0)
+            & (in_arr > 0)
+            & (mz_arr <= prec_mz + 2.0)
+        )
         if int(keep.sum()) < MIN_PEAKS:
             return
         mz_arr = mz_arr[keep]
         in_arr = in_arr[keep]
         in_arr = in_arr / max(float(in_arr.max()), 1e-12)
-        order = np.argsort(mz_arr)
-        if len(order) > MAX_OBS_PEAKS:
+        if len(mz_arr) > MAX_OBS_PEAKS:
             top = np.argsort(-in_arr)[:MAX_OBS_PEAKS]
             top = top[np.argsort(mz_arr[top])]
             mz_arr = mz_arr[top]
             in_arr = in_arr[top]
         else:
+            order = np.argsort(mz_arr)
             mz_arr = mz_arr[order]
             in_arr = in_arr[order]
 
@@ -368,13 +436,16 @@ class SpectrumBundleStore:
     vocab_c: ChannelCVocab | None = None
 
     def get_spectrum_peaks(
-        self, source: int, row_idx: int
+        self, source: int, row_idx: int, peak_shift: float = 0.0
     ) -> tuple[np.ndarray, np.ndarray]:
         if source == 0:
             m = self.spec_mzs[row_idx]
             i = self.spec_ints[row_idx]
             v = (m > 0) & (i > 0)
-            return m[v].astype(np.float32), i[v].astype(np.float32)
+            mz = m[v].astype(np.float32)
+            if peak_shift != 0.0:
+                mz = mz + np.float32(peak_shift)
+            return mz, i[v].astype(np.float32)
         if source == 1:
             m = self.mplex_mzs[row_idx]
             i = self.mplex_ints[row_idx]
@@ -386,7 +457,13 @@ class SpectrumBundleStore:
 def _filter_peaks_arr(
     mzs: np.ndarray, ints: np.ndarray, prec_mz: float
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    valid = (mzs > 0) & (ints > 0) & (mzs <= prec_mz + 2.0)
+    valid = (
+        np.isfinite(mzs)
+        & np.isfinite(ints)
+        & (mzs > 0)
+        & (ints > 0)
+        & (mzs <= prec_mz + 2.0)
+    )
     if not valid.any():
         return (
             np.zeros(0, dtype=np.float32),
@@ -399,87 +476,28 @@ def _filter_peaks_arr(
     base = max(float(v.max()), 1e-12)
     v_rel = v / base
 
-    prec_mask = np.abs(m - prec_mz) <= PRECURSOR_TOL_DA
-    total_sum = max(float(v_rel.sum()), 1e-12)
-    p_obs = v_rel / total_sum
-    prec_share = float(p_obs[prec_mask].sum()) if prec_mask.any() else 0.0
     if len(m) > MAX_OBS_PEAKS:
-        top = np.argsort(-p_obs)[:MAX_OBS_PEAKS]
+        top = np.argsort(-v_rel)[:MAX_OBS_PEAKS]
         top = top[np.argsort(m[top])]
         m = m[top]
         v_rel = v_rel[top]
-        p_obs = p_obs[top]
-        p_obs = p_obs / max(float(p_obs.sum()), 1e-12)
     else:
         order = np.argsort(m)
         m = m[order]
         v_rel = v_rel[order]
-        p_obs = p_obs[order]
+
+    total_sum = max(float(v_rel.sum()), 1e-12)
+    p_obs = v_rel / total_sum
+    prec_mask = np.abs(m - prec_mz) <= PRECURSOR_TOL_DA
+    prec_share = float(p_obs[prec_mask].sum()) if prec_mask.any() else 0.0
     tau_m = float(v_rel.min()) if len(v_rel) else 1.0
     return m.astype(np.float32), p_obs.astype(np.float32), prec_share, tau_m
 
 
-def _build_bundles_from_rows(
-    rows: list[dict], banned_keys: set[str]
-) -> tuple[list[dict], np.ndarray]:
-    grouped: dict[tuple, list[dict]] = {}
-    for r in rows:
-        mk14 = r["metric_key"][:14]
-        ik14 = r["inchikey14"][:14]
-        if mk14 in banned_keys or ik14 in banned_keys:
-            continue
-        key = (
-            mk14,
-            int(r["adduct_id"]),
-            str(r["ingest_lib"]),
-            int(r["activation_id"]),
-            int(r["instrument_id"]),
-        )
-        grouped.setdefault(key, []).append(r)
-
-    bundles: list[dict] = []
+def _compute_bundle_weights(bundles: list[dict]) -> np.ndarray:
     mk_counts: dict[str, int] = {}
-    for items in grouped.values():
-        items_sorted = sorted(
-            items,
-            key=lambda x: float(np.mean(x["ce_steps"])),
-        )
-        if len(items_sorted) > MAX_SPECTRA_PER_BUNDLE:
-            pick = np.linspace(
-                0, len(items_sorted) - 1, MAX_SPECTRA_PER_BUNDLE, dtype=int
-            )
-            items = [items_sorted[i] for i in pick]
-        else:
-            items = items_sorted
-        first = items[0]
-        mk14 = first["metric_key"][:14]
-        mk_counts[mk14] = mk_counts.get(mk14, 0) + 1
-        bundles.append(
-            {
-                "smiles": first["smiles"],
-                "metric_key": first["metric_key"],
-                "mk14": mk14,
-                "inchikey14": first["inchikey14"][:14],
-                "adduct_id": int(first["adduct_id"]),
-                "activation_id": int(first["activation_id"]),
-                "instrument_id": int(first["instrument_id"]),
-                "ingest_lib": str(first["ingest_lib"]),
-                "coconut": bool(first["coconut"]),
-                "n_free": bool(first["n_free"]),
-                "mass": float(first["mass"]),
-                "num_atoms": int(first["num_atoms"]),
-                "precursor_mz": float(first["precursor_mz"]),
-                "spectra": [
-                    {
-                        "source": int(it["source"]),
-                        "row": int(it["row"]),
-                        "ce_steps": list(it["ce_steps"]),
-                        "precursor_mz": float(it["precursor_mz"]),
-                    }
-                    for it in items
-                ],
-            }
-        )
+    for b in bundles:
+        mk_counts[b["mk14"]] = mk_counts.get(b["mk14"], 0) + 1
 
     weights = np.empty(len(bundles), dtype=np.float64)
     is_e180 = np.zeros(len(bundles), dtype=bool)
@@ -507,7 +525,114 @@ def _build_bundles_from_rows(
 
     if len(weights):
         weights /= float(weights.sum())
+    return weights
+
+
+def _build_bundles_from_rows(
+    rows: list[dict], banned_keys: set[str]
+) -> tuple[list[dict], np.ndarray]:
+    grouped: dict[str, list[dict]] = {}
+    for r in rows:
+        mk14 = r["metric_key"][:14]
+        ik14 = r["inchikey14"][:14]
+        if mk14 in banned_keys or ik14 in banned_keys:
+            continue
+        bkey = (
+            f"{mk14}|{int(r['adduct_id'])}|{r['ingest_lib']}|"
+            f"{int(r['activation_id'])}|{int(r['instrument_id'])}"
+        )
+        grouped.setdefault(bkey, []).append(r)
+
+    bundles: list[dict] = []
+    for bkey in sorted(grouped.keys()):
+        items = grouped[bkey]
+        items_sorted = sorted(
+            items,
+            key=lambda x: (
+                0 if any(c >= 0 for c in x["ce_steps"]) else 1,
+                float(np.mean([c for c in x["ce_steps"] if c >= 0] or [0.0])),
+                int(x["source"]),
+                int(x["row"]),
+            ),
+        )
+        if len(items_sorted) > MAX_SPECTRA_PER_BUNDLE:
+            pick = np.linspace(
+                0, len(items_sorted) - 1, MAX_SPECTRA_PER_BUNDLE, dtype=int
+            )
+            items = [items_sorted[i] for i in pick]
+        else:
+            items = items_sorted
+        first = items[0]
+        mk14 = first["metric_key"][:14]
+        bundles.append(
+            {
+                "bundle_key": bkey,
+                "smiles": first["smiles"],
+                "metric_key": first["metric_key"],
+                "mk14": mk14,
+                "inchikey14": first["inchikey14"][:14],
+                "adduct_id": int(first["adduct_id"]),
+                "activation_id": int(first["activation_id"]),
+                "instrument_id": int(first["instrument_id"]),
+                "ingest_lib": str(first["ingest_lib"]),
+                "coconut": bool(first["coconut"]),
+                "n_free": bool(first["n_free"]),
+                "mass": float(first["mass"]),
+                "num_atoms": int(first["num_atoms"]),
+                "precursor_mz": float(first["precursor_mz"]),
+                "spectra": [
+                    {
+                        "source": int(it["source"]),
+                        "row": int(it["row"]),
+                        "ce_steps": list(it["ce_steps"]),
+                        "precursor_mz": float(it["precursor_mz"]),
+                        "peak_shift": float(it.get("peak_shift", 0.0)),
+                    }
+                    for it in items
+                ],
+            }
+        )
+
+    weights = _compute_bundle_weights(bundles)
     return bundles, weights
+
+
+def split_val_bundles(
+    store: SpectrumBundleStore,
+    val_frac: float = 0.01,
+    max_val: int = 1024,
+) -> tuple[SpectrumBundleStore, SpectrumBundleStore]:
+    all_mks = sorted({b["mk14"] for b in store.bundles})
+    val_mks = {mk for mk in all_mks if (split_hash(mk) % 1000) < round(val_frac * 1000)}
+    if len(val_mks) > max_val:
+        val_mks = set(sorted(val_mks, key=split_hash)[:max_val])
+    train_b = [b for b in store.bundles if b["mk14"] not in val_mks]
+    val_b = [b for b in store.bundles if b["mk14"] in val_mks]
+    train_store = SpectrumBundleStore(
+        bundles=train_b,
+        spec_mzs=store.spec_mzs,
+        spec_ints=store.spec_ints,
+        mplex_mzs=store.mplex_mzs,
+        mplex_ints=store.mplex_ints,
+        extra_mzs=store.extra_mzs,
+        extra_ints=store.extra_ints,
+        weights=_compute_bundle_weights(train_b),
+        banned_keys=store.banned_keys,
+        vocab_c=store.vocab_c,
+    )
+    val_store = SpectrumBundleStore(
+        bundles=val_b,
+        spec_mzs=store.spec_mzs,
+        spec_ints=store.spec_ints,
+        mplex_mzs=store.mplex_mzs,
+        mplex_ints=store.mplex_ints,
+        extra_mzs=store.extra_mzs,
+        extra_ints=store.extra_ints,
+        weights=_compute_bundle_weights(val_b),
+        banned_keys=store.banned_keys,
+        vocab_c=store.vocab_c,
+    )
+    return train_store, val_store
 
 
 def load_fold_training_bundles(
@@ -516,8 +641,9 @@ def load_fold_training_bundles(
     include_multiplex: bool = True,
     include_multims2: bool = True,
     max_raw_rows: int | None = None,
+    outputs_root: Path | None = None,
 ) -> SpectrumBundleStore:
-    banned = banned_keys_for_fold(fold, data_root)
+    banned = banned_keys_for_fold(fold, data_root, outputs_root=outputs_root)
     spec_dir = find_prepared_dir(data_root, "spectra-v3")
     struct_dir = find_prepared_dir(data_root, "structures-v2")
     roles_dir = find_prepared_dir(data_root, "roles-v2")
@@ -541,9 +667,7 @@ def load_fold_training_bundles(
             ],
         )
         .filter((pl.col("role") == "training") & (~pl.col("multiplex")))
-        .with_columns(
-            pl.col("metric_key").str.slice(0, 14).alias("mk14"),
-        )
+        .with_columns(pl.col("metric_key").str.slice(0, 14).alias("mk14"))
         .filter(~pl.col("mk14").is_in(list(banned)))
     )
     labels = pl.read_parquet(
@@ -551,12 +675,12 @@ def load_fold_training_bundles(
     )
 
     spec = pl.read_parquet(spec_dir / "spectra.parquet")
-    if max_raw_rows is not None:
-        spec = spec.head(max_raw_rows)
+    if max_raw_rows is not None and max_raw_rows < len(spec):
+        step = max(1, len(spec) // max_raw_rows)
+        spec = spec.gather_every(step).head(max_raw_rows)
     raw_train = (
         pl.scan_parquet(data_root / "raw" / "train.parquet")
         .select(["inchikey14", "instrument_type", "collision_energy_ev"])
-        .head(len(spec))
         .collect()
         .with_row_index("row")
         .with_columns(pl.col("row").cast(spec["row"].dtype))
@@ -571,12 +695,25 @@ def load_fold_training_bundles(
             pl.col("count") >= MIN_PEAKS,
             ~pl.col("inchikey14").str.slice(0, 14).is_in(list(banned)),
         )
+        .sort("row")
+    )
+    joined = mass_corrections(joined).with_columns(
+        precursor_mz=(pl.col("precursor_mz") + pl.col("precursor_shift"))
     )
     joined = _corrected_monomer_adducts(joined, MAX_PRECURSOR_PPM).filter(
         pl.col("adduct_id").is_in(list(range(len(TEST_ADDUCTS)))),
         ((pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6)
         <= MAX_PRECURSOR_PPM,
     )
+
+    peak_hashes_path = spec_dir / "peak_hashes.npy"
+    if peak_hashes_path.exists():
+        ph = np.load(peak_hashes_path, mmap_mode="r")[joined["row"].to_numpy()]
+        joined = (
+            joined.with_columns(pl.Series("peak_hash", ph))
+            .unique(["structure", "peak_hash"], keep="first", maintain_order=True)
+            .drop("peak_hash")
+        )
 
     mol_info_cache: dict[str, tuple[int, bool]] = {}
 
@@ -608,6 +745,7 @@ def load_fold_training_bundles(
             "coconut",
             "mass",
             "precursor_mz",
+            "peak_shift",
         ]
     ).iter_rows(named=True):
         n_at, is_n_free = mol_info(r["smiles"])
@@ -635,6 +773,7 @@ def load_fold_training_bundles(
                 "mass": float(r["mass"]),
                 "num_atoms": n_at,
                 "precursor_mz": float(r["precursor_mz"]),
+                "peak_shift": float(r["peak_shift"]),
             }
         )
 
@@ -659,6 +798,7 @@ def load_fold_training_bundles(
                 <= MAX_PRECURSOR_PPM,
             )
             .join(mplex_structs, on="structure", how="inner")
+            .sort("row")
         )
         for r in mplex.select(
             [
@@ -697,6 +837,7 @@ def load_fold_training_bundles(
                     "mass": float(r["mass"]),
                     "num_atoms": n_at,
                     "precursor_mz": float(r["precursor_mz"]),
+                    "peak_shift": 0.0,
                 }
             )
 
@@ -734,6 +875,7 @@ def load_fold_training_bundles(
                         "mass": float(r["mass"]),
                         "num_atoms": n_at,
                         "precursor_mz": float(r["precursor_mz"]),
+                        "peak_shift": 0.0,
                     }
                 )
 
@@ -753,15 +895,90 @@ def load_fold_training_bundles(
     )
 
 
+def _assign_bounded_subformula(
+    target_mass: float, tol: float, parent_fc: np.ndarray
+) -> np.ndarray | None:
+    if target_mass <= 12.0:
+        return None
+    h_max = int(parent_fc[0]) + 3
+    c_max = int(parent_fc[1])
+    lims = [int(x) for x in parent_fc[2:]]
+    non_c_combos = 1
+    for l_val in lims:
+        non_c_combos *= l_val + 1
+    if non_c_combos > 16_384 or c_max < 1:
+        return None
+
+    e_masses = EXACT_MASSES[2:]
+    e_rdbe = (1, 0, -1, 1, 0, -1, -1, -1)
+    masses_nc = np.array([0.0], dtype=np.float64)
+    rdbe_nc = np.array([0], dtype=np.int16)
+    counts_nc = np.zeros((1, 8), dtype=np.int16)
+    for idx, (lim, m_e, dv) in enumerate(zip(lims, e_masses, e_rdbe, strict=True)):
+        if lim == 0:
+            continue
+        r = np.arange(lim + 1, dtype=np.int16)
+        masses_nc = (masses_nc[:, None] + r[None, :] * m_e).ravel()
+        rdbe_nc = (rdbe_nc[:, None] + r[None, :] * dv).ravel()
+        new_c = np.repeat(counts_nc, lim + 1, axis=0)
+        new_c[:, idx] = np.tile(r, len(counts_nc))
+        counts_nc = new_c
+
+    m_c = float(EXACT_MASSES[1])
+    m_h = float(EXACT_MASSES[0])
+    parent_2rdbe = (
+        2
+        + 2 * c_max
+        + int(parent_fc[2])
+        + int(parent_fc[5])
+        - int(parent_fc[0])
+        - int(parent_fc[4] + parent_fc[7] + parent_fc[8] + parent_fc[9])
+    )
+    max_2rdbe = parent_2rdbe + 8
+
+    rem = target_mass - masses_nc
+    c_lo = max(1, math.floor((rem.min() - h_max * m_h - tol) / m_c))
+    c_hi = min(c_max, math.ceil((rem.max() + tol) / m_c))
+    best_err = tol + 1.0
+    best_vec = None
+    for c in range(c_lo, c_hi + 1):
+        rem_h = rem - c * m_c
+        ok_h = (rem_h >= -tol) & (rem_h <= h_max * m_h + tol)
+        if not ok_h.any():
+            continue
+        r_h = rem_h[ok_h]
+        h = np.rint(r_h / m_h)
+        err = np.abs(r_h - h * m_h)
+        two_rdbe = 2 + 2 * c + rdbe_nc[ok_h] - h
+        ok = (
+            (err <= tol)
+            & (h >= 0)
+            & (h <= h_max)
+            & (two_rdbe >= -3)
+            & (two_rdbe <= max_2rdbe)
+        )
+        if ok.any():
+            pos = int(np.argmin(err[ok]))
+            e_val = float(err[ok][pos])
+            if e_val < best_err:
+                best_err = e_val
+                nc_row = counts_nc[ok_h][ok][pos]
+                best_vec = np.array(
+                    [int(h[ok][pos]), c, *nc_row.tolist()], dtype=np.int16
+                )
+    return best_vec
+
+
 def mine_channel_c_vocab(
     fold: int,
     data_root: Path,
     max_spectra: int = 12_000,
     seed: int = 42,
+    outputs_root: Path | None = None,
 ) -> ChannelCVocab:
     from collections import Counter
 
-    banned = banned_keys_for_fold(fold, data_root)
+    banned = banned_keys_for_fold(fold, data_root, outputs_root=outputs_root)
     spec_dir = find_prepared_dir(data_root, "spectra-v3")
     struct_dir = find_prepared_dir(data_root, "structures-v2")
     roles_dir = find_prepared_dir(data_root, "roles-v2")
@@ -798,7 +1015,15 @@ def mine_channel_c_vocab(
     )
     spec = pl.read_parquet(
         spec_dir / "spectra.parquet",
-        columns=["row", "count", "normalized_smiles", "adduct_id", "precursor_mz"],
+        columns=[
+            "row",
+            "count",
+            "normalized_smiles",
+            "ingest_lib",
+            "adduct_id",
+            "precursor_mz",
+            "neutral_mass",
+        ],
     )
     joined = (
         spec.join(raw_ik, on="row", how="inner")
@@ -812,12 +1037,20 @@ def mine_channel_c_vocab(
             ~pl.col("inchikey14").str.slice(0, 14).is_in(list(banned)),
         )
     )
+    joined = mass_corrections(joined).with_columns(
+        precursor_mz=(pl.col("precursor_mz") + pl.col("precursor_shift"))
+    )
+    joined = _corrected_monomer_adducts(joined, MAX_PRECURSOR_PPM).filter(
+        pl.col("adduct_id").is_in([0, 6]),
+        ((pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6)
+        <= MAX_PRECURSOR_PPM,
+    )
     coc = joined.filter(pl.col("coconut"))
     non = joined.filter(~pl.col("coconut"))
     half = max_spectra // 2
     s1 = coc.sample(n=min(half, coc.height), seed=seed) if coc.height else coc
     s2 = non.sample(n=min(half, non.height), seed=seed) if non.height else non
-    samp = pl.concat([s1, s2])
+    samp = pl.concat([s1, s2]).sort("row")
 
     mzs_mm = np.load(spec_dir / "mzs.npy", mmap_mode="r")
     ints_mm = np.load(spec_dir / "intensities.npy", mmap_mode="r")
@@ -836,10 +1069,10 @@ def mine_channel_c_vocab(
         if cl is None or cl.graph.parent_has_other:
             continue
         row_idx = int(r["row"])
-        m = mzs_mm[row_idx].astype(np.float64)
+        m = mzs_mm[row_idx].astype(np.float64) + float(r["peak_shift"])
         v = ints_mm[row_idx].astype(np.float64)
         prec = float(r["precursor_mz"])
-        keep = (m > 0) & (v > 0) & (m < prec - 2.0)
+        keep = np.isfinite(m) & np.isfinite(v) & (m > 12.0) & (v > 0) & (m < prec - 2.0)
         if not keep.any():
             continue
         m, v = m[keep], v[keep]
@@ -858,17 +1091,31 @@ def mine_channel_c_vocab(
         parent_fc = cl.graph.parent_formula
         for i in range(len(m)):
             if hi[i] > lo[i]:
-                orig = int(order[lo[i]])
+                sl = ions_sorted[lo[i] : hi[i]]
+                best_pos = int(lo[i]) + int(np.argmin(np.abs(sl - targets[i])))
+                orig = int(order[best_pos])
                 fi = 1 + (orig // len(dh))
                 hs = int(dh[orig % len(dh)])
                 if cl.frag_has_other[fi]:
                     continue
                 fvec = cl.frag_formula[fi].copy()
-                fvec[0] = max(0, int(fvec[0]) + hs)
+                new_h = int(fvec[0]) + hs
+                if new_h < 0:
+                    continue
+                fvec[0] = new_h
                 frag_counter[tuple(fvec.tolist())] += 1
                 nlvec = parent_fc - fvec
                 if np.all(nlvec >= 0):
                     nl_counter[tuple(nlvec.tolist())] += 1
+            else:
+                sf = _assign_bounded_subformula(
+                    float(targets[i]), float(tols[i]), parent_fc
+                )
+                if sf is not None:
+                    frag_counter[tuple(sf.tolist())] += 3
+                    nlvec = parent_fc - sf
+                    if np.all(nlvec >= 0):
+                        nl_counter[tuple(nlvec.tolist())] += 3
 
     top_frags = (
         np.array([f for f, _ in frag_counter.most_common(TOP_C_FRAGS)], dtype=np.int16)
@@ -925,13 +1172,59 @@ def featurize_candidate_bundle(
     activation_id: int,
     instrument_id: int,
     vocab_c: ChannelCVocab | None,
+    canonicalize: bool = False,
 ) -> tuple[MolGraph, CleavedMol, SparseSpecLayout] | None:
-    graph = featurize_molecule(smiles)
+    graph = featurize_molecule(smiles, canonicalize=canonicalize)
     if graph is None:
         return None
     cleaved = cleave_lability_sorted(graph)
     layout = build_sparse_layout(cleaved, adduct_id, activation_id, vocab_c)
     return graph, cleaved, layout
+
+
+def _bundle_item_dict(
+    store: SpectrumBundleStore,
+    b: dict,
+    inst_id: int,
+    drop_ce: bool,
+    vocab_c: ChannelCVocab | None,
+) -> dict:
+    built = featurize_candidate_bundle(
+        b["smiles"], b["adduct_id"], b["activation_id"], inst_id, vocab_c
+    )
+    assert built is not None
+    graph, cleaved, layout = built
+
+    obs_mzs: list[np.ndarray] = []
+    obs_probs: list[np.ndarray] = []
+    ce_steps_list: list[list[float]] = []
+    prec_survs: list[float] = []
+    tau_ms: list[float] = []
+    for sp in b["spectra"]:
+        raw_m, raw_i = store.get_spectrum_peaks(
+            sp["source"], sp["row"], sp.get("peak_shift", 0.0)
+        )
+        fm, fp, ps, tm = _filter_peaks_arr(raw_m, raw_i, sp["precursor_mz"])
+        obs_mzs.append(fm)
+        obs_probs.append(fp)
+        ce_steps_list.append([-1.0] if drop_ce else list(sp["ce_steps"]))
+        prec_survs.append(ps)
+        tau_ms.append(tm)
+
+    return {
+        "graph": graph,
+        "cleaved": cleaved,
+        "layout": layout,
+        "adduct_id": b["adduct_id"],
+        "activation_id": b["activation_id"],
+        "instrument_id": inst_id,
+        "obs_mzs": obs_mzs,
+        "obs_probs": obs_probs,
+        "ce_steps": ce_steps_list,
+        "prec_surv": prec_survs,
+        "tau_m": tau_ms,
+        "precursor_mz": b["precursor_mz"],
+    }
 
 
 class Stage1BundleDataset(Dataset):
@@ -964,41 +1257,19 @@ class Stage1BundleDataset(Dataset):
                 inst_id = INSTRUMENT_TO_ID["Unknown"]
             if rng.random() < self.dropout_rate:
                 drop_ce = True
+        return _bundle_item_dict(self.store, b, inst_id, drop_ce, self.vocab_c)
 
-        built = featurize_candidate_bundle(
-            b["smiles"], b["adduct_id"], b["activation_id"], inst_id, self.vocab_c
-        )
-        assert built is not None
-        graph, cleaved, layout = built
 
-        obs_mzs: list[np.ndarray] = []
-        obs_probs: list[np.ndarray] = []
-        ce_steps_list: list[list[float]] = []
-        prec_survs: list[float] = []
-        tau_ms: list[float] = []
-        for sp in b["spectra"]:
-            raw_m, raw_i = self.store.get_spectrum_peaks(sp["source"], sp["row"])
-            fm, fp, ps, tm = _filter_peaks_arr(raw_m, raw_i, sp["precursor_mz"])
-            obs_mzs.append(fm)
-            obs_probs.append(fp)
-            ce_steps_list.append([-1.0] if drop_ce else list(sp["ce_steps"]))
-            prec_survs.append(ps)
-            tau_ms.append(tm)
-
-        return {
-            "graph": graph,
-            "cleaved": cleaved,
-            "layout": layout,
-            "adduct_id": b["adduct_id"],
-            "activation_id": b["activation_id"],
-            "instrument_id": inst_id,
-            "obs_mzs": obs_mzs,
-            "obs_probs": obs_probs,
-            "ce_steps": ce_steps_list,
-            "prec_surv": prec_survs,
-            "tau_m": tau_ms,
-            "precursor_mz": b["precursor_mz"],
-        }
+def width_scaled_batch_size(width: int, base_batch: int) -> int:
+    if width <= 32:
+        return max(1, base_batch)
+    if width <= 48:
+        return max(1, round(base_batch * 0.75))
+    if width <= 64:
+        return max(1, base_batch // 2)
+    if width <= 80:
+        return max(1, base_batch // 3)
+    return max(1, base_batch // 4)
 
 
 class BucketedBundleSampler(Sampler[list[tuple[int, int]]]):
@@ -1008,29 +1279,37 @@ class BucketedBundleSampler(Sampler[list[tuple[int, int]]]):
         batch_size: int = 64,
         epoch_bundles: int = MAX_BUNDLES_PER_EPOCH,
         seed: int = 0,
+        deterministic: bool = False,
     ):
         self.store = store
         self.batch_size = batch_size
-        self.epoch_bundles = (
-            min(epoch_bundles, len(store.bundles))
-            if epoch_bundles <= 0
-            else epoch_bundles
-        )
+        self.epoch_bundles = len(store.bundles) if epoch_bundles <= 0 else epoch_bundles
         self.seed = seed
+        self.deterministic = deterministic
         self.epoch = 0
+        self._cached_epoch = -1
+        self._cached_batches: list[list[tuple[int, int]]] = []
 
     def set_epoch(self, epoch: int) -> None:
-        self.epoch = epoch
+        if epoch != self.epoch:
+            self.epoch = epoch
+            self._cached_epoch = -1
 
-    def __len__(self) -> int:
-        return max(1, (self.epoch_bundles + self.batch_size - 1) // self.batch_size)
-
-    def __iter__(self):
-        rng = np.random.default_rng(self.seed + self.epoch)
+    def _plan_epoch(self, epoch: int) -> list[list[tuple[int, int]]]:
+        if self._cached_epoch == epoch and self._cached_batches:
+            return self._cached_batches
         n_total = len(self.store.bundles)
-        chosen = rng.choice(
-            n_total, size=self.epoch_bundles, replace=True, p=self.store.weights
-        )
+        if n_total == 0:
+            self._cached_epoch = epoch
+            self._cached_batches = []
+            return []
+        rng = np.random.default_rng(self.seed + epoch)
+        if self.deterministic:
+            chosen = np.arange(min(self.epoch_bundles, n_total), dtype=np.int64)
+        else:
+            chosen = rng.choice(
+                n_total, size=self.epoch_bundles, replace=True, p=self.store.weights
+            )
         buckets = np.array(
             [bucket_width(self.store.bundles[int(i)]["num_atoms"]) for i in chosen]
         )
@@ -1038,15 +1317,31 @@ class BucketedBundleSampler(Sampler[list[tuple[int, int]]]):
         step = 0
         for w in sorted(set(buckets.tolist())):
             pos = np.flatnonzero(buckets == w)
-            rng.shuffle(pos)
-            for s in range(0, len(pos), self.batch_size):
-                chunk = chosen[pos[s : s + self.batch_size]]
+            if not self.deterministic:
+                rng.shuffle(pos)
+            bs = width_scaled_batch_size(w, self.batch_size)
+            for s in range(0, len(pos), bs):
+                chunk = chosen[pos[s : s + bs]]
                 batches.append(
-                    [(int(idx), step * 1024 + j) for j, idx in enumerate(chunk)]
+                    [
+                        (int(idx), epoch * 1_000_000 + step * 1024 + j)
+                        for j, idx in enumerate(chunk)
+                    ]
                 )
                 step += 1
-        rng.shuffle(batches)
-        self.epoch += 1
+        if not self.deterministic:
+            rng.shuffle(batches)
+        self._cached_epoch = epoch
+        self._cached_batches = batches
+        return batches
+
+    def __len__(self) -> int:
+        return len(self._plan_epoch(self.epoch))
+
+    def __iter__(self):
+        batches = self._plan_epoch(self.epoch)
+        if not self.deterministic:
+            self.epoch += 1
         yield from batches
 
 
@@ -1171,15 +1466,20 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
     }
 
 
-def collate_stage1(items: list[dict]) -> dict:
-    batch = collate_candidate_graphs(items)
+def _collate_spectra_fields(items: list[dict]) -> dict:
     b_size = len(items)
     max_s = max(len(x["obs_mzs"]) for x in items)
-    max_o = max((len(m) for x in items for m in x["obs_mzs"]), default=1)
-    max_o = max(1, max_o)
+    max_o = max(1, max((len(m) for x in items for m in x["obs_mzs"]), default=1))
+    max_e = max(
+        1,
+        max(
+            (min(MAX_CE_STEPS, len(st)) for x in items for st in x["ce_steps"]),
+            default=1,
+        ),
+    )
 
-    ce_vals = torch.full((b_size, max_s, MAX_CE_STEPS), -1.0, dtype=torch.float32)
-    ce_mask = torch.zeros((b_size, max_s, MAX_CE_STEPS), dtype=torch.bool)
+    ce_vals = torch.full((b_size, max_s, max_e), -1.0, dtype=torch.float32)
+    ce_mask = torch.zeros((b_size, max_s, max_e), dtype=torch.bool)
     spec_mask = torch.zeros((b_size, max_s), dtype=torch.bool)
     obs_mz = torch.zeros((b_size, max_s, max_o), dtype=torch.float32)
     obs_prob = torch.zeros((b_size, max_s, max_o), dtype=torch.float32)
@@ -1190,36 +1490,51 @@ def collate_stage1(items: list[dict]) -> dict:
         [float(x["precursor_mz"]) for x in items], dtype=torch.float32
     )
 
+    has_missing_ce = False
+    has_multi_ce = False
     for b, it in enumerate(items):
+        known_means: list[float] = []
         for s in range(len(it["obs_mzs"])):
-            spec_mask[b, s] = True
-            steps = it["ce_steps"][s][:MAX_CE_STEPS]
-            for e_i, e_v in enumerate(steps):
-                ce_vals[b, s, e_i] = float(e_v)
-                ce_mask[b, s, e_i] = True
             m = it["obs_mzs"][s]
             p = it["obs_probs"][s]
             o_n = len(m)
+            spec_mask[b, s] = o_n > 0
+            steps = it["ce_steps"][s][:MAX_CE_STEPS]
+            spec_known = [v for v in steps if v >= 0.0]
+            if not spec_known and o_n > 0:
+                has_missing_ce = True
+            elif spec_known:
+                known_means.append(float(np.mean(spec_known)))
+            for e_i, e_v in enumerate(steps):
+                ce_vals[b, s, e_i] = float(e_v)
+                ce_mask[b, s, e_i] = True
             if o_n > 0:
                 obs_mz[b, s, :o_n] = torch.from_numpy(m)
                 obs_prob[b, s, :o_n] = torch.from_numpy(p)
                 obs_mask[b, s, :o_n] = True
             prec_surv[b, s] = float(it["prec_surv"][s])
             tau_m[b, s] = float(it["tau_m"][s])
+        if len(known_means) >= 2 and (max(known_means) - min(known_means) > 1.0):
+            has_multi_ce = True
 
-    batch.update(
-        {
-            "ce_vals": ce_vals,
-            "ce_mask": ce_mask,
-            "spec_mask": spec_mask,
-            "obs_mz": obs_mz,
-            "obs_prob": obs_prob,
-            "obs_mask": obs_mask,
-            "prec_surv": prec_surv,
-            "tau_m": tau_m,
-            "precursor_mz": precursor_mz,
-        }
-    )
+    return {
+        "ce_vals": ce_vals,
+        "ce_mask": ce_mask,
+        "spec_mask": spec_mask,
+        "obs_mz": obs_mz,
+        "obs_prob": obs_prob,
+        "obs_mask": obs_mask,
+        "prec_surv": prec_surv,
+        "tau_m": tau_m,
+        "precursor_mz": precursor_mz,
+        "has_missing_ce": has_missing_ce,
+        "has_multi_ce": has_multi_ce,
+    }
+
+
+def collate_stage1(items: list[dict]) -> dict:
+    batch = collate_candidate_graphs(items)
+    batch.update(_collate_spectra_fields(items))
     return batch
 
 
@@ -1227,24 +1542,44 @@ class Stage2ListDataset(Dataset):
     def __init__(
         self,
         store: SpectrumBundleStore,
-        isomer_lists: list[tuple[int, list[str]]],
+        isomer_lists: list[tuple[str, list[str]]],
         vocab_c: ChannelCVocab | None = None,
         dropout_rate: float = 0.15,
         seed: int = 0,
     ):
         self.store = store
-        self.isomer_lists = isomer_lists
+        by_key = {b["bundle_key"]: idx for idx, b in enumerate(store.bundles)}
+        self.isomer_lists: list[tuple[int, str, list[str]]] = []
+        for bkey, decoys in isomer_lists:
+            if bkey not in by_key:
+                continue
+            b_idx = by_key[bkey]
+            b = store.bundles[b_idx]
+            assert b["mk14"] == bkey.split("|", 1)[0]
+            self.isomer_lists.append((b_idx, bkey, decoys))
         self.vocab_c = vocab_c
         self.dropout_rate = dropout_rate
         self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def max_atoms_at(self, idx: int) -> int:
+        b_idx, _, _ = self.isomer_lists[idx]
+        return int(self.store.bundles[b_idx]["num_atoms"])
 
     def __len__(self) -> int:
         return len(self.isomer_lists)
 
-    def __getitem__(self, idx: int) -> dict:
-        bundle_idx, decoy_smiles = self.isomer_lists[idx]
-        b = self.store.bundles[bundle_idx]
-        rng = np.random.default_rng(self.seed + idx)
+    def __getitem__(self, item_key: int | tuple[int, int]) -> dict:
+        if isinstance(item_key, tuple):
+            idx, draw_epoch = item_key
+        else:
+            idx, draw_epoch = int(item_key), self.epoch
+        b_idx, _, decoy_smiles = self.isomer_lists[idx]
+        b = self.store.bundles[b_idx]
+        rng = np.random.default_rng(self.seed + draw_epoch * 1_000_003 + idx)
         inst_id = int(b["instrument_id"])
         drop_ce = False
         if self.dropout_rate > 0:
@@ -1253,21 +1588,17 @@ class Stage2ListDataset(Dataset):
             if rng.random() < self.dropout_rate:
                 drop_ce = True
 
-        candidates = []
-        truth_built = featurize_candidate_bundle(
-            b["smiles"], b["adduct_id"], b["activation_id"], inst_id, self.vocab_c
-        )
-        assert truth_built is not None
-        candidates.append(
+        truth_item = _bundle_item_dict(self.store, b, inst_id, drop_ce, self.vocab_c)
+        candidates = [
             {
-                "graph": truth_built[0],
-                "cleaved": truth_built[1],
-                "layout": truth_built[2],
+                "graph": truth_item["graph"],
+                "cleaved": truth_item["cleaved"],
+                "layout": truth_item["layout"],
                 "adduct_id": b["adduct_id"],
                 "activation_id": b["activation_id"],
                 "instrument_id": inst_id,
             }
-        )
+        ]
         for d_smi in decoy_smiles:
             built = featurize_candidate_bundle(
                 d_smi, b["adduct_id"], b["activation_id"], inst_id, self.vocab_c
@@ -1284,29 +1615,82 @@ class Stage2ListDataset(Dataset):
                     }
                 )
 
-        obs_mzs: list[np.ndarray] = []
-        obs_probs: list[np.ndarray] = []
-        ce_steps_list: list[list[float]] = []
-        prec_survs: list[float] = []
-        tau_ms: list[float] = []
-        for sp in b["spectra"]:
-            raw_m, raw_i = self.store.get_spectrum_peaks(sp["source"], sp["row"])
-            fm, fp, ps, tm = _filter_peaks_arr(raw_m, raw_i, sp["precursor_mz"])
-            obs_mzs.append(fm)
-            obs_probs.append(fp)
-            ce_steps_list.append([-1.0] if drop_ce else list(sp["ce_steps"]))
-            prec_survs.append(ps)
-            tau_ms.append(tm)
-
         return {
             "candidates": candidates,
-            "obs_mzs": obs_mzs,
-            "obs_probs": obs_probs,
-            "ce_steps": ce_steps_list,
-            "prec_surv": prec_survs,
-            "tau_m": tau_ms,
-            "precursor_mz": b["precursor_mz"],
+            "obs_mzs": truth_item["obs_mzs"],
+            "obs_probs": truth_item["obs_probs"],
+            "ce_steps": truth_item["ce_steps"],
+            "prec_surv": truth_item["prec_surv"],
+            "tau_m": truth_item["tau_m"],
+            "precursor_mz": truth_item["precursor_mz"],
         }
+
+
+class Stage2BucketedSampler(Sampler[list[tuple[int, int]]]):
+    def __init__(
+        self,
+        dataset: Stage2ListDataset,
+        base_batch_size: int = 16,
+        seed: int = 0,
+        deterministic: bool = False,
+    ):
+        self.dataset = dataset
+        self.base_batch_size = base_batch_size
+        self.seed = seed
+        self.deterministic = deterministic
+        self.epoch = 0
+        self._cached_epoch = -1
+        self._cached_batches: list[list[tuple[int, int]]] = []
+
+    @staticmethod
+    def _queries_for_width(width: int, base_q: int) -> int:
+        if width <= 48:
+            return max(1, base_q)
+        if width <= 64:
+            return max(1, base_q // 2)
+        if width <= 80:
+            return max(1, base_q // 4)
+        return max(1, base_q // 8)
+
+    def set_epoch(self, epoch: int) -> None:
+        if epoch != self.epoch:
+            self.epoch = epoch
+            self._cached_epoch = -1
+
+    def _plan_epoch(self, epoch: int) -> list[list[tuple[int, int]]]:
+        if self._cached_epoch == epoch and self._cached_batches:
+            return self._cached_batches
+        n = len(self.dataset)
+        if n == 0:
+            self._cached_epoch = epoch
+            self._cached_batches = []
+            return []
+        rng = np.random.default_rng(self.seed + epoch)
+        buckets = np.array(
+            [bucket_width(self.dataset.max_atoms_at(i)) for i in range(n)]
+        )
+        batches: list[list[tuple[int, int]]] = []
+        for w in sorted(set(buckets.tolist())):
+            pos = np.flatnonzero(buckets == w)
+            if not self.deterministic:
+                rng.shuffle(pos)
+            qb = self._queries_for_width(w, self.base_batch_size)
+            for s in range(0, len(pos), qb):
+                batches.append([(int(idx), epoch) for idx in pos[s : s + qb]])
+        if not self.deterministic:
+            rng.shuffle(batches)
+        self._cached_epoch = epoch
+        self._cached_batches = batches
+        return batches
+
+    def __len__(self) -> int:
+        return len(self._plan_epoch(self.epoch))
+
+    def __iter__(self):
+        batches = self._plan_epoch(self.epoch)
+        if not self.deterministic:
+            self.epoch += 1
+        yield from batches
 
 
 def collate_stage2(items: list[dict]) -> dict:
@@ -1324,70 +1708,29 @@ def collate_stage2(items: list[dict]) -> dict:
             cand_slot.append(s_idx)
 
     graph_batch = collate_candidate_graphs(flat_cands)
-
-    max_s = max(len(x["obs_mzs"]) for x in items)
-    max_o = max(1, max((len(m) for x in items for m in x["obs_mzs"]), default=1))
-    ce_vals = torch.full((q_count, max_s, MAX_CE_STEPS), -1.0, dtype=torch.float32)
-    ce_mask = torch.zeros((q_count, max_s, MAX_CE_STEPS), dtype=torch.bool)
-    spec_mask = torch.zeros((q_count, max_s), dtype=torch.bool)
-    obs_mz = torch.zeros((q_count, max_s, max_o), dtype=torch.float32)
-    obs_prob = torch.zeros((q_count, max_s, max_o), dtype=torch.float32)
-    obs_mask = torch.zeros((q_count, max_s, max_o), dtype=torch.bool)
-    prec_surv = torch.zeros((q_count, max_s), dtype=torch.float32)
-    tau_m = torch.ones((q_count, max_s), dtype=torch.float32)
-    precursor_mz = torch.tensor(
-        [float(x["precursor_mz"]) for x in items], dtype=torch.float32
+    spec_fields = _collate_spectra_fields(items)
+    spec_fields["has_missing_ce"] = spec_fields["has_missing_ce"] or bool(
+        (graph_batch["activation_id"] == 1).any()
     )
-
-    for q_idx, it in enumerate(items):
-        for s in range(len(it["obs_mzs"])):
-            spec_mask[q_idx, s] = True
-            steps = it["ce_steps"][s][:MAX_CE_STEPS]
-            for e_i, e_v in enumerate(steps):
-                ce_vals[q_idx, s, e_i] = float(e_v)
-                ce_mask[q_idx, s, e_i] = True
-            m = it["obs_mzs"][s]
-            p = it["obs_probs"][s]
-            o_n = len(m)
-            if o_n > 0:
-                obs_mz[q_idx, s, :o_n] = torch.from_numpy(m)
-                obs_prob[q_idx, s, :o_n] = torch.from_numpy(p)
-                obs_mask[q_idx, s, :o_n] = True
-            prec_surv[q_idx, s] = float(it["prec_surv"][s])
-            tau_m[q_idx, s] = float(it["tau_m"][s])
-
-    return {
+    out = {
         "graph_batch": graph_batch,
         "cand_valid": cand_valid,
         "cand_owner": torch.tensor(cand_owner, dtype=torch.long),
         "cand_slot": torch.tensor(cand_slot, dtype=torch.long),
-        "ce_vals": ce_vals,
-        "ce_mask": ce_mask,
-        "spec_mask": spec_mask,
-        "obs_mz": obs_mz,
-        "obs_prob": obs_prob,
-        "obs_mask": obs_mask,
-        "prec_surv": prec_surv,
-        "tau_m": tau_m,
-        "precursor_mz": precursor_mz,
     }
+    out.update(spec_fields)
+    return out
 
 
 def _regioisomer_edits(
     smiles: str, mk14: str, banned: set[str], max_edits: int = 2
 ) -> list[str]:
-    from rdkit.Chem import AllChem
-
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return []
     out: list[str] = []
     seen = {mk14}
-    for inv_idx in range(len(TRANSFORMS)):
-        if inv_idx % 2 != 0:
-            continue
-        rxn_inv = AllChem.ReactionFromSmarts(TRANSFORMS[inv_idx][1])
-        rxn_fwd = AllChem.ReactionFromSmarts(TRANSFORMS[inv_idx + 1][1])
+    for rxn_inv, rxn_fwd in _compiled_regio_pairs():
         prods = rxn_inv.RunReactants((mol,))
         for prod_tuple in prods:
             inter = prod_tuple[0]
@@ -1426,7 +1769,7 @@ def mine_stage2_hard_isomers(
     top_tanimoto: int = 32,
     keep_k: int = 8,
     seed: int = 42,
-) -> list[tuple[int, list[str]]]:
+) -> list[tuple[str, list[str]]]:
     rng = np.random.default_rng(seed)
     banned = store.banned_keys
     struct_dir = find_prepared_dir(data_root, "structures-v2")
@@ -1435,10 +1778,11 @@ def mine_stage2_hard_isomers(
             struct_dir / "structures.parquet", columns=["metric_key", "smiles", "mass"]
         )
         .with_columns(
-            (pl.col("mass") * 2000.0).round(0).cast(pl.Int64).alias("mass_bin"),
+            (pl.col("mass") * 2000.0 + 0.5).floor().cast(pl.Int64).alias("mass_bin"),
             pl.col("metric_key").str.slice(0, 14).alias("mk14"),
         )
         .filter(~pl.col("mk14").is_in(list(banned)))
+        .sort("metric_key")
     )
 
     buckets: dict[int, list[tuple[str, str]]] = {}
@@ -1455,37 +1799,44 @@ def mine_stage2_hard_isomers(
     def fp_bits(smi: str) -> set[int]:
         if smi not in fp_cache:
             m = Chem.MolFromSmiles(smi)
-            if m is None:
-                fp_cache[smi] = set()
-            else:
-                fp_cache[smi] = set(gen.GetFingerprint(m).GetOnBits())
+            fp_cache[smi] = (
+                set() if m is None else set(gen.GetFingerprint(m).GetOnBits())
+            )
         return fp_cache[smi]
 
-    results: list[tuple[int, list[str]]] = []
-    formula_cache: dict[str, tuple[int, ...] | None] = {}
+    formula_cache: dict[str, tuple[tuple[int, ...], bool] | None] = {}
 
-    def get_formula(smi: str) -> tuple[int, ...] | None:
+    def get_formula(smi: str) -> tuple[tuple[int, ...], bool] | None:
         if smi not in formula_cache:
             g = featurize_molecule(smi)
-            formula_cache[smi] = None if g is None else tuple(g.parent_formula.tolist())
+            formula_cache[smi] = (
+                None
+                if g is None
+                else (tuple(g.parent_formula.tolist()), g.parent_has_other)
+            )
         return formula_cache[smi]
 
+    results: list[tuple[str, list[str]]] = []
     for b_idx in indices.tolist():
         b = store.bundles[b_idx]
-        mbin = round(b["mass"] * 2000.0)
-        pool = buckets.get(mbin, [])
+        mbin = math.floor(b["mass"] * 2000.0 + 0.5)
+        pool = (
+            buckets.get(mbin - 1, [])
+            + buckets.get(mbin, [])
+            + buckets.get(mbin + 1, [])
+        )
         truth_bits = fp_bits(b["smiles"])
         truth_form = get_formula(b["smiles"])
         if not truth_bits or truth_form is None:
             continue
         scored_pool: list[tuple[float, str]] = []
         seen_mk = {b["mk14"]}
-        for mk14, smi in pool[:256]:
-            if mk14 in seen_mk:
+        for mk14, smi in pool:
+            if mk14 in seen_mk or mk14 in banned:
                 continue
-            seen_mk.add(mk14)
             if get_formula(smi) != truth_form:
                 continue
+            seen_mk.add(mk14)
             dbits = fp_bits(smi)
             if not dbits:
                 continue
@@ -1493,6 +1844,8 @@ def mine_stage2_hard_isomers(
             union = len(truth_bits | dbits)
             tan = inter / union if union else 0.0
             scored_pool.append((tan, smi))
+            if len(scored_pool) >= 256:
+                break
         scored_pool.sort(key=lambda x: -x[0])
         cands = [smi for _, smi in scored_pool[:top_tanimoto]]
         regio = _regioisomer_edits(b["smiles"], b["mk14"], banned, max_edits=2)
@@ -1504,7 +1857,9 @@ def mine_stage2_hard_isomers(
         if predictor is not None and len(cands) > keep_k:
             queries = []
             for sp in b["spectra"]:
-                raw_m, raw_i = store.get_spectrum_peaks(sp["source"], sp["row"])
+                raw_m, raw_i = store.get_spectrum_peaks(
+                    sp["source"], sp["row"], sp.get("peak_shift", 0.0)
+                )
                 queries.append(
                     {
                         "mzs": raw_m,
@@ -1523,15 +1878,15 @@ def mine_stage2_hard_isomers(
         else:
             picked = cands[:keep_k]
         if picked:
-            results.append((b_idx, picked))
+            results.append((b["bundle_key"], picked))
     return results
 
 
-def save_stage2_lists(lists: list[tuple[int, list[str]]], path: Path) -> None:
+def save_stage2_lists(lists: list[tuple[str, list[str]]], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(lists))
 
 
-def load_stage2_lists(path: Path) -> list[tuple[int, list[str]]]:
+def load_stage2_lists(path: Path) -> list[tuple[str, list[str]]]:
     raw = json.loads(path.read_text())
-    return [(int(idx), list(cands)) for idx, cands in raw]
+    return [(str(bkey), list(cands)) for bkey, cands in raw]

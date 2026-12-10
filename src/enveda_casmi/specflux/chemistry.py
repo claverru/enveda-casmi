@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 from rdkit import Chem, RDLogger
 
-from enveda_casmi.chemistry import ADDUCT_SHIFTS, ELEMENTS
+from enveda_casmi.chemistry import ADDUCT_SHIFTS, ELEMENTS, canonical_molecule
 from enveda_casmi.formulas import EXACT_MASSES, formula_keys
 
 RDLogger.DisableLog("rdApp.*")
@@ -98,11 +98,14 @@ ADDUCT_CARRIERS = {
 CARRIER_SHIFTS = np.zeros((NUM_ADDUCTS, MAX_CARRIERS), dtype=np.float64)
 CARRIER_VALID_MASK = np.zeros((NUM_ADDUCTS, MAX_CARRIERS), dtype=bool)
 CARRIER_H2O_LOSS = np.zeros((NUM_ADDUCTS, MAX_CARRIERS), dtype=np.int16)
+CARRIER_DEPROT_H = np.zeros((NUM_ADDUCTS, MAX_CARRIERS), dtype=np.int16)
 for _aid, _entries in ADDUCT_CARRIERS.items():
     for _cid, (_sh, _h2o) in enumerate(_entries):
         CARRIER_SHIFTS[_aid, _cid] = _sh
         CARRIER_VALID_MASK[_aid, _cid] = True
         CARRIER_H2O_LOSS[_aid, _cid] = _h2o
+        if not ADDUCT_IS_POS[_aid] and (_cid == 0 or _h2o > 0):
+            CARRIER_DEPROT_H[_aid, _cid] = 1
 
 NL_SPECS = (
     (
@@ -326,11 +329,19 @@ def _atom_exact_mass(atom: Chem.Atom, sym: str) -> float:
     return float(atom.GetMass())
 
 
-def featurize_molecule(smiles: str) -> MolGraph | None:
-    try:
-        raw = Chem.MolFromSmiles(smiles)
-    except (ValueError, RuntimeError, TypeError):
-        return None
+def featurize_molecule(smiles: str, canonicalize: bool = False) -> MolGraph | None:
+    if canonicalize:
+        raw = canonical_molecule(smiles)
+        if raw is None:
+            try:
+                raw = Chem.MolFromSmiles(smiles)
+            except (ValueError, RuntimeError, TypeError):
+                return None
+    else:
+        try:
+            raw = Chem.MolFromSmiles(smiles)
+        except (ValueError, RuntimeError, TypeError):
+            return None
     if raw is None:
         return None
     try:
@@ -756,7 +767,11 @@ def build_sparse_layout(
     c_shifts = CARRIER_SHIFTS[adduct_id]
     c_valid_base = CARRIER_VALID_MASK[adduct_id]
     c_h2o = CARRIER_H2O_LOSS[adduct_id]
+    c_deprot = CARRIER_DEPROT_H[adduct_id]
     prec_h2o = 2 if adduct_id == 3 else (1 if adduct_id in (2, 7) else 0)
+    eff_parent_fc = np.maximum(
+        cleaved.graph.parent_formula - prec_h2o * H2O_FORMULA, 0
+    ).astype(np.int16)
 
     h2o_req = c_h2o[None, :, None] * H2O_FORMULA[None, None, :]
     carrier_ok = c_valid_base[None, :] & np.all(
@@ -765,6 +780,10 @@ def build_sparse_layout(
     if prec_h2o > 0:
         is_prec_nl = (active_frag_idx == 0) & (active_nl_idx > 0)
         carrier_ok &= (~is_prec_nl[:, None]) | (c_h2o[None, :] >= prec_h2o)
+        net_heavy = (
+            base_forms[:, None, 1:] - c_h2o[None, :, None] * H2O_FORMULA[None, None, 1:]
+        )
+        carrier_ok &= np.all(net_heavy <= eff_parent_fc[None, None, 1:], axis=-1)
 
     is_pos = bool(ADDUCT_IS_POS[adduct_id])
     is_cid = activation_id == 0
@@ -774,10 +793,12 @@ def build_sparse_layout(
         dh_allowed = np.ones(NUM_DH, dtype=bool)
 
     rem_h = base_forms[:, None, 0] - 2 * c_h2o[None, :]
+    h_after_dh = rem_h[:, :, None] + DH_VALUES[None, None, :]
     dh_ok = (
         carrier_ok[:, :, None]
         & dh_allowed[None, None, :]
-        & ((rem_h[:, :, None] + DH_VALUES[None, None, :]) >= 0)
+        & (h_after_dh >= c_deprot[None, :, None])
+        & (h_after_dh <= int(eff_parent_fc[0]))
     )
 
     mzs = (
@@ -787,9 +808,15 @@ def build_sparse_layout(
     )
     ab_valid = dh_ok & (mzs > MIN_ION_MASS) & (mzs <= max_mz)
     ab_valid[0, :, :] = False
+    dh0_idx = int(np.flatnonzero(DH_VALUES == 0)[0])
     if precursor_mz > MIN_ION_MASS:
-        ab_valid[0, 0, DH_VALUES == 0] = True
-        mzs[0, 0, DH_VALUES == 0] = precursor_mz
+        ab_valid[0, 0, dh0_idx] = True
+        mzs[0, 0, dh0_idx] = precursor_mz
+    if adduct_id in (1, 4, 5, 8, 9):
+        dissoc_mz = cleaved.graph.neutral_mass + float(c_shifts[0])
+        if MIN_ION_MASS < dissoc_mz <= max_mz:
+            ab_valid[0, 1, dh0_idx] = True
+            mzs[0, 1, dh0_idx] = dissoc_mz
 
     ab_keys_sorted = np.zeros(0, dtype=np.int64)
     if vocab_c is not None and vocab_c.total_vocab > 0:
@@ -839,7 +866,6 @@ def build_sparse_layout(
     c_vocab_idx = np.zeros(0, dtype=np.int32)
     c_mzs = np.zeros(0, dtype=np.float64)
     if vocab_c is not None and vocab_c.total_vocab > 0:
-        parent_fc = cleaved.graph.parent_formula
         primary_shift = float(CARRIER_SHIFTS[adduct_id, 0])
         c_idx_parts = []
         c_mz_parts = []
@@ -857,7 +883,7 @@ def build_sparse_layout(
             return ~hit
 
         if vocab_c.num_frags > 0:
-            ok_f = np.all(vocab_c.frag_formulas <= parent_fc[None, :], axis=1)
+            ok_f = np.all(vocab_c.frag_formulas <= eff_parent_fc[None, :], axis=1)
             if ok_f.any():
                 cand_idx = np.flatnonzero(ok_f)
                 cand_keys = formula_keys(vocab_c.frag_formulas[cand_idx])
@@ -872,11 +898,11 @@ def build_sparse_layout(
                     c_mz_parts.append(cand_mzs[keep_f])
 
         if vocab_c.num_nls > 0:
-            nl_parent_fc = parent_fc - prec_h2o * H2O_FORMULA
+            nl_parent_fc = eff_parent_fc
             nl_base_mass = cleaved.graph.neutral_mass - prec_h2o * H2O_MASS
-            ok_nl = np.all(nl_parent_fc >= 0) & np.all(
-                vocab_c.nl_formulas <= nl_parent_fc[None, :], axis=1
-            )
+            ok_nl = np.all(
+                cleaved.graph.parent_formula >= prec_h2o * H2O_FORMULA
+            ) & np.all(vocab_c.nl_formulas <= nl_parent_fc[None, :], axis=1)
             if ok_nl.any():
                 cand_idx = np.flatnonzero(ok_nl)
                 cand_mzs = (nl_base_mass - vocab_c.nl_masses[cand_idx]) + primary_shift

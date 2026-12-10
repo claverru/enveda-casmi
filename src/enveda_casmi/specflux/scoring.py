@@ -3,7 +3,13 @@ import torch
 import torch.nn.functional as F
 
 from enveda_casmi.specflux.losses import EPS, gaussian_route_2neighbor, soft_js_loss
-from enveda_casmi.specflux.model import MISSING_CE_GRID, EnergyDepthClassifier
+from enveda_casmi.specflux.model import (
+    MISSING_CE_GRID_CID,
+    MISSING_CE_GRID_EAD,
+    EnergyDepthClassifier,
+)
+
+LLR_PRIOR = 0.05
 
 
 def query_ce_features(
@@ -25,24 +31,30 @@ def resolve_batch_energies(
     ce_vals: torch.Tensor,
     ce_mask: torch.Tensor,
     instrument_id: torch.Tensor,
+    activation_id: torch.Tensor,
     obs_mz: torch.Tensor,
     obs_prob: torch.Tensor,
     obs_mask: torch.Tensor,
     precursor_mz: torch.Tensor,
     prec_share: torch.Tensor,
     energy_clf: EnergyDepthClassifier | None = None,
+    has_missing_ce: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     b, s, e_steps = ce_vals.shape
     device = ce_vals.device
     has_known = ce_mask & (ce_vals >= 0.0)
-    spec_has_known = has_known.any(dim=-1)
-
     known_cnt = has_known.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
-    known_weights = torch.where(has_known, 1.0 / known_cnt, torch.zeros_like(ce_vals))
-    known_vals = torch.where(has_known, ce_vals.float(), torch.zeros_like(ce_vals))
+    known_weights = torch.where(
+        has_known, 1.0 / known_cnt, torch.zeros_like(ce_vals, dtype=torch.float32)
+    )
+    known_vals = torch.where(
+        has_known, ce_vals.float(), torch.zeros_like(ce_vals, dtype=torch.float32)
+    )
+    if has_missing_ce is False:
+        return known_vals, known_weights
 
-    grid = torch.tensor(MISSING_CE_GRID, dtype=torch.float32, device=device)
-    n_grid = len(MISSING_CE_GRID)
+    spec_has_known = has_known.any(dim=-1)
+    n_grid = len(MISSING_CE_GRID_CID)
     if e_steps < n_grid:
         pad = n_grid - e_steps
         known_vals = F.pad(known_vals, (0, pad), value=0.0)
@@ -51,49 +63,40 @@ def resolve_batch_energies(
     else:
         out_steps = e_steps
 
-    grid_vals = grid.view(1, 1, n_grid).expand(b, s, n_grid)
+    grid_cid = torch.tensor(
+        MISSING_CE_GRID_CID, dtype=torch.float32, device=device
+    ).view(1, 1, n_grid)
+    grid_ead = torch.tensor(
+        MISSING_CE_GRID_EAD, dtype=torch.float32, device=device
+    ).view(1, 1, n_grid)
+    is_ead = (activation_id == 1).view(b, 1, 1)
+    grid_vals = torch.where(is_ead, grid_ead, grid_cid).expand(b, s, n_grid)
+
+    if energy_clf is not None:
+        mz_ratio, log_peaks = query_ce_features(
+            obs_mz,
+            obs_prob,
+            obs_mask,
+            precursor_mz.unsqueeze(-1).expand(b, s),
+            prec_share,
+        )
+        inst_exp = instrument_id.unsqueeze(-1).expand(b, s).reshape(-1)
+        act_exp = activation_id.unsqueeze(-1).expand(b, s).reshape(-1)
+        probs = energy_clf(
+            inst_exp,
+            act_exp,
+            prec_share.reshape(-1),
+            mz_ratio.reshape(-1),
+            log_peaks.reshape(-1),
+        ).view(b, s, n_grid)
+    else:
+        probs = torch.full(
+            (b, s, n_grid), 1.0 / n_grid, dtype=torch.float32, device=device
+        )
+
     if out_steps > n_grid:
         grid_vals = F.pad(grid_vals, (0, out_steps - n_grid), value=0.0)
-        if energy_clf is not None and (~spec_has_known).any():
-            mz_ratio, log_peaks = query_ce_features(
-                obs_mz,
-                obs_prob,
-                obs_mask,
-                precursor_mz.unsqueeze(-1).expand(b, s),
-                prec_share,
-            )
-            inst_exp = instrument_id.unsqueeze(-1).expand(b, s).reshape(-1)
-            probs = energy_clf(
-                inst_exp,
-                prec_share.reshape(-1),
-                mz_ratio.reshape(-1),
-                log_peaks.reshape(-1),
-            ).view(b, s, n_grid)
-        else:
-            probs = torch.full(
-                (b, s, n_grid), 1.0 / n_grid, dtype=torch.float32, device=device
-            )
         probs = F.pad(probs, (0, out_steps - n_grid), value=0.0)
-    else:
-        if energy_clf is not None and (~spec_has_known).any():
-            mz_ratio, log_peaks = query_ce_features(
-                obs_mz,
-                obs_prob,
-                obs_mask,
-                precursor_mz.unsqueeze(-1).expand(b, s),
-                prec_share,
-            )
-            inst_exp = instrument_id.unsqueeze(-1).expand(b, s).reshape(-1)
-            probs = energy_clf(
-                inst_exp,
-                prec_share.reshape(-1),
-                mz_ratio.reshape(-1),
-                log_peaks.reshape(-1),
-            ).view(b, s, n_grid)
-        else:
-            probs = torch.full(
-                (b, s, n_grid), 1.0 / n_grid, dtype=torch.float32, device=device
-            )
 
     resolved_vals = torch.where(spec_has_known.unsqueeze(-1), known_vals, grid_vals)
     resolved_weights = torch.where(spec_has_known.unsqueeze(-1), known_weights, probs)
@@ -118,7 +121,9 @@ def score_spectrum_pair(
     js_lin, q_hat_lin = soft_js_loss(
         p_lin, pred_valid, obs_prob, obs_mask, idx_l, idx_r, w_l, w_r, w_tot
     )
-    obs_sqrt_raw = torch.sqrt(obs_prob.float() + EPS) * obs_mask.float()
+    obs_sqrt_raw = (torch.sqrt(obs_prob.float() + EPS) - 1e-4).clamp(
+        min=0.0
+    ) * obs_mask.float()
     obs_sqrt = obs_sqrt_raw / (obs_sqrt_raw.sum(dim=-1, keepdim=True) + EPS)
     js_sqrt, _ = soft_js_loss(
         p_sqrt, pred_valid, obs_sqrt, obs_mask, idx_l, idx_r, w_l, w_r, w_tot
@@ -133,12 +138,14 @@ def score_spectrum_pair(
     floor_thresh = torch.maximum(
         torch.full_like(rel_int, 0.03), 2.5 * tau_m.unsqueeze(-1)
     )
-    miss_gate = rel_int > floor_thresh
-    active_llr = pred_valid & (y_hit | miss_gate)
+    active_llr = pred_valid & (rel_int > floor_thresh)
 
     pe = p_exist.float().clamp(1e-5, 1.0 - 1e-5)
-    logit_p = torch.log(pe / (1.0 - pe))
-    llr_bin = torch.where(y_hit, logit_p, -logit_p).clamp(-3.0, 3.0)
+    llr_hit = torch.log((pe / LLR_PRIOR).clamp(min=1.0)).clamp(0.0, 3.0)
+    llr_miss = torch.log(((1.0 - pe) / (1.0 - LLR_PRIOR)).clamp(max=1.0)).clamp(
+        -3.0, 0.0
+    )
+    llr_bin = torch.where(y_hit, llr_hit, llr_miss)
     llr_mean = (llr_bin * active_llr.float()).sum(dim=-1) / active_llr.float().sum(
         dim=-1
     ).clamp(min=1.0)
@@ -157,9 +164,10 @@ def flux_corr_de(
     ce_vals: torch.Tensor,
     ce_mask: torch.Tensor,
     spec_mask: torch.Tensor,
+    has_multi_ce: bool | None = None,
 ) -> torch.Tensor:
     b, s = p_0.shape
-    if s < 2:
+    if s < 2 or has_multi_ce is False:
         return torch.zeros(b, dtype=torch.float32, device=p_0.device)
 
     has_ce = (ce_mask & (ce_vals >= 0.0)).any(dim=-1)
@@ -174,7 +182,7 @@ def flux_corr_de(
         & has_ce[:, :-1]
         & (mean_ce[:, 1:] > mean_ce[:, :-1] + 1.0)
     )
-    if not pair_valid.any():
+    if has_multi_ce is None and not pair_valid.any():
         return torch.zeros(b, dtype=torch.float32, device=p_0.device)
 
     dp_pred = p_0[:, 1:].float() - p_0[:, :-1].float()
@@ -191,9 +199,10 @@ def flux_corr_de(
     y_frag = (obs_prob.float() * frag_mask.float()).sum(dim=-1)
     dq_pred = q_frag[:, 1:] - q_frag[:, :-1]
     dq_obs = y_frag[:, 1:] - y_frag[:, :-1]
+    match_gate = (0.5 * (q_frag[:, 1:] + q_frag[:, :-1])).clamp(0.0, 1.0)
     frag_agree = torch.where(
         pair_valid,
-        1.0 - (dq_pred - dq_obs).abs().clamp(max=1.0),
+        match_gate * (1.0 - (dq_pred - dq_obs).abs().clamp(max=1.0)),
         torch.zeros_like(dq_pred),
     )
     frag_corr = frag_agree.sum(dim=-1) / pair_valid.float().sum(dim=-1).clamp(min=1.0)
@@ -215,6 +224,7 @@ def score_candidate_bundle(
     ce_mask: torch.Tensor,
     spec_mask: torch.Tensor,
     precursor_mz: torch.Tensor | None = None,
+    has_multi_ce: bool | None = None,
 ) -> torch.Tensor:
     p_lin = preds["p_lin"]
     p_sqrt = preds["p_sqrt"]
@@ -237,7 +247,7 @@ def score_candidate_bundle(
         tau_m.reshape(n_spec),
     )
     pair_scores = pair_scores.view(b, s) * spec_mask.float()
-    spec_sum = pair_scores.sum(dim=-1)
+    spec_mean = pair_scores.sum(dim=-1) / spec_mask.float().sum(dim=-1).clamp(min=1.0)
     q_hat = q_hat_flat.view(b, s, p_obs)
     pmz = (
         precursor_mz.float()
@@ -255,8 +265,9 @@ def score_candidate_bundle(
         ce_vals,
         ce_mask,
         spec_mask,
+        has_multi_ce=has_multi_ce,
     )
-    return spec_sum + 0.25 * f_corr
+    return spec_mean + 0.25 * f_corr
 
 
 def standardize_query_scores(
@@ -269,12 +280,14 @@ def standardize_query_scores(
         return (arr - mean) / max(std, 1e-6)
     mask = np.asarray(valid_mask, dtype=bool)
     if not mask.any():
-        return np.zeros_like(arr)
+        return np.full_like(arr, -10.0)
     vals = arr[mask]
     mean = float(vals.mean())
     std = float(vals.std())
-    out = np.zeros_like(arr)
-    out[mask] = (vals - mean) / max(std, 1e-6)
+    z_vals = (vals - mean) / max(std, 1e-6)
+    out = np.empty_like(arr)
+    out[mask] = z_vals
+    out[~mask] = float(z_vals.min()) - 1.0
     return out
 
 
@@ -287,9 +300,11 @@ def fit_energy_depth_classifier(
     from enveda_casmi.specflux.data import _filter_peaks_arr
 
     rng = np.random.default_rng(seed)
-    grid = np.array(MISSING_CE_GRID, dtype=np.float64)
+    grid_cid = np.array(MISSING_CE_GRID_CID, dtype=np.float64)
+    grid_ead = np.array(MISSING_CE_GRID_EAD, dtype=np.float64)
 
     feats_inst = []
+    feats_act = []
     feats_ps = []
     feats_mzr = []
     feats_lp = []
@@ -299,13 +314,15 @@ def fit_energy_depth_classifier(
     rng.shuffle(indices)
     for idx in indices:
         b = store.bundles[int(idx)]
-        if b["activation_id"] != 0:
-            continue
+        act_id = int(b["activation_id"])
+        grid = grid_ead if act_id == 1 else grid_cid
         for sp in b["spectra"]:
             ce = float(np.mean([c for c in sp["ce_steps"] if c >= 0] or [-1.0]))
             if ce < 0:
                 continue
-            raw_m, raw_i = store.get_spectrum_peaks(sp["source"], sp["row"])
+            raw_m, raw_i = store.get_spectrum_peaks(
+                sp["source"], sp["row"], sp.get("peak_shift", 0.0)
+            )
             fm, fp, ps, _ = _filter_peaks_arr(raw_m, raw_i, sp["precursor_mz"])
             if len(fm) == 0:
                 continue
@@ -317,6 +334,7 @@ def fit_energy_depth_classifier(
             lp = float(np.log1p(len(fm)))
             tgt = int(np.abs(grid - ce).argmin())
             feats_inst.append(b["instrument_id"])
+            feats_act.append(act_id)
             feats_ps.append(ps)
             feats_mzr.append(mzr)
             feats_lp.append(lp)
@@ -331,6 +349,7 @@ def fit_energy_depth_classifier(
         return clf
 
     inst_t = torch.tensor(feats_inst, dtype=torch.long)
+    act_t = torch.tensor(feats_act, dtype=torch.long)
     ps_t = torch.tensor(feats_ps, dtype=torch.float32)
     mzr_t = torch.tensor(feats_mzr, dtype=torch.float32)
     lp_t = torch.tensor(feats_lp, dtype=torch.float32)
@@ -342,7 +361,7 @@ def fit_energy_depth_classifier(
         perm = torch.randperm(len(y_t))
         for s in range(0, len(y_t), 1024):
             sl = perm[s : s + 1024]
-            probs = clf(inst_t[sl], ps_t[sl], mzr_t[sl], lp_t[sl])
+            probs = clf(inst_t[sl], act_t[sl], ps_t[sl], mzr_t[sl], lp_t[sl])
             loss = F.nll_loss(torch.log(probs.clamp(min=1e-7)), y_t[sl])
             opt.zero_grad()
             loss.backward()

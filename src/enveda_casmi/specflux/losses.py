@@ -171,7 +171,9 @@ def stage1_loss(
         w_r,
         w_tot,
     )
-    obs_sqrt_raw = torch.sqrt(obs_prob + EPS) * obs_valid.float()
+    obs_sqrt_raw = (torch.sqrt(obs_prob + EPS) - 1e-4).clamp(
+        min=0.0
+    ) * obs_valid.float()
     obs_sqrt = obs_sqrt_raw / (obs_sqrt_raw.sum(dim=-1, keepdim=True) + EPS)
     l_js_sqrt, q_hat_sqrt = soft_js_loss(
         p_sqrt.reshape(n_spec, p_pred),

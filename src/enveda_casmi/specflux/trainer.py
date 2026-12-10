@@ -34,6 +34,7 @@ class SpecFluxTrainSettings(BaseModel):
     stage2_smoothing: float = Field(default=0.02, ge=0, lt=1)
     stage2_anchor_weight: float = Field(default=0.5, ge=0)
     tau_init: float = Field(default=0.15, gt=0.03)
+    precision: str = Field(default="bf16-mixed")
 
 
 class SpecFluxLightningModule(ClippedModule):
@@ -46,12 +47,11 @@ class SpecFluxLightningModule(ClippedModule):
         super().__init__()
         self.settings = settings
         self.model = SpecFluxModel(settings.model, pretrained=pretrained)
-        self.energy_clf = (
-            energy_clf if energy_clf is not None else EnergyDepthClassifier()
-        )
-        for p in self.energy_clf.parameters():
-            p.requires_grad_(False)
-        self.energy_clf.eval()
+        self.energy_clf = energy_clf
+        if self.energy_clf is not None:
+            for p in self.energy_clf.parameters():
+                p.requires_grad_(False)
+            self.energy_clf.eval()
         if settings.stage == 2:
             init_val = math.log(math.expm1(max(settings.tau_init - 0.03, 1e-3)))
             self.raw_tau = nn.Parameter(torch.tensor(init_val, dtype=torch.float32))
@@ -67,19 +67,21 @@ class SpecFluxLightningModule(ClippedModule):
             batch["ce_vals"],
             batch["ce_mask"],
             batch["instrument_id"],
+            batch["activation_id"],
             batch["obs_mz"],
             batch["obs_prob"],
             batch["obs_mask"],
             batch["precursor_mz"],
             batch["prec_surv"],
             energy_clf=self.energy_clf,
+            has_missing_ce=batch.get("has_missing_ce"),
         )
         preds = self.model(batch, ce_vals, ce_weights, freeze_channel_c=freeze_c)
         return stage1_loss(preds, batch, c_l1_weight=self.settings.c_l1_weight)
 
     def stage2_step(self, batch: dict) -> tuple[torch.Tensor, dict]:
         gb = batch["graph_batch"]
-        owner = gb["cand_owner"] if "cand_owner" in gb else batch["cand_owner"]
+        owner = batch["cand_owner"]
         slot = batch["cand_slot"]
         q_count, k_max = batch["cand_valid"].shape
 
@@ -97,12 +99,14 @@ class SpecFluxLightningModule(ClippedModule):
             ce_vals_b,
             ce_mask_b,
             gb["instrument_id"],
+            gb["activation_id"],
             obs_mz_b,
             obs_prob_b,
             obs_mask_b,
             precursor_mz_b,
             prec_surv_b,
             energy_clf=self.energy_clf,
+            has_missing_ce=batch.get("has_missing_ce"),
         )
         preds = self.model(gb, resolved_ce, resolved_w, freeze_channel_c=False)
         flat_scores = score_candidate_bundle(
@@ -118,6 +122,7 @@ class SpecFluxLightningModule(ClippedModule):
             ce_mask_b,
             spec_mask_b,
             precursor_mz=precursor_mz_b,
+            has_multi_ce=batch.get("has_multi_ce"),
         )
 
         score_grid = torch.full(
@@ -166,20 +171,54 @@ class SpecFluxLightningModule(ClippedModule):
             self.log(f"train/{k}", v, prog_bar=(k == "loss"))
         return loss
 
+    def validation_step(self, batch: dict, batch_idx: int) -> None:
+        if self.settings.stage == 1:
+            _, metrics = self.stage1_step(batch, freeze_c=False)
+        else:
+            _, metrics = self.stage2_step(batch)
+        for k, v in metrics.items():
+            self.log(f"val/{k}", v, prog_bar=(k == "loss"), sync_dist=False)
+
+    def on_train_epoch_start(self) -> None:
+        if self.trainer is not None and self.trainer.train_dataloader is not None:
+            ds = getattr(self.trainer.train_dataloader, "dataset", None)
+            if ds is not None and hasattr(ds, "set_epoch"):
+                ds.set_epoch(self.current_epoch)
+
+    def on_save_checkpoint(self, checkpoint: dict) -> None:
+        if self.trainer is not None and self.trainer.train_dataloader is not None:
+            bs = getattr(self.trainer.train_dataloader, "batch_sampler", None)
+            if bs is not None and hasattr(bs, "epoch"):
+                checkpoint["sampler_epoch"] = int(bs.epoch)
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        self._restored_sampler_epoch = checkpoint.get("sampler_epoch")
+
     def configure_optimizers(self):
-        backbone_params = list(self.model.backbone.parameters())
-        owned = {id(p) for p in backbone_params}
-        head_params = [
-            p for p in self.parameters() if p.requires_grad and id(p) not in owned
-        ]
+        backbone_params = set(self.model.backbone.parameters())
+        linear_weights = {
+            m.weight for m in self.model.modules() if isinstance(m, nn.Linear)
+        }
 
         groups = []
-        for params, lr in (
-            (backbone_params, self.settings.backbone_lr),
-            (head_params, self.settings.head_lr),
+        for is_bb, lr in (
+            (True, self.settings.backbone_lr),
+            (False, self.settings.head_lr),
         ):
-            w_decay = [p for p in params if p.ndim >= 2]
-            no_decay = [p for p in params if p.ndim < 2]
+            w_decay = [
+                p
+                for p in self.parameters()
+                if p.requires_grad
+                and ((p in backbone_params) == is_bb)
+                and (p in linear_weights)
+            ]
+            no_decay = [
+                p
+                for p in self.parameters()
+                if p.requires_grad
+                and ((p in backbone_params) == is_bb)
+                and (p not in linear_weights)
+            ]
             if w_decay:
                 groups.append(
                     {
@@ -191,10 +230,11 @@ class SpecFluxLightningModule(ClippedModule):
             if no_decay:
                 groups.append({"params": no_decay, "lr": lr, "weight_decay": 0.0})
 
-        opt = torch.optim.AdamW(
-            groups, betas=(0.9, 0.95), fused=torch.cuda.is_available()
+        use_fused = torch.cuda.is_available() and self.settings.precision != "16-mixed"
+        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), fused=use_fused)
+        warmup = max(
+            1, min(self.settings.warmup_steps, max(1, self.settings.total_steps // 10))
         )
-        warmup = max(1, self.settings.warmup_steps)
         total = max(warmup + 1, self.settings.total_steps)
 
         def lr_lambda(step: int) -> float:
