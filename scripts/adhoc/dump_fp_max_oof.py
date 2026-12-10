@@ -320,27 +320,28 @@ def run(cli: OofDumpCLI) -> None:
 
     saved_owners, _ = spectra_set.masked_owners(joint)
     try:
-        for start in tqdm(
-            range(0, len(with_spec_rows), MIST_BLOCK), desc=f"oof-f{cli.fold}"
-        ):
-            stop = min(start + MIST_BLOCK, len(with_spec_rows))
-            block = spectra_set.encoded_block(joint, device, start)
-            row_ids = with_spec_rows[start:stop]
-            has_spectra[row_ids] = True
-            encoder_logits[row_ids] = block.encoder_logits.half().cpu().numpy()
-            mist_probs[row_ids] = block.mist.half().cpu().numpy()
-            has_mist[row_ids] = block.has_mist.cpu().numpy().astype(bool)
-            formula_logits[row_ids] = block.formula.half().cpu().numpy()
-            static = base_logits(block.encoder_logits, block.mist, block.has_mist)
-            static_logits[row_ids] = static.half().cpu().numpy()
-            ens = predict_block_logits(gates, refiners, block, device)
-            oof_refiner_logits[row_ids] = ens
-            for local_i, row_id in enumerate(row_ids):
-                s_id = held_struct_list[int(row_id)]
-                idx = stage_c_map.get(s_id)
-                if idx is not None:
-                    oof_refiner_logits[row_id] = stage_c_logits[idx]
-                    in_refiner_oof[row_id] = True
+        with torch.no_grad():
+            for start in tqdm(
+                range(0, len(with_spec_rows), MIST_BLOCK), desc=f"oof-f{cli.fold}"
+            ):
+                stop = min(start + MIST_BLOCK, len(with_spec_rows))
+                block = spectra_set.encoded_block(joint, device, start)
+                row_ids = with_spec_rows[start:stop]
+                has_spectra[row_ids] = True
+                encoder_logits[row_ids] = block.encoder_logits.half().cpu().numpy()
+                mist_probs[row_ids] = block.mist.half().cpu().numpy()
+                has_mist[row_ids] = block.has_mist.cpu().numpy().astype(bool)
+                formula_logits[row_ids] = block.formula.half().cpu().numpy()
+                static = base_logits(block.encoder_logits, block.mist, block.has_mist)
+                static_logits[row_ids] = static.half().cpu().numpy()
+                ens = predict_block_logits(gates, refiners, block, device)
+                oof_refiner_logits[row_ids] = ens
+                for row_id in row_ids:
+                    s_id = held_struct_list[int(row_id)]
+                    idx = stage_c_map.get(s_id)
+                    if idx is not None:
+                        oof_refiner_logits[row_id] = stage_c_logits[idx]
+                        in_refiner_oof[row_id] = True
     finally:
         joint.model.encoder.memory.owners.copy_(saved_owners)
 
