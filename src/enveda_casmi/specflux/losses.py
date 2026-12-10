@@ -4,6 +4,8 @@ import torch
 import torch.nn.functional as F
 
 EPS = 1e-8
+SQRT_EPS = 1e-12
+SQRT_SHIFT = 1e-6
 LN2 = math.log(2.0)
 
 
@@ -69,30 +71,6 @@ def soft_js_loss(
     return (matched_js + unmatched_js).clamp(min=0.0), q_hat
 
 
-def floor_censored_focal_bce(
-    p_exist: torch.Tensor,
-    p_lin: torch.Tensor,
-    pred_valid: torch.Tensor,
-    w_l: torch.Tensor,
-    w_r: torch.Tensor,
-    tau_m: torch.Tensor,
-    gamma: float = 2.0,
-) -> torch.Tensor:
-    best_w = torch.maximum(w_l, w_r)
-    y_exist = (best_w >= 0.135).float()
-
-    rel_int = p_lin.detach() / p_lin.detach().amax(dim=-1, keepdim=True).clamp(min=EPS)
-    keep_neg = rel_int > (2.0 * tau_m.unsqueeze(-1))
-    loss_mask = pred_valid & ((y_exist > 0.5) | keep_neg)
-
-    pe = p_exist.float().clamp(1e-6, 1.0 - 1e-6)
-    pt = torch.where(y_exist > 0.5, pe, 1.0 - pe)
-    bce = -(y_exist * torch.log(pe) + (1.0 - y_exist) * torch.log(1.0 - pe))
-    focal = ((1.0 - pt) ** gamma) * bce
-    weighted = focal * loss_mask.float()
-    return weighted.sum(dim=-1) / loss_mask.float().sum(dim=-1).clamp(min=1.0)
-
-
 def ramp_loss(
     p_0: torch.Tensor,
     obs_prec_share: torch.Tensor,
@@ -135,11 +113,10 @@ def ramp_loss(
 def stage1_loss(
     preds: dict[str, torch.Tensor],
     batch: dict,
-    c_l1_weight: float = 0.02,
+    c_mass_weight: float = 0.02,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     p_lin = preds["p_lin"]
     p_sqrt = preds["p_sqrt"]
-    p_exist = preds["p_exist"]
     p_0 = preds["p_0"]
 
     b, s, p_pred = p_lin.shape
@@ -154,7 +131,6 @@ def stage1_loss(
     obs_mz = batch["obs_mz"].reshape(n_spec, p_obs)
     obs_prob = batch["obs_prob"].reshape(n_spec, p_obs)
     obs_valid = batch["obs_mask"].reshape(n_spec, p_obs)
-    tau_m = batch["tau_m"].reshape(n_spec)
 
     idx_l, idx_r, w_l, w_r, w_tot = gaussian_route_2neighbor(
         pred_mz, pred_valid, obs_mz, obs_valid
@@ -171,10 +147,10 @@ def stage1_loss(
         w_r,
         w_tot,
     )
-    obs_sqrt_raw = (torch.sqrt(obs_prob + EPS) - 1e-4).clamp(
+    obs_sqrt_raw = (torch.sqrt(obs_prob + SQRT_EPS) - SQRT_SHIFT).clamp(
         min=0.0
     ) * obs_valid.float()
-    obs_sqrt = obs_sqrt_raw / (obs_sqrt_raw.sum(dim=-1, keepdim=True) + EPS)
+    obs_sqrt = obs_sqrt_raw / (obs_sqrt_raw.sum(dim=-1, keepdim=True) + SQRT_EPS)
     l_js_sqrt, q_hat_sqrt = soft_js_loss(
         p_sqrt.reshape(n_spec, p_pred),
         pred_valid,
@@ -203,21 +179,11 @@ def stage1_loss(
     ).sum(dim=-1)
     l_smooth_l1 = matched_l1 + unmatched_l1
 
-    l_focal = floor_censored_focal_bce(
-        p_exist.reshape(n_spec, p_pred),
-        p_lin.reshape(n_spec, p_pred),
-        pred_valid,
-        w_l,
-        w_r,
-        tau_m,
-    )
-
     spec_w = spec_mask.reshape(n_spec).float()
     denom = spec_w.sum().clamp(min=1.0)
     m_js_sqrt = (l_js_sqrt * spec_w).sum() / denom
     m_js_lin = (l_js_lin * spec_w).sum() / denom
     m_smooth = (l_smooth_l1 * spec_w).sum() / denom
-    m_focal = (l_focal * spec_w).sum() / denom
 
     m_ramp = ramp_loss(
         p_0,
@@ -227,26 +193,38 @@ def stage1_loss(
         spec_mask,
     ).mean()
 
-    c_amp = preds["c_amp"]
-    c_mask = batch["c_valid_mask"].float()
-    m_c_l1 = (c_amp * c_mask).sum() / c_mask.sum().clamp(min=1.0)
+    spec_w_2d = spec_mask.float()
+    m_c_sqrt = (preds["c_sqrt_mass"].float() * spec_w_2d).sum() / denom
+
+    with torch.no_grad():
+        m_c_lin = (preds["c_lin_mass"].float() * spec_w_2d).sum() / denom
+        top_k = min(100, p_pred)
+        top100_mass = torch.topk(p_sqrt.float(), k=top_k, dim=-1).values.sum(dim=-1)
+        m_top100 = (top100_mass * spec_w_2d).sum() / denom
+        pl = p_lin.float()
+        pl_safe = pl.clamp(min=1e-12)
+        entropy = -(
+            pl * torch.log(pl_safe) * batch["bin_valid"].unsqueeze(1).float()
+        ).sum(dim=-1)
+        m_eff_peaks = (torch.exp(entropy) * spec_w_2d).sum() / denom
 
     total = (
         m_js_sqrt
         + 0.5 * m_js_lin
         + 0.5 * m_smooth
-        + 0.5 * m_focal
-        + 0.3 * m_ramp
-        + c_l1_weight * m_c_l1
+        + 0.2 * m_ramp
+        + c_mass_weight * m_c_sqrt
     )
     metrics = {
         "loss": total.detach(),
         "js_sqrt": m_js_sqrt.detach(),
         "js_lin": m_js_lin.detach(),
         "smooth_l1": m_smooth.detach(),
-        "focal_bce": m_focal.detach(),
         "ramp": m_ramp.detach(),
-        "c_l1": m_c_l1.detach(),
+        "c_sqrt_mass": m_c_sqrt.detach(),
+        "c_lin_mass": m_c_lin.detach(),
+        "p_sqrt_top100_mass": m_top100.detach(),
+        "eff_peaks": m_eff_peaks.detach(),
     }
     return total, metrics
 

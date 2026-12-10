@@ -2,14 +2,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from enveda_casmi.specflux.losses import EPS, gaussian_route_2neighbor, soft_js_loss
+from enveda_casmi.specflux.losses import (
+    EPS,
+    SQRT_EPS,
+    SQRT_SHIFT,
+    gaussian_route_2neighbor,
+    soft_js_loss,
+)
 from enveda_casmi.specflux.model import (
     MISSING_CE_GRID_CID,
     MISSING_CE_GRID_EAD,
     EnergyDepthClassifier,
 )
-
-LLR_PRIOR = 0.05
 
 
 def query_ce_features(
@@ -106,14 +110,11 @@ def resolve_batch_energies(
 def score_spectrum_pair(
     p_lin: torch.Tensor,
     p_sqrt: torch.Tensor,
-    p_exist: torch.Tensor,
     pred_mz: torch.Tensor,
     pred_valid: torch.Tensor,
     obs_mz: torch.Tensor,
     obs_prob: torch.Tensor,
     obs_mask: torch.Tensor,
-    tau_m: torch.Tensor,
-    llr_weight: float = 0.15,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     idx_l, idx_r, w_l, w_r, w_tot = gaussian_route_2neighbor(
         pred_mz, pred_valid, obs_mz, obs_mask
@@ -121,36 +122,17 @@ def score_spectrum_pair(
     js_lin, q_hat_lin = soft_js_loss(
         p_lin, pred_valid, obs_prob, obs_mask, idx_l, idx_r, w_l, w_r, w_tot
     )
-    obs_sqrt_raw = (torch.sqrt(obs_prob.float() + EPS) - 1e-4).clamp(
+    obs_sqrt_raw = (torch.sqrt(obs_prob.float() + SQRT_EPS) - SQRT_SHIFT).clamp(
         min=0.0
     ) * obs_mask.float()
-    obs_sqrt = obs_sqrt_raw / (obs_sqrt_raw.sum(dim=-1, keepdim=True) + EPS)
+    obs_sqrt = obs_sqrt_raw / (obs_sqrt_raw.sum(dim=-1, keepdim=True) + SQRT_EPS)
     js_sqrt, _ = soft_js_loss(
         p_sqrt, pred_valid, obs_sqrt, obs_mask, idx_l, idx_r, w_l, w_r, w_tot
     )
 
     ent_lin = (1.0 - js_lin).clamp(0.0, 1.0)
     ent_sqrt = (1.0 - js_sqrt).clamp(0.0, 1.0)
-
-    best_w = torch.maximum(w_l, w_r)
-    y_hit = best_w >= 0.135
-    rel_int = p_lin.float() / p_lin.float().amax(dim=-1, keepdim=True).clamp(min=EPS)
-    floor_thresh = torch.maximum(
-        torch.full_like(rel_int, 0.03), 2.5 * tau_m.unsqueeze(-1)
-    )
-    active_llr = pred_valid & (rel_int > floor_thresh)
-
-    pe = p_exist.float().clamp(1e-5, 1.0 - 1e-5)
-    llr_hit = torch.log((pe / LLR_PRIOR).clamp(min=1.0)).clamp(0.0, 3.0)
-    llr_miss = torch.log(((1.0 - pe) / (1.0 - LLR_PRIOR)).clamp(max=1.0)).clamp(
-        -3.0, 0.0
-    )
-    llr_bin = torch.where(y_hit, llr_hit, llr_miss)
-    llr_mean = (llr_bin * active_llr.float()).sum(dim=-1) / active_llr.float().sum(
-        dim=-1
-    ).clamp(min=1.0)
-
-    return ent_sqrt + ent_lin + llr_weight * llr_mean, q_hat_lin
+    return ent_sqrt + 0.5 * ent_lin, q_hat_lin
 
 
 def flux_corr_de(
@@ -218,7 +200,6 @@ def score_candidate_bundle(
     obs_mz: torch.Tensor,
     obs_prob: torch.Tensor,
     obs_mask: torch.Tensor,
-    tau_m: torch.Tensor,
     prec_surv: torch.Tensor,
     ce_vals: torch.Tensor,
     ce_mask: torch.Tensor,
@@ -228,7 +209,6 @@ def score_candidate_bundle(
 ) -> torch.Tensor:
     p_lin = preds["p_lin"]
     p_sqrt = preds["p_sqrt"]
-    p_exist = preds["p_exist"]
     p_0 = preds["p_0"]
 
     b, s, p_pred = p_lin.shape
@@ -238,13 +218,11 @@ def score_candidate_bundle(
     pair_scores, q_hat_flat = score_spectrum_pair(
         p_lin.reshape(n_spec, p_pred),
         p_sqrt.reshape(n_spec, p_pred),
-        p_exist.reshape(n_spec, p_pred),
         bin_mz.unsqueeze(1).expand(b, s, p_pred).reshape(n_spec, p_pred),
         bin_valid.unsqueeze(1).expand(b, s, p_pred).reshape(n_spec, p_pred),
         obs_mz.reshape(n_spec, p_obs),
         obs_prob.reshape(n_spec, p_obs),
         obs_mask.reshape(n_spec, p_obs),
-        tau_m.reshape(n_spec),
     )
     pair_scores = pair_scores.view(b, s) * spec_mask.float()
     spec_mean = pair_scores.sum(dim=-1) / spec_mask.float().sum(dim=-1).clamp(min=1.0)

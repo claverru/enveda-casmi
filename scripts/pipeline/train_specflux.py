@@ -1,4 +1,6 @@
+import gc
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +40,11 @@ from enveda_casmi.specflux.trainer import (
     SpecFluxTrainSettings,
 )
 from enveda_casmi.training.runs import configure_process, run_trainer
+from scripts.pipeline.eval_specflux import (
+    evaluate_specflux_report,
+    load_eval_suites,
+    load_glacier_ref,
+)
 
 
 def _default_prep_dir(fold: int) -> Path:
@@ -76,6 +83,177 @@ def _default_precision() -> str:
         return "32-true"
     major, _ = torch.cuda.get_device_capability(0)
     return "bf16-mixed" if major >= 8 else "16-mixed"
+
+
+def _host_mem_gb() -> tuple[float, float]:
+    info: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            info[parts[0].rstrip(":")] = int(parts[1])
+    avail = float(info.get("MemAvailable", 0)) / (1024**2)
+    swap_used = float(info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / (1024**2)
+    return avail, swap_used
+
+
+class SpecFluxOODCallback(L.Callback):
+    def __init__(
+        self,
+        run_dir: Path,
+        vocab_c: ChannelCVocab,
+        suites: dict[str, list],
+        ead_suites: dict[str, list],
+        glacier_ref_data: tuple[dict, dict, dict] | None,
+        every_epochs: int,
+        max_epochs: int,
+    ):
+        super().__init__()
+        self.run_dir = run_dir
+        self.vocab_c = vocab_c
+        self.suites = suites
+        self.ead_suites = ead_suites
+        self.glacier_ref_data = glacier_ref_data
+        self.every_epochs = every_epochs
+        self.max_epochs = max_epochs
+        self.parsed_ood: dict | None = None
+        self.parsed_ead: dict | None = None
+        self.best_ckpt_path = run_dir / "best_ood.pt"
+        self.history_path = run_dir / "ood_history.jsonl"
+        self.best_strict_ood = -1.0
+        if self.history_path.exists():
+            for line in self.history_path.read_text().splitlines():
+                if line.strip():
+                    prev = json.loads(line)
+                    val = prev.get("gl_ent_sqrt/ood/strict/glacier_score")
+                    if val is not None:
+                        self.best_strict_ood = max(self.best_strict_ood, float(val))
+
+    def on_validation_epoch_end(
+        self, trainer: L.Trainer, pl_module: L.LightningModule
+    ) -> None:
+        if trainer.sanity_checking or self.every_epochs <= 0:
+            return
+        epoch = int(trainer.current_epoch) + 1
+        if (epoch % self.every_epochs != 0) and (epoch != self.max_epochs):
+            return
+
+        t0 = time.perf_counter()
+        was_training = pl_module.model.training
+        try:
+            pl_module.model.eval()
+            predictor = SpecFluxPredictor(
+                [pl_module.model],
+                [pl_module.energy_clf],
+                [self.vocab_c],
+                device=pl_module.device,
+                use_fp16=False,
+            )
+            if self.parsed_ood is None:
+                self.parsed_ood = predictor.parse_unique_smiles(
+                    [
+                        t
+                        for items in self.suites.values()
+                        for e in items
+                        for t in e.texts
+                    ]
+                )
+            if self.parsed_ead is None and self.ead_suites:
+                self.parsed_ead = predictor.parse_unique_smiles(
+                    [
+                        t
+                        for items in self.ead_suites.values()
+                        for e in items
+                        for t in e.texts
+                    ]
+                )
+            with torch.inference_mode():
+                report = evaluate_specflux_report(
+                    predictor,
+                    self.suites,
+                    ead_suites=self.ead_suites,
+                    batch_size=64,
+                    entry_chunk_size=120,
+                    swapped=False,
+                    check_batch_invariance=False,
+                    glacier_ref_data=self.glacier_ref_data,
+                    parsed_ood=self.parsed_ood,
+                    parsed_ead=self.parsed_ead,
+                )
+        finally:
+            pl_module.model.train(was_training)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        avail_ram_gb, swap_used_gb = _host_mem_gb()
+        vram_peak_gb = (
+            float(torch.cuda.max_memory_allocated(pl_module.device)) / (1024**3)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        val_metrics = {
+            k: float(v)
+            for k, v in trainer.callback_metrics.items()
+            if k.startswith("val/") and torch.is_tensor(v)
+        }
+        entry = {
+            "epoch": epoch,
+            "global_step": int(trainer.global_step),
+            "eval_s": round(time.perf_counter() - t0, 2),
+            "avail_ram_gb": round(avail_ram_gb, 2),
+            "swap_used_gb": round(swap_used_gb, 2),
+            "vram_peak_gb": round(vram_peak_gb, 2),
+            **val_metrics,
+            **report,
+        }
+        with self.history_path.open("a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+        strict_gl = float(report.get("gl_ent_sqrt/ood/strict/glacier_score", 0.0))
+        if strict_gl > self.best_strict_ood:
+            self.best_strict_ood = strict_gl
+            state_cpu = {
+                k: v.detach().cpu() for k, v in pl_module.model.state_dict().items()
+            }
+            e_clf = (
+                None
+                if pl_module.energy_clf is None
+                else {
+                    k: v.detach().cpu()
+                    for k, v in pl_module.energy_clf.state_dict().items()
+                }
+            )
+            torch.save(
+                {
+                    "config": pl_module.model.config.model_dump(mode="json"),
+                    "graph_config": pl_module.model.backbone.encoder.config.model_dump(
+                        mode="json"
+                    ),
+                    "state_dict": state_cpu,
+                    "energy_clf": e_clf,
+                    "vocab_c": _vocab_to_tensors(self.vocab_c),
+                },
+                self.best_ckpt_path,
+            )
+
+        b_ood = report.get("blend/gl_ent_sqrt/best_ood")
+        b_strict = report.get("blend/gl_ent_sqrt/best_strict_ood")
+        b_w = report.get("blend/gl_ent_sqrt/best_w")
+        b_str = (
+            f" | blend(w={b_w})={b_ood:.4f}/{b_strict:.4f}" if b_ood is not None else ""
+        )
+        print(
+            f"[OOD ep={epoch} step={trainer.global_step} {entry['eval_s']:.1f}s] "
+            f"nat={report['ood/glacier_score']:.4f}/{report['ood/strict/glacier_score']:.4f} | "
+            f"gl_sqrt={report['gl_ent_sqrt/ood/glacier_score']:.4f}/{strict_gl:.4f} | "
+            f"ead={report.get('ead/ead_mrr', 0.0):.4f}/{report.get('ead/strict/ead_mrr', 0.0):.4f}"
+            f"{b_str} | top100_cov={report['telemetry/top100_cov']:.3f} "
+            f"top100_mass={report['telemetry/p_sqrt_top100_mass']:.3f} "
+            f"c_sqrt={report['telemetry/c_sqrt_mass']:.3f} "
+            f"eff={report['telemetry/eff_peaks']:.1f} | "
+            f"availRAM={avail_ram_gb:.1f}G vramPeak={vram_peak_gb:.2f}G",
+            flush=True,
+        )
 
 
 class Prepare(BaseModel):
@@ -166,14 +344,31 @@ class TrainStage1(BaseModel):
         ),
         description="Pretrained GraphEncoder checkpoint",
     )
-    epochs: int = Field(default=4, gt=0, description="Training epochs")
+    epochs: int = Field(default=10, gt=0, description="Training epochs")
     batch_size: int = Field(
         default=96, gt=0, description="Base bundles per batch (N<=32)"
     )
     epoch_bundles: int = Field(
         default=250_000, gt=0, description="Bundles sampled per epoch"
     )
-    workers: int = Field(default=8, ge=0, description="DataLoader worker processes")
+    workers: int = Field(default=6, ge=0, description="DataLoader worker processes")
+    ood_every_epochs: int = Field(
+        default=2, ge=0, description="Run chunked fp32 OOD+EAD eval every N epochs"
+    )
+    glacier_ref: Path | None = Field(
+        default=Path("outputs/experiments/specflux-v2/glacier_f0_ref.npz"),
+        description="Cached GLACIER ref .npz for mid-training blend eval",
+    )
+    v14_held_out: Path = Field(
+        default=Path(
+            "outputs/experiments/forward-models/glacier-finetune-all-adducts-tail/held_out.parquet"
+        ),
+        description="Glacier v14 held_out.parquet for strict OOD filtering",
+    )
+    e180_root: Path = Field(
+        default=Path("outputs/experiments/one-model-ranker/external/e180-replay-roles"),
+        description="e180 replay directory",
+    )
     grad_checkpointing: bool = Field(
         default=False, description="Enable activation checkpointing"
     )
@@ -184,6 +379,8 @@ class TrainStage1(BaseModel):
 
     def cli_cmd(self) -> None:
         configure_process(4)
+        if torch.cuda.is_available():
+            torch.cuda.set_per_process_memory_fraction(0.88, 0)
         L.seed_everything(self.seed, workers=True)
         run_id = self.run_id or f"specflux-v2-f{self.fold}-s1"
         prep_dir = self.prep_dir or _default_prep_dir(self.fold)
@@ -228,7 +425,7 @@ class TrainStage1(BaseModel):
         train_cfg = SpecFluxTrainSettings(
             model=model_cfg,
             stage=1,
-            warmup_steps=min(500, max(1, total_steps // 10)),
+            warmup_steps=min(1000, max(1, total_steps // 10)),
             total_steps=total_steps,
             freeze_c_steps=max(1, steps_per_epoch // 2),
             precision=precision,
@@ -266,30 +463,82 @@ class TrainStage1(BaseModel):
             auto_insert_metric_name=False,
             enable_version_counter=False,
         )
+        callbacks: list[L.Callback] = [ckpt_cb]
+        ood_cb: SpecFluxOODCallback | None = None
+        if self.ood_every_epochs > 0:
+            if self.resume is None:
+                for p in (run_dir / "ood_history.jsonl", run_dir / "best_ood.pt"):
+                    if p.exists():
+                        p.unlink()
+            ood_suites, ead_suites = load_eval_suites(
+                self.data_root,
+                self.fold,
+                self.v14_held_out,
+                self.e180_root,
+                include_ead=True,
+            )
+            glacier_ref_data = None
+            default_ref = Path("outputs/experiments/specflux-v2/glacier_f0_ref.npz")
+            if self.glacier_ref is not None and not (
+                self.fold != 0 and self.glacier_ref == default_ref
+            ):
+                if not self.glacier_ref.exists():
+                    raise FileNotFoundError(f"Missing glacier_ref {self.glacier_ref}")
+                glacier_ref_data = load_glacier_ref(self.glacier_ref)
+                ref_meta = glacier_ref_data[2]
+                for s_name, entries in {**ood_suites, **ead_suites}.items():
+                    rm_list = ref_meta[s_name]
+                    assert len(entries) == len(rm_list), (
+                        f"GLACIER ref suite {s_name} len mismatch: {len(entries)} vs {len(rm_list)}"
+                    )
+                    for e, rm in zip(entries, rm_list, strict=True):
+                        assert str(e.metric_key) == str(rm["metric_key"])
+                        assert bool(e.strict) == bool(rm["strict"])
+            ood_cb = SpecFluxOODCallback(
+                run_dir=run_dir,
+                vocab_c=vocab_c,
+                suites=ood_suites,
+                ead_suites=ead_suites,
+                glacier_ref_data=glacier_ref_data,
+                every_epochs=self.ood_every_epochs,
+                max_epochs=self.epochs,
+            )
+            callbacks.append(ood_cb)
+
         trainer = run_trainer(
             run_dir,
             precision,
             self.epochs,
-            [ckpt_cb],
+            callbacks,
             num_sanity_val_steps=0,
         )
         trainer.fit(module, loader, val_loader, ckpt_path=self.resume)
-        best_path = run_dir / "checkpoints" / "best.ckpt"
-        if best_path.exists():
-            best_ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
-            module.load_state_dict(best_ckpt["state_dict"], strict=True)
-        torch.save(
-            {
-                "config": model_cfg.model_dump(mode="json"),
-                "graph_config": module.model.backbone.encoder.config.model_dump(
-                    mode="json"
-                ),
-                "state_dict": module.model.state_dict(),
-                "energy_clf": None if energy_clf is None else energy_clf.state_dict(),
-                "vocab_c": _vocab_to_tensors(vocab_c),
-            },
-            run_dir / "stage1.pt",
-        )
+        if ood_cb is not None and ood_cb.best_ckpt_path.exists():
+            best_ood = torch.load(
+                ood_cb.best_ckpt_path, map_location="cpu", weights_only=True
+            )
+            torch.save(best_ood, run_dir / "stage1.pt")
+        else:
+            best_path = run_dir / "checkpoints" / "best.ckpt"
+            if best_path.exists():
+                best_ckpt = torch.load(
+                    best_path, map_location="cpu", weights_only=False
+                )
+                module.load_state_dict(best_ckpt["state_dict"], strict=True)
+            torch.save(
+                {
+                    "config": model_cfg.model_dump(mode="json"),
+                    "graph_config": module.model.backbone.encoder.config.model_dump(
+                        mode="json"
+                    ),
+                    "state_dict": module.model.state_dict(),
+                    "energy_clf": None
+                    if energy_clf is None
+                    else energy_clf.state_dict(),
+                    "vocab_c": _vocab_to_tensors(vocab_c),
+                },
+                run_dir / "stage1.pt",
+            )
 
 
 class MineStage2(BaseModel):
@@ -376,6 +625,8 @@ class TrainStage2(BaseModel):
 
     def cli_cmd(self) -> None:
         configure_process(4)
+        if torch.cuda.is_available():
+            torch.cuda.set_per_process_memory_fraction(0.88, 0)
         L.seed_everything(self.seed, workers=True)
         run_id = self.run_id or f"specflux-v2-f{self.fold}-s2"
         prep_dir = self.prep_dir or _default_prep_dir(self.fold)

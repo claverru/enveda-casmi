@@ -486,42 +486,53 @@ def _check_p0_p1_regressions(
     p_lin = torch.zeros((1, 60))
     p_lin[0, :10] = 0.08
     p_lin[0, 10:] = 0.004
-    p_sqrt = (torch.sqrt(p_lin + 1e-8) - 1e-4).clamp(min=0.0)
+    p_sqrt = (torch.sqrt(p_lin + 1e-12) - 1e-6).clamp(min=0.0)
     p_sqrt = p_sqrt / p_sqrt.sum(dim=-1, keepdim=True)
-    p_exist = torch.cat([torch.full((1, 10), 0.9), torch.full((1, 50), 0.02)], dim=1)
     pred_mz = torch.linspace(100.0, 218.0, 60).unsqueeze(0)
     pred_val = torch.ones((1, 60), dtype=torch.bool)
     obs_prob = torch.full((1, 10), 0.1)
     obs_val = torch.ones((1, 10), dtype=torch.bool)
-    tau_m = torch.tensor([0.005])
     s_hit, _ = score_spectrum_pair(
         p_lin,
         p_sqrt,
-        p_exist,
         pred_mz,
         pred_val,
         pred_mz[:, :10],
         obs_prob,
         obs_val,
-        tau_m,
     )
     obs_all, _ = score_spectrum_pair(
         p_lin,
         p_sqrt,
-        p_exist,
         pred_mz,
         pred_val,
         pred_mz,
         torch.full((1, 60), 1.0 / 60.0),
         torch.ones((1, 60), dtype=torch.bool),
-        tau_m,
     )
+    assert np.isfinite(float(obs_all)) and np.isfinite(float(s_hit))
     assert float(obs_all) > float(s_hit), (
-        f"LLR hit monotonicity broken: {float(obs_all)} <= {float(s_hit)}"
+        f"All-peak match should beat unmatched tail: {float(obs_all)} <= {float(s_hit)}"
+    )
+    p_sharp = torch.zeros((1, 60))
+    p_sharp[0, :10] = 0.1
+    p_sharp_sqrt = (torch.sqrt(p_sharp + 1e-12) - 1e-6).clamp(min=0.0)
+    p_sharp_sqrt = p_sharp_sqrt / p_sharp_sqrt.sum(dim=-1, keepdim=True)
+    s_sharp, _ = score_spectrum_pair(
+        p_sharp,
+        p_sharp_sqrt,
+        pred_mz,
+        pred_val,
+        pred_mz[:, :10],
+        obs_prob,
+        obs_val,
+    )
+    assert float(s_sharp) > float(s_hit) + 0.25, (
+        f"Sharp sparse spectrum should clearly beat noisy tail: {float(s_sharp)} vs {float(s_hit)}"
     )
 
-    zero_sqrt = (torch.sqrt(torch.tensor([0.0]) + 1e-8) - 1e-4).clamp(min=0.0)
-    assert float(zero_sqrt) < 1e-6
+    zero_sqrt = (torch.sqrt(torch.tensor([0.0]) + 1e-12) - 1e-6).clamp(min=0.0)
+    assert float(zero_sqrt) < 1e-9
 
     ce_res, _ = resolve_batch_energies(
         torch.full((1, 1, 1), -1.0),
@@ -773,7 +784,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
                     g_idx = start + j
                     n_p = int(sub_b["bin_valid"][j].sum())
                     n_sp = int(sub_b["spec_mask"][j].sum())
-                    for key in ("p_lin", "p_sqrt", "p_exist"):
+                    for key in ("p_lin", "p_sqrt"):
                         diff = float(
                             (
                                 out_s[key][j, :n_sp, :n_p]

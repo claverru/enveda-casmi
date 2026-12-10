@@ -184,8 +184,7 @@ def _profile_stage1_bucket(
                 ab_params, c_params, batch, ce_vals, ce_weights, use_channel_c=True
             )
             e_ls0.record()
-            preds["c_amp"] = c_params["amp"]
-            loss, _ = stage1_loss(preds, batch, c_l1_weight=0.02)
+            loss, _ = stage1_loss(preds, batch, c_mass_weight=0.02)
         e_bw0.record()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -250,7 +249,6 @@ def _profile_stage2_bucket(
             obs_prob_b = batch["obs_prob"][owner]
             obs_mask_b = batch["obs_mask"][owner]
             prec_surv_b = batch["prec_surv"][owner]
-            tau_m_b = batch["tau_m"][owner]
             spec_mask_b = batch["spec_mask"][owner]
             precursor_mz_b = batch["precursor_mz"][owner]
             resolved_ce, resolved_w = resolve_batch_energies(
@@ -274,7 +272,6 @@ def _profile_stage2_bucket(
                 obs_mz_b,
                 obs_prob_b,
                 obs_mask_b,
-                tau_m_b,
                 prec_surv_b,
                 ce_vals_b,
                 ce_mask_b,
@@ -305,7 +302,7 @@ def _profile_stage2_bucket(
                 "ce_vals": batch["ce_vals"],
                 "ce_mask": batch["ce_mask"],
             }
-            t_s1, _ = stage1_loss(truth_preds, truth_gb, c_l1_weight=0.02)
+            t_s1, _ = stage1_loss(truth_preds, truth_gb, c_mass_weight=0.02)
             loss, _ = stage2_loss(score_grid, batch["cand_valid"], tau, t_s1)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

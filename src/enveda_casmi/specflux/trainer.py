@@ -27,10 +27,10 @@ class SpecFluxTrainSettings(BaseModel):
     backbone_lr: float = Field(default=5e-5, gt=0)
     head_lr: float = Field(default=3e-4, gt=0)
     weight_decay: float = Field(default=0.01, ge=0)
-    warmup_steps: int = Field(default=500, gt=0)
-    total_steps: int = Field(default=15_625, gt=0)
+    warmup_steps: int = Field(default=1000, gt=0)
+    total_steps: int = Field(default=34_690, gt=0)
     freeze_c_steps: int = Field(default=1950, ge=0)
-    c_l1_weight: float = Field(default=0.02, ge=0)
+    c_mass_weight: float = Field(default=0.02, ge=0)
     stage: Literal[1, 2] = 1
     stage2_smoothing: float = Field(default=0.02, ge=0, lt=1)
     stage2_anchor_weight: float = Field(default=0.5, ge=0)
@@ -81,7 +81,7 @@ class SpecFluxLightningModule(ClippedModule):
             has_missing_ce=batch.get("has_missing_ce"),
         )
         preds = self.model(batch, ce_vals, ce_weights, freeze_channel_c=freeze_c)
-        return stage1_loss(preds, batch, c_l1_weight=self.settings.c_l1_weight)
+        return stage1_loss(preds, batch, c_mass_weight=self.settings.c_mass_weight)
 
     def stage2_step(self, batch: dict) -> tuple[torch.Tensor, dict]:
         gb = batch["graph_batch"]
@@ -95,7 +95,6 @@ class SpecFluxLightningModule(ClippedModule):
         obs_prob_b = batch["obs_prob"][owner]
         obs_mask_b = batch["obs_mask"][owner]
         prec_surv_b = batch["prec_surv"][owner]
-        tau_m_b = batch["tau_m"][owner]
         spec_mask_b = batch["spec_mask"][owner]
         precursor_mz_b = batch["precursor_mz"][owner]
 
@@ -120,7 +119,6 @@ class SpecFluxLightningModule(ClippedModule):
             obs_mz_b,
             obs_prob_b,
             obs_mask_b,
-            tau_m_b,
             prec_surv_b,
             ce_vals_b,
             ce_mask_b,
@@ -143,7 +141,6 @@ class SpecFluxLightningModule(ClippedModule):
         truth_gb = {
             "bin_mz": gb["bin_mz"][truth_mask],
             "bin_valid": gb["bin_valid"][truth_mask],
-            "c_valid_mask": gb["c_valid_mask"][truth_mask],
             "obs_mz": batch["obs_mz"],
             "obs_prob": batch["obs_prob"],
             "obs_mask": batch["obs_mask"],
@@ -154,7 +151,7 @@ class SpecFluxLightningModule(ClippedModule):
             "ce_mask": batch["ce_mask"],
         }
         t_stage1, _ = stage1_loss(
-            truth_preds, truth_gb, c_l1_weight=self.settings.c_l1_weight
+            truth_preds, truth_gb, c_mass_weight=self.settings.c_mass_weight
         )
         return stage2_loss(
             score_grid,
