@@ -664,10 +664,9 @@ class EncV4Module(ClippedModule):
             self.best = state["best"]
             self.stale = state["stale"]
             self.read_at = state["read_at"]
-        if EMA in checkpoint:
-            self.ema = {
-                name: val.float().clone() for name, val in checkpoint[EMA].items()
-            }
+        if EMA not in checkpoint:
+            raise ValueError("checkpoint missing EMA state")
+        self.ema = {name: val.float().clone() for name, val in checkpoint[EMA].items()}
         checkpoint["state_dict"] |= {
             name: value
             for name, value in self.state_dict().items()
@@ -763,6 +762,8 @@ def run(cli: EncV4CLI) -> None:
             "step": module.branch_step,
         }
     if cli.resume is not None:
+        if cli.resume.name == "best.ckpt":
+            raise ValueError("resume from last.ckpt or step-*.ckpt, not best.ckpt")
         saved = torch.load(
             cli.resume, map_location="cpu", weights_only=False, mmap=True
         )
