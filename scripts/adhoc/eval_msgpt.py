@@ -983,10 +983,12 @@ def apply_bench(
     if [c["mid"] for c in cohort] != list(saved["mids"]):
         raise ValueError("bench133.npz rows differ from the MSGPT cohort")
     if static_mix > 0.0:
+        if arm != "oof_refiner":
+            raise ValueError("--static-mix > 0 requires --arm oof_refiner")
         oof = np.clip(saved["arm_oof_refiner"].astype(np.float32), 1e-6, 1.0 - 1e-6)
-        stat = np.clip(saved["arm_static"].astype(np.float32), 1e-6, 1.0 - 1e-6)
+        base = np.clip(saved["arm_base"].astype(np.float32), 1e-6, 1.0 - 1e-6)
         blend = (1.0 - static_mix) * np.log(oof / (1.0 - oof)) + static_mix * np.log(
-            stat / (1.0 - stat)
+            base / (1.0 - base)
         )
         fp = (1.0 / (1.0 + np.exp(-blend))).astype(np.float32)
     else:
@@ -1075,7 +1077,7 @@ class EvalMsGpt(CLISettings):
         default=0.0,
         ge=0.0,
         le=1.0,
-        description="Optional logit blend weight on arm_static vs arm_oof_refiner",
+        description="Optional logit blend weight on arm_base vs arm_oof_refiner",
     )
     rank_crv2: bool = Field(
         default=False,
@@ -1173,7 +1175,7 @@ class EvalMsGpt(CLISettings):
                         "adapted": None if self.adapted is None else str(self.adapted),
                         "bench": None if self.bench is None else str(self.bench),
                         "arm": self.arm if self.bench is not None else None,
-                        "static_mix": self.static_mix,
+                        "static_mix": self.static_mix if self.bench is not None else None,
                         "ranker": str(self.ranker),
                         "arms": report,
                     },

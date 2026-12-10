@@ -24,15 +24,6 @@ BENCHES = ("bench-main", "bench-ead-confirm")
 BENCH_KEYS = ("metric_key", "metric_key_rdkit26", "raw_ik14")
 ROLES = Path("data/prepared/roles-v2-b3578b55c159")
 FOLDS = (0, 1, 2, 3, 4)
-HOLDOUTS = [
-    Path("outputs/experiments/one-model-ranker/fold0-definitive-v2/holdout"),
-    *(
-        Path(f"outputs/experiments/one-model-ranker/fold{k}-definitive/holdout")
-        for k in range(1, 5)
-    ),
-]
-PREDICTED_BITS = Path("packs/definitive/probabilities.npy")
-MASKED_WORLD = 1
 STRUCTURES = Path("data/prepared/structures-v2-8b38dd6ea23b/structures.parquet")
 BENCHMARK_KEYS = Path("outputs/experiments/decoder-inpaint/reference/excluded.json")
 DESCRIBED_NP = Path("data/prepared/described-np-v2-8b38dd6ea23b")
@@ -57,6 +48,11 @@ def graph_hash(molecule: Chem.Mol) -> str:
 
 def graph_hashes(smiles: str) -> list[str]:
     molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        return []
+    Chem.RemoveStereochemistry(molecule)
+    text = Chem.MolToSmiles(molecule)
+    molecule = Chem.MolFromSmiles(text)
     if molecule is None:
         return []
     return [graph_hash(part) for part in Chem.GetMolFrags(molecule, asMols=True)]
@@ -95,11 +91,13 @@ def exclusions(
     workers: int,
 ) -> tuple[set[str], set[str]]:
     expected_fold = None if exclude_all_folds else fold
+    resolved_roles = str(roles_dir.resolve())
     if path.exists():
         saved = json.loads(path.read_text())
         if (
             saved.get("fold") == expected_fold
             and saved.get("exclude_all_folds") == exclude_all_folds
+            and saved.get("roles_dir") == resolved_roles
         ):
             return set(saved["keys"]), set(saved["graphs"])
     structures = pl.read_parquet(STRUCTURES, columns=["structure", "smiles"])
@@ -163,7 +161,6 @@ def exclusions(
         part_keys, part_hashes = _hash_smiles_chunk(unique_smiles)
         keys.update(part_keys)
         hashes.update(part_hashes)
-    keys |= benchmark
     if not benchmark <= keys:
         raise ValueError(f"{len(benchmark - keys)} benchmark keys have no structure")
     min_keys = 250_000 if exclude_all_folds else 50_000
@@ -175,6 +172,7 @@ def exclusions(
             {
                 "fold": expected_fold,
                 "exclude_all_folds": exclude_all_folds,
+                "roles_dir": resolved_roles,
                 "keys": sorted(keys),
                 "graphs": sorted(hashes),
             }
@@ -373,29 +371,6 @@ def fpmax_oof_sources(
     return pl.concat(frames), saved
 
 
-def oof_sources(limit: int | None) -> tuple[pl.DataFrame, list[np.ndarray]]:
-    structures = pl.read_parquet(STRUCTURES, columns=["structure", "smiles"])
-    frames, saved = [], []
-    for number, holdout in enumerate(HOLDOUTS[1:]):
-        molecules = (
-            pl.read_parquet(holdout / "molecules.parquet", columns=["structure"])
-            .with_row_index("row")
-            .join(structures, on="structure", maintain_order="left")
-            .filter(pl.col("smiles").is_not_null())
-        )
-        molecules = molecules if limit is None else molecules.head(limit)
-        probabilities = np.load(holdout / PREDICTED_BITS, mmap_mode="r")
-        if probabilities.shape[2] != msgpt.FINGERPRINT_BITS:
-            raise ValueError(f"{holdout} predictions are not 4096 bits")
-        saved.append(probabilities)
-        frames.append(
-            molecules.select("smiles", "row").with_columns(
-                source=pl.lit("oof"), holdout=pl.lit(number)
-            )
-        )
-    return pl.concat(frames), saved
-
-
 def top_bits(probabilities: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     values = np.asarray(probabilities, dtype=np.float32)
     order = np.argsort(-values, kind="stable")[: msgpt.MAX_ACTIVE_BITS]
@@ -428,15 +403,14 @@ def build(
     counts = {
         name: sum(part["counts"][name] for part in parts) for name in parts[0]["counts"]
     }
-    places = np.concatenate(
-        [
-            np.asarray(part["place"], dtype=np.int64) + part["number"] * CHUNK
-            for part in parts
-            if part["place"]
-        ]
-    )
-    if len(places) == 0:
+    part_places = [
+        np.asarray(part["place"], dtype=np.int64) + part["number"] * CHUNK
+        for part in parts
+        if part["place"]
+    ]
+    if not part_places:
         raise ValueError(f"no molecules survived for {folder}")
+    places = np.concatenate(part_places)
     keys = pl.Series("key", [key for part in parts for key in part["key"]])
     graphs = pl.Series("graph", [graph for part in parts for graph in part["graph"]])
     first = (
@@ -445,13 +419,14 @@ def build(
         else np.ones(len(keys), dtype=bool)
     )
     base = np.cumsum([0] + [len(part["place"]) for part in parts])
-    owners = np.concatenate(
-        [
-            np.asarray(part["owner"], dtype=np.int64) + base[i]
-            for i, part in enumerate(parts)
-            if part["owner"]
-        ]
-    )
+    part_owners = [
+        np.asarray(part["owner"], dtype=np.int64) + base[i]
+        for i, part in enumerate(parts)
+        if part["owner"]
+    ]
+    if not part_owners:
+        raise ValueError(f"no encoded SAFE rows survived for {folder}")
+    owners = np.concatenate(part_owners)
     kept_rows = first[owners]
     renumbered = np.cumsum(first) - 1
     tokens = [row for part in parts for row in part["tokens"]]
@@ -464,13 +439,7 @@ def build(
         holdouts = table["holdout"].to_numpy()
         rows = table["row"].to_numpy()
         for place in places[first]:
-            source_arr = saved[holdouts[place]]
-            row_probs = (
-                source_arr[rows[place], MASKED_WORLD]
-                if source_arr.ndim == 3
-                else source_arr[rows[place]]
-            )
-            found = top_bits(row_probs)
+            found = top_bits(saved[holdouts[place]][rows[place]])
             bits.append(found[0])
             values.append(found[1])
     folder.mkdir(parents=True, exist_ok=True)
@@ -549,8 +518,8 @@ class BuildMsGptSafeData(CLISettings):
         default=False,
         description="Exclude all labelled structures across folds 0..4 for a shared Stage-1 store",
     )
-    fpmax_oof_root: Path | None = Field(
-        default=None,
+    fpmax_oof_root: Path = Field(
+        default=Path("outputs/experiments/fp-max"),
         description="FP-Max root containing fold{0..4}/oof-full/oof_full.npz",
     )
     static_mix: float = Field(
@@ -569,8 +538,8 @@ class BuildMsGptSafeData(CLISettings):
     )
 
     def cli_cmd(self) -> None:
-        if self.stage == "both" and self.np_exclude_all_folds:
-            raise ValueError("np_exclude_all_folds cannot be combined with stage=both")
+        if self.stage != "np" and self.np_exclude_all_folds:
+            raise ValueError("np_exclude_all_folds requires stage=np")
         RDLogger.DisableLog("rdApp.*")
         keys, hashes = exclusions(
             self.output / "exclusions.json",
@@ -587,6 +556,15 @@ class BuildMsGptSafeData(CLISettings):
         )
         settings = self.model_dump(mode="json") | {"repeats": REPEATS}
         print(f"{len(keys)} excluded keys, {len(hashes)} excluded graphs", flush=True)
+        for name in (("np",) if self.stage == "np" else ("oof",) if self.stage == "oof" else ("np", "oof")):
+            existing = self.output / name / "manifest.json"
+            if existing.exists():
+                prev = json.loads(existing.read_text()).get("settings", {})
+                check = ("fold", "np_exclude_all_folds", "static_mix", "seed", "limit")
+                if any(prev.get(k) != settings.get(k) for k in check):
+                    raise ValueError(
+                        f"{existing} already exists with incompatible settings"
+                    )
         if (
             self.stage in ("np", "both")
             and not (self.output / "np" / "manifest.json").exists()
@@ -597,12 +575,8 @@ class BuildMsGptSafeData(CLISettings):
             self.stage in ("oof", "both")
             and not (self.output / "oof" / "manifest.json").exists()
         ):
-            table, saved = (
-                fpmax_oof_sources(
-                    self.fpmax_oof_root, self.fold, self.static_mix, self.limit
-                )
-                if self.fpmax_oof_root is not None
-                else oof_sources(self.limit)
+            table, saved = fpmax_oof_sources(
+                self.fpmax_oof_root, self.fold, self.static_mix, self.limit
             )
             build(self.output / "oof", table, saved, self.workers, settings)
 
