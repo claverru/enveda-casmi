@@ -58,6 +58,7 @@ MERGED = 16
 FRAGMENTS = 64
 PER_GROUP = 4
 BATCH_SIZE = 256
+MICRO_BATCH = 128
 LEARNING_RATE = 8e-5
 MIN_LR_RATIO = 0.05
 WARMUP = 500
@@ -154,7 +155,10 @@ def augment_strong(intensities: torch.Tensor) -> torch.Tensor:
 
 
 def weighted_calibrated_loss(
-    outputs: list[torch.Tensor], target: torch.Tensor, sample_weight: torch.Tensor
+    outputs: list[torch.Tensor],
+    target: torch.Tensor,
+    sample_weight: torch.Tensor,
+    w_sum: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     final = outputs[-1].float()
     cos = cosine_distance(final, target)
@@ -179,7 +183,8 @@ def weighted_calibrated_loss(
         + ITERATIVE_WEIGHT * iterative
     )
     w = sample_weight.float()
-    total = (per_row * w).sum() / w.sum().clamp_min(1e-8)
+    denom = w.sum().clamp_min(1e-8) if w_sum is None else w_sum
+    total = (per_row * w).sum() / denom
     return total, bce_row.mean()
 
 
@@ -429,6 +434,7 @@ def sp_rate(name: str) -> float:
 class MistNpModule(L.LightningModule):
     def __init__(self, cli: MistNpCLI, steps: int, per_pass: int):
         super().__init__()
+        self.automatic_optimization = False
         self.cli = cli
         self.steps = steps
         self.per_pass = per_pass
@@ -520,20 +526,45 @@ class MistNpModule(L.LightningModule):
     def on_train_epoch_start(self) -> None:
         self.trainer.train_dataloader.sampler.set_epoch(self.current_epoch)
 
-    def training_step(self, batch: dict, index: int) -> torch.Tensor:
-        outputs = self.model(
-            batch["forms"],
-            augment_strong(batch["intensities"]),
-            batch["adducts"],
-        )
+    def training_step(self, batch: dict, index: int) -> None:
+        opt = self.optimizers()
+        sched = self.lr_schedulers()
+        opt.zero_grad(set_to_none=True)
+        forms = batch["forms"]
+        intensities = batch["intensities"]
+        adducts = batch["adducts"]
         targets = unpacked(batch["targets"])
-        loss, bce = weighted_calibrated_loss(outputs, targets, batch["weight"])
-        if not torch.isfinite(loss):
-            raise RuntimeError(f"non-finite loss at step {self.global_step}")
+        weights = batch["weight"]
+        w_sum = weights.float().sum().clamp_min(1e-8)
+        total_loss = 0.0
+        total_bce = 0.0
+        n = len(forms)
+        for start in range(0, n, MICRO_BATCH):
+            stop = min(start + MICRO_BATCH, n)
+            with torch.autocast(self.device.type, dtype=torch.bfloat16):
+                outputs = self.model(
+                    forms[start:stop],
+                    augment_strong(intensities[start:stop]),
+                    adducts[start:stop],
+                )
+                part_loss, part_bce = weighted_calibrated_loss(
+                    outputs, targets[start:stop], weights[start:stop], w_sum
+                )
+            if not torch.isfinite(part_loss):
+                raise RuntimeError(f"non-finite loss at step {self.global_step}")
+            self.manual_backward(part_loss)
+            total_loss += float(part_loss.detach())
+            total_bce += float(part_bce.detach()) * (stop - start) / n
+        norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), GRADIENT_CLIP)
+        if not torch.isfinite(norm):
+            raise RuntimeError(f"non-finite gradient norm at step {self.global_step}")
+        opt.step()
+        self.apply_l2_sp()
+        sched.step()
+        self.update_ema()
         if index % 50 == 0:
-            self.log("train/loss", loss.detach(), prog_bar=True)
-            self.log("train/bce", bce.detach())
-        return loss
+            self.log("train/loss", total_loss, prog_bar=True)
+            self.log("train/bce", total_bce)
 
     @torch.no_grad()
     def apply_l2_sp(self) -> None:
