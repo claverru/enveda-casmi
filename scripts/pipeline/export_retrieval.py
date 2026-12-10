@@ -49,15 +49,39 @@ class ExportRetrievalCLI(CLISettings):
             self.encoder, map_location="cpu", weights_only=False, mmap=True
         )
         resolved = strip_removed_config(saved["hyper_parameters"]["config"])
+        prefix = (
+            "joint.model."
+            if any(name.startswith("joint.model.") for name in saved["state_dict"])
+            else "model."
+        )
+        saved_model = resolved.get("model") or {}
+        cross_residuals = saved_model.get("cross_residuals")
+        if cross_residuals is None:
+            cross_residuals = any(
+                name.startswith(prefix) and ".mixers." in name
+                for name in saved["state_dict"]
+            )
+        cross_own = saved_model.get("cross_own")
+        if cross_own is None:
+            cross_own = any(
+                ".predictor.cross_own." in name for name in saved["state_dict"]
+            )
+        resolved["model"] = resolved["model"] | {
+            "cross_residuals": bool(cross_residuals),
+            "cross_own": bool(cross_own),
+        }
         config = ExperimentConfig.model_validate(
             resolved | {"trainer": resolved["trainer"] | {"num_workers": 0}}
         )
         model = MoleculeModel(config)
+        omitted = (
+            RETRIEVAL_OMITTED_PREFIXES if prefix == "joint.model." else DECODER_PREFIXES
+        )
         encoder_state = {
-            name.removeprefix("model."): value
+            name.removeprefix(prefix): value
             for name, value in saved["state_dict"].items()
-            if name.startswith("model.")
-            and not name.removeprefix("model.").startswith(DECODER_PREFIXES)
+            if name.startswith(prefix)
+            and not name.removeprefix(prefix).startswith(omitted)
             and not name.endswith(REBUILT_BUFFERS)
         }
         loaded = model.load_state_dict(encoder_state, strict=False)
@@ -65,6 +89,7 @@ class ExportRetrievalCLI(CLISettings):
             name
             for name in loaded.missing_keys
             if not name.startswith(DECODER_PREFIXES)
+            and not name.startswith(RETRIEVAL_OMITTED_PREFIXES)
             and not name.endswith(REBUILT_BUFFERS)
         ]
         if missing or loaded.unexpected_keys:
