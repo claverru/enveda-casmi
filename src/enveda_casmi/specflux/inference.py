@@ -11,7 +11,6 @@ from enveda_casmi.specflux.chemistry import (
     ChannelCVocab,
     CleavedMol,
     MolGraph,
-    SparseSpecLayout,
     bucket_width,
     build_sparse_layout,
     cleave_lability_sorted,
@@ -492,14 +491,19 @@ class SpecFluxPredictor:
                         max(known_means) - min(known_means) > 1.0
                     )
 
+                    layout_cache = cache.setdefault("layouts", {})
+                    if len(layout_cache) > 100_000:
+                        layout_cache.clear()
                     for start in range(0, len(parsed), batch_size):
                         chunk = parsed[start : start + batch_size]
                         b = len(chunk)
                         items = []
-                        for _, g, cl, _ in chunk:
-                            ly: SparseSpecLayout = build_sparse_layout(
-                                cl, adduct_id, act_id, vocab_c
-                            )
+                        for _, g, cl, c_i in chunk:
+                            l_key = (m_idx, adduct_id, act_id, c_i)
+                            ly = layout_cache.get(l_key)
+                            if ly is None:
+                                ly = build_sparse_layout(cl, adduct_id, act_id, vocab_c)
+                                layout_cache[l_key] = ly
                             items.append(
                                 {
                                     "graph": g,
@@ -514,26 +518,20 @@ class SpecFluxPredictor:
                         max_n = collated["atoms"].shape[1]
                         dim_n = model_cache[0][1].shape[-1]
                         dim_e = model_cache[0][2].shape[-1]
+                        c_dtype = model_cache[0][0].dtype
 
-                        mg_b = torch.stack(
+                        mg_cpu = torch.stack(
                             [model_cache[c_i][0] for _, _, _, c_i in chunk]
-                        ).to(device=self.device, dtype=torch.float32)
-                        nd_b = torch.zeros(
-                            (b, max_n, dim_n), device=self.device, dtype=torch.float32
                         )
-                        ed_b = torch.zeros(
-                            (b, max_n, max_n, dim_e),
-                            device=self.device,
-                            dtype=torch.float32,
-                        )
+                        nd_cpu = torch.zeros((b, max_n, dim_n), dtype=c_dtype)
+                        ed_cpu = torch.zeros((b, max_n, max_n, dim_e), dtype=c_dtype)
                         for i, (_, g, _, c_i) in enumerate(chunk):
                             n = len(g.atoms)
-                            nd_b[i, :n] = model_cache[c_i][1].to(
-                                device=self.device, dtype=torch.float32
-                            )
-                            ed_b[i, :n, :n] = model_cache[c_i][2].to(
-                                device=self.device, dtype=torch.float32
-                            )
+                            nd_cpu[i, :n] = model_cache[c_i][1]
+                            ed_cpu[i, :n, :n] = model_cache[c_i][2]
+                        mg_b = mg_cpu.to(device=self.device, dtype=torch.float32)
+                        nd_b = nd_cpu.to(device=self.device, dtype=torch.float32)
+                        ed_b = ed_cpu.to(device=self.device, dtype=torch.float32)
 
                         ce_vals_t = torch.full(
                             (b, s_cnt, max_e), -1.0, dtype=torch.float32

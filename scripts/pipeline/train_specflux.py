@@ -175,7 +175,7 @@ class TrainStage1(BaseModel):
     )
     workers: int = Field(default=8, ge=0, description="DataLoader worker processes")
     grad_checkpointing: bool = Field(
-        default=True, description="Enable activation checkpointing"
+        default=False, description="Enable activation checkpointing"
     )
     resume: Path | None = Field(
         default=None, description="Optional Lightning checkpoint to resume from"

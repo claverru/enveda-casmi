@@ -62,7 +62,7 @@ class SpecFluxConfig(BaseModel):
     vocab_c_size: int = Field(default=TOP_C_FRAGS_DEFAULT + TOP_C_NLS_DEFAULT, gt=0)
     vocab_c_dim: int = Field(default=36, gt=0)
     dropout: float = Field(default=0.05, ge=0.0, lt=1.0)
-    grad_checkpointing: bool = Field(default=True)
+    grad_checkpointing: bool = Field(default=False)
 
 
 def _specflux_graph_features(
@@ -309,13 +309,24 @@ class ChargeFieldLayer(nn.Module):
     ) -> torch.Tensor:
         b, n, d = nodes.shape
         h_in = self.norm1(nodes)
-        q, k, v = self.qkv(h_in).view(b, n, 3, self.heads, self.head_dim).unbind(dim=2)
-        scores = torch.einsum("bnhd,bmhd->bhnm", q, k) / (self.head_dim**0.5)
-        scores = scores + self.edge_bias(edges).permute(0, 3, 1, 2)
+        q, k, v = (
+            self.qkv(h_in)
+            .view(b, n, 3, self.heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(dim=0)
+        )
         key_valid = mask.unsqueeze(1).unsqueeze(2)
-        scores = scores.masked_fill(~key_valid, ATTN_MASK_VAL)
-        attn = torch.softmax(scores, dim=-1) * key_valid.to(scores.dtype)
-        attended = torch.einsum("bhnm,bmhd->bnhd", attn, v).reshape(b, n, d)
+        attn_bias = (
+            self.edge_bias(edges)
+            .permute(0, 3, 1, 2)
+            .to(q.dtype)
+            .masked_fill(~key_valid, ATTN_MASK_VAL)
+        )
+        attended = (
+            F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias, dropout_p=0.0)
+            .transpose(1, 2)
+            .reshape(b, n, d)
+        )
         scale, shift = self.film(cond).unsqueeze(1).chunk(2, dim=-1)
         nodes = nodes + self.dropout(self.out_proj(attended * (1.0 + scale) + shift))
         nodes = nodes + self.dropout(self.ffn(self.norm2(nodes)))
@@ -398,12 +409,18 @@ class FragSetTransformerLayer(nn.Module):
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         b, f, d = x.shape
         h_in = self.norm1(x)
-        q, k, v = self.qkv(h_in).view(b, f, 3, self.heads, self.head_dim).unbind(dim=2)
-        scores = torch.einsum("bfhd,bghd->bhfg", q, k) / (self.head_dim**0.5)
-        key_valid = mask.unsqueeze(1).unsqueeze(2)
-        scores = scores.masked_fill(~key_valid, ATTN_MASK_VAL)
-        attn = torch.softmax(scores, dim=-1) * key_valid.to(scores.dtype)
-        attended = torch.einsum("bhfg,bghd->bfhd", attn, v).reshape(b, f, d)
+        q, k, v = (
+            self.qkv(h_in)
+            .view(b, f, 3, self.heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(dim=0)
+        )
+        attn_mask = mask.unsqueeze(1).unsqueeze(2)
+        attended = (
+            F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+            .transpose(1, 2)
+            .reshape(b, f, d)
+        )
         x = x + self.dropout(self.out_proj(attended))
         x = x + self.dropout(self.ffn(self.norm2(x)))
         return x * mask.unsqueeze(-1)
@@ -779,17 +796,41 @@ class SpecFluxModel(nn.Module):
         max_p = int(batch["max_p"])
         device = ce_vals.device
         u = normalize_collision_energy(ce_vals.float(), batch["activation_id"])
+        w_all = ce_weights.float()
 
         p_ion = (ab_params["p_car"].unsqueeze(-1) * ab_params["p_dh"]).float()
         b_exist_ab = ab_params["b_exist"].clone()
         b_exist_ab[:, 0] = ab_params["b_exist0"]
-        exp_exist_ab = torch.exp(b_exist_ab.clamp(-10.0, 6.0)).view(b, 1, -1, 1, 1)
+        exp_exist_ab = torch.exp(b_exist_ab.clamp(-10.0, 6.0)).unsqueeze(1)
         idx_ab = batch["ab_scatter_idx"].reshape(b, 1, -1).expand(b, s, -1)
 
         s_peak_ab = (
             torch.sigmoid(0.5 * ab_params["beta_on"] * ab_params["d_u"])
             * torch.sigmoid(0.5 * ab_params["beta_dec"] * ab_params["d_u"])
         ).clamp(min=0.05)
+
+        u_exp = u.unsqueeze(-1)
+        g0_all = ab_params["a0"].view(b, 1, 1) * torch.sigmoid(
+            -ab_params["beta0"].view(b, 1, 1) * (u - ab_params["u50_0"].view(b, 1, 1))
+        )
+        rise_ab = torch.sigmoid(
+            ab_params["beta_on"].view(b, 1, 1, -1)
+            * (u_exp - ab_params["u_on"].view(b, 1, 1, -1))
+        )
+        fall_ab = torch.sigmoid(
+            -ab_params["beta_dec"].view(b, 1, 1, -1)
+            * (u_exp - (ab_params["u_on"] + ab_params["d_u"]).view(b, 1, 1, -1))
+        )
+        g_ab_all = (ab_params["amp"] / s_peak_ab).view(b, 1, 1, -1) * rise_ab * fall_ab
+        g_ab_all = g_ab_all.clone()
+        g_ab_all[..., 0] = g0_all
+
+        g_ab_r = (g_ab_all * w_all.unsqueeze(-1)).sum(dim=2)
+        rate_ab = (g_ab_r * exp_exist_ab).unsqueeze(-1).unsqueeze(-1) * p_ion.unsqueeze(
+            1
+        )
+        buf_r = torch.zeros((b, s, max_p + 1), dtype=torch.float32, device=device)
+        buf_r.scatter_add_(2, idx_ab, rate_ab.reshape(b, s, -1).float())
 
         if use_channel_c:
             exp_exist_c = torch.exp(c_params["b_exist"].clamp(-10.0, 6.0)).unsqueeze(1)
@@ -798,66 +839,32 @@ class SpecFluxModel(nn.Module):
                 torch.sigmoid(0.5 * c_params["beta_on"] * c_params["d_u"])
                 * torch.sigmoid(0.5 * c_params["beta_dec"] * c_params["d_u"])
             ).clamp(min=0.05)
+            rise_c = torch.sigmoid(
+                c_params["beta_on"].view(b, 1, 1, -1)
+                * (u_exp - c_params["u_on"].view(b, 1, 1, -1))
+            )
+            fall_c = torch.sigmoid(
+                -c_params["beta_dec"].view(b, 1, 1, -1)
+                * (u_exp - (c_params["u_on"] + c_params["d_u"]).view(b, 1, 1, -1))
+            )
+            g_c_all = (c_params["amp"] / s_peak_c).view(b, 1, 1, -1) * rise_c * fall_c
+            g_c_r = (g_c_all * w_all.unsqueeze(-1)).sum(dim=2)
+            buf_r.scatter_add_(2, idx_c, (g_c_r * exp_exist_c).float())
+
+        log_1m_p_exist = -buf_r[..., :max_p]
 
         p_lin = torch.zeros((b, s, max_p), dtype=torch.float32, device=device)
-        log_1m_p_exist = torch.zeros((b, s, max_p), dtype=torch.float32, device=device)
-
         for e_idx in range(e_steps):
-            u_e = u[:, :, e_idx]
-            g0_e = ab_params["a0"].view(b, 1) * torch.sigmoid(
-                -ab_params["beta0"].view(b, 1) * (u_e - ab_params["u50_0"].view(b, 1))
-            )
-            u_exp = u_e.unsqueeze(-1)
-            rise_ab = torch.sigmoid(
-                ab_params["beta_on"].unsqueeze(1)
-                * (u_exp - ab_params["u_on"].unsqueeze(1))
-            )
-            fall_ab = torch.sigmoid(
-                -ab_params["beta_dec"].unsqueeze(1)
-                * (u_exp - (ab_params["u_on"] + ab_params["d_u"]).unsqueeze(1))
-            )
-            g_ab_e = (
-                ab_params["amp"].unsqueeze(1)
-                * rise_ab
-                * fall_ab
-                / s_peak_ab.unsqueeze(1)
-            )
-            g_ab_e = g_ab_e.clone()
-            g_ab_e[..., 0] = g0_e
-
-            ion_flux_e = g_ab_e.unsqueeze(-1).unsqueeze(-1) * p_ion.unsqueeze(1)
-            rate_ab_e = ion_flux_e * exp_exist_ab
-
+            ion_flux_e = g_ab_all[:, :, e_idx].unsqueeze(-1).unsqueeze(
+                -1
+            ) * p_ion.unsqueeze(1)
             buf_g = torch.zeros((b, s, max_p + 1), dtype=torch.float32, device=device)
-            buf_r = torch.zeros((b, s, max_p + 1), dtype=torch.float32, device=device)
             buf_g.scatter_add_(2, idx_ab, ion_flux_e.reshape(b, s, -1).float())
-            buf_r.scatter_add_(2, idx_ab, rate_ab_e.reshape(b, s, -1).float())
-
             if use_channel_c:
-                rise_c = torch.sigmoid(
-                    c_params["beta_on"].unsqueeze(1)
-                    * (u_exp - c_params["u_on"].unsqueeze(1))
-                )
-                fall_c = torch.sigmoid(
-                    -c_params["beta_dec"].unsqueeze(1)
-                    * (u_exp - (c_params["u_on"] + c_params["d_u"]).unsqueeze(1))
-                )
-                g_c_e = (
-                    c_params["amp"].unsqueeze(1)
-                    * rise_c
-                    * fall_c
-                    / s_peak_c.unsqueeze(1)
-                )
-                rate_c_e = g_c_e * exp_exist_c
-                buf_g.scatter_add_(2, idx_c, g_c_e.float())
-                buf_r.scatter_add_(2, idx_c, rate_c_e.float())
-
+                buf_g.scatter_add_(2, idx_c, g_c_all[:, :, e_idx].float())
             g_bin_e = buf_g[..., :max_p]
-            r_bin_e = buf_r[..., :max_p]
-            w_e = ce_weights[:, :, e_idx].float().unsqueeze(-1)
             p_lin_e = g_bin_e / (g_bin_e.sum(dim=-1, keepdim=True) + 1e-8)
-            p_lin = p_lin + p_lin_e * w_e
-            log_1m_p_exist = log_1m_p_exist - r_bin_e * w_e
+            p_lin = p_lin + p_lin_e * w_all[:, :, e_idx].unsqueeze(-1)
 
         bin_valid = batch["bin_valid"].unsqueeze(1)
         p_lin = p_lin * bin_valid
