@@ -716,8 +716,8 @@ def run(cli: EncV4CLI) -> None:
             "trainer": config.trainer.model_copy(update={"num_workers": cli.workers}),
         }
     )
-    require_inputs(config.roles_dir, config.spectra_dir)
-    require_inputs(config.multiplex_dir, config.spectra_dir)
+    require_inputs(config.roles_dir)
+    require_inputs(config.multiplex_dir)
     cli.output.mkdir(parents=True, exist_ok=True)
     cooling = cli.cooldown_from is not None
     if cooling and cli.resume is not None:
