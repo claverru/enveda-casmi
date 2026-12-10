@@ -350,14 +350,14 @@ def run(cli: OofDumpCLI) -> None:
                 static_logits[row_ids] = static.half().cpu().numpy()
                 ens = predict_block_logits(gates, refiners, block, device)
                 oof_refiner_logits[row_ids] = ens
-                for row_id in row_ids:
-                    s_id = held_struct_list[int(row_id)]
-                    idx = stage_c_map.get(s_id)
-                    if idx is not None:
-                        oof_refiner_logits[row_id] = stage_c_logits[idx]
-                        in_refiner_oof[row_id] = True
     finally:
         joint.model.encoder.memory.owners.copy_(saved_owners)
+
+    for row_id, s_id in enumerate(held_struct_list):
+        idx = stage_c_map.get(s_id)
+        if idx is not None:
+            oof_refiner_logits[row_id] = stage_c_logits[idx]
+            in_refiner_oof[row_id] = True
 
     if int(in_refiner_oof.sum()) != len(stage_c_map):
         raise ValueError(
