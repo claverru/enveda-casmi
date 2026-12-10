@@ -175,10 +175,11 @@ def leak_free(
     tainted = roles.filter(
         blocks.list.eval(pl.element().is_in(listed)).list.any().fill_null(False)
     )["metric_key"].unique()
-    hit = (
-        pl.col("metric_key").str.slice(0, 14).is_in(listed)
-        | pl.col("metric_key").is_in(tainted.implode())
-    ).fill_null(False)
+    if rows["metric_key"].null_count():
+        raise ValueError(f"null metric_key on {rows['metric_key'].null_count()} rows")
+    hit = pl.col("metric_key").str.slice(0, 14).is_in(listed) | pl.col(
+        "metric_key"
+    ).is_in(tainted.implode())
     dropped = rows.filter(hit)
     kept = rows.filter(~hit)
     kept_blocks = pl.concat(
@@ -334,6 +335,13 @@ def load_upgraded_joint(
         raise ValueError(f"weights differ: {missing[:5]} {loaded.unexpected_keys[:5]}")
     joint.model.encoder.memory.load_structures(config.structures_dir)
     joint.fingerprint.require_annotation_rule()
+    if (
+        not joint.fingerprint.settings.get("merged")
+        or joint.fingerprint.settings.get("merged_fragments") != 64
+    ):
+        raise ValueError(
+            f"train_fp_max.py requires merged-64 MIST, got {joint.fingerprint.settings}"
+        )
     joint.fingerprint.requires_grad_(False)
     joint.fingerprint.eval()
     joint.model.encoder.predictor.own.hidden_dropout = HIDDEN_DROPOUT
@@ -689,15 +697,18 @@ class FpMaxModule(ClippedModule):
         checkpoint[EMA] = {name: val.cpu() for name, val in self.ema.items()}
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        if self.cli.mist is not None:
-            for name, value in self.state_dict().items():
-                if name.startswith("joint.fingerprint."):
-                    checkpoint["state_dict"][name] = value
-        elif (
+        if (
             "fingerprint_settings" in checkpoint
             and checkpoint["fingerprint_settings"] != self.joint.fingerprint.settings
         ):
             raise ValueError("checkpoint fingerprint_settings differ from loaded MIST")
+        if self.cli.mist is not None:
+            for name in list(checkpoint["state_dict"]):
+                if name.startswith("joint.fingerprint."):
+                    del checkpoint["state_dict"][name]
+            for name, value in self.state_dict().items():
+                if name.startswith("joint.fingerprint."):
+                    checkpoint["state_dict"][name] = value
         if not self.cooling and STATE in checkpoint:
             state = checkpoint[STATE]
             self.best, self.stale, self.read_at = (
