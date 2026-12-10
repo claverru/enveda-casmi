@@ -1,6 +1,8 @@
 # FP-Max fold-0 overnight log (E-293)
 
-Status (2026-12-10 07:02 CET): Active autonomous iteration (`fp-mist-np-v4` running Pass 2/12). Current best 100% fold-0 hold-out & bench-clean stack reaches **`novel_coconut .6390` (+3.47 pts), `hard_knn .6239` (+3.75 pts), `bench133 .7133` (+3.86 pts), `f0_large_np .6774` (+4.18 pts), `novel_other .7742` (-0.22 pts vs Phase-0)**, and **`59/133` exact hits / `49` CRv2 @3 / `0.3088` CRv2 MRR@25 (+7.90 pts over Phase-0 `blend .2298`)** on E-288 (`GraphDenoiser` 128-bit) + `CleavageRanker v2`.
+Status (2026-12-10 09:04 CET): **LOCKED fold-0 FP recipe** (`FP-Max v4-locked`, ready for downstream decoder/ranker/5-fold work; GPU idle). Best 100% fold-0 hold-out & bench-clean stack (`wiseft_25base_75v3` + `mist-np-v4/best_wiseft_25` + 5-fold nested OOF `BitRefiner`) reaches:
+- **`static` (zero extra inference models):** `novel_coconut .6378` (+3.35), `hard_knn .6238` (+3.74), `bench133 .7142` (+3.95), `f0_large_np .6714` (+3.58), `novel_other .7559`, **`bce_c .02932`**; E-288 **`62/133` exact hits (`0/21/32/9`, +16 over Phase-0)** / `CRv2 MRR@25 .2959`; E-289 MS-GPT **`51/133` exact hits** / `CRv2 MRR@25 .2865`.
+- **`oof_refiner` (`oof-refiner-v2`, 5-fold nested OOF `BitRefiner`):** **`novel_coconut .6398` (+3.55)**, **`hard_knn .6248` (+3.84)**, **`novel_other .7758` (-0.06 vs Phase-0)**, `bench133 .7118` (+3.71), **`f0_large_np .6780` (+4.24)**; E-288 **`60/133` exact / `70` scaffold / `34` @1 / `50` @3 / `CRv2 MRR@25 .3144` (+8.46 pts over Phase-0 `blend .2298`)**; E-289 MS-GPT **`56/133` exact (`0/18/30/8`, +9 over E-289 baseline) / `36` @1 / `45` @3 / `CRv2 MRR@25 .3157` (+7.83 pts over `run-v3`)**.
 
 Active worktrees (never merged to `main`):
 - `enveda-CASMI-mist-np` (`idea/mist-np-bce`): standalone MIST trainers (`train_mist_np.py`)
@@ -33,6 +35,9 @@ Active worktrees (never merged to `main`):
 | **`oof-refiner-v1` (5-fold nested OOF ensemble)** | **.6390** | .6128 | **.6239** | .6247 | **.7742** | .7120 | .4736 | **.6774** | .03071 | 58 (0/20/30/8) | 32 / **49** | .3081 (`draw .3002`) |
 | `enc-v6` (`L2-SP 1.0`) + `best_wiseft_25` (`static`) | .6370 | .6162 | .6218 | .6265 | .7573 | .7121 | .4918 | .6706 | .02946 | — (`f1 .9010`!) | — | — |
 | `best_enc_soup` (`25b/35v3/40v6`) + `best_wiseft_25` (`static`) | .6376 | — | .6208* | — | .7561 | .7108 | .4962* | .6696 | — | — | — | — |
+| `wiseft_25base_75v3 + mist-np-v4` `best_wiseft_25` (`base`) | .6365 | **.6193** | .6218 | .6268 | .7528 | .7074 | .4950 | .6663 | .02935 | 55 (0/18/31/6) | 30 / 44 | .2795 |
+| **`wiseft_25base_75v3 + mist-np-v4` `best_wiseft_25` (`static`)** | .6378 | .6172 | .6238 | **.6277** | .7559 | **.7142** | .4915 | .6714 | **.02932** | **62** (0/21/32/9) | 31 / 47 | .2959 (`MS-GPT 51 / .2865`) |
+| **`oof-refiner-v2` (LOCKED 5-fold nested OOF ensemble)** | **.6398** | .6147 | **.6248** | .6242 | **.7758** | .7118 | .4735 | **.6780** | .03059 | 60 (0/20/32/8) | **34 / 50** | **.3144** (`MS-GPT 56 / 36@1 / .3157`) |
 
 `*` denotes `base` slice where `static` slice wasn't printed separately.
 
@@ -61,12 +66,14 @@ Active worktrees (never merged to `main`):
 7. **`enc-v6` (`outputs/experiments/fp-max/enc-v6/`, 6 epochs + cooldown, completed) + `best_enc_soup.ckpt`:**
    - Native `cross_own=False` architecture with `OwnBitHead` hidden dropout `0.15`, decoupled `L2-SP 1.0` toward `joint.pt`, EMA `0.998`, peak aug + `BANK_SKIP_ROW`, trained directly against calibrated `best_wiseft_25.ckpt`.
    - Cut Ep-3 BCE drift by 70% vs `enc-v5` and pushed **`novel_coconut formula_top1` to `0.9010`** (first >90%!), `static novel_other .7573`, `f0_large_np .6706`. 3-way soup `best_enc_soup.ckpt` (`0.25 joint + 0.35 v3 + 0.40 v6`) reached `ENC coc .5635`, `STAT coc .6376 / oth .7561`.
-8. **`mist-np-v4` (`outputs/experiments/fp-max/mist-np-v4/`, IN PROGRESS, 12 passes):**
-   - Upgrades `mist-np-v3` with `Mist.with_cross_residuals()` (43k `DepthMixer` params, `gate` anchored to zero, `weights` anchored to identity), tighter `L2-SP` (`1.0` backbone / `0.15` head+mixers), `NP=1.30, N_free=×1.20, e180=1.0`, 12 passes.
-   - Pass 1 beat `mist-np-v3` Pass 1 (`score .66287 vs .66280`, `b133 .7027 vs .7018`, `mixers rms 0.00255`).
+8. **`mist-np-v4` (`outputs/experiments/fp-max/mist-np-v4/`, 12 passes, completed) + `oof-refiner-v2` (`outputs/experiments/fp-max/oof-refiner-v2/`, completed — LOCKED):**
+   - Upgrades `mist-np-v3` with `Mist.with_cross_residuals()` (43k `DepthMixer` params, `gate` anchored to zero, `weights` anchored to identity), tighter `L2-SP` (`1.0` backbone / `0.15` head+mixers), `NP=1.30, N_free=×1.20, e180=1.0`, 12 passes (`93.6 min`, `16.52 GiB` peak). Beat `mist-np-v3` at every pass (`Pass 12 score .67197` vs `v3 .67085`; standalone `MIST oth .7547`, `b133 .6960`, `coc .6100`).
+   - WiSE-FT (`best_wiseft_25.ckpt` = `0.25 * init_cross_res + 0.75 * Pass 12 EMA`, interpolated mixers) paired with `wiseft_25base_75v3.ckpt` reached **`static bench133 .7142` (+3.95 vs Phase-0)**, `novel_coconut .6378`, `hard_knn .6238`, `f0_large_np .6714`, `bce_c .02932`, and E-288 **`62/133` exact hits (`0/21/32/9`, +16 over Phase-0, `f0_large_np 3 → 9/35`)**.
+   - `oof-refiner-v2` (5-fold nested OOF `BitRefiner` on `29,714` leak-free hold-out novel structures, zero overlap with eval/bench/Stage A) pushed **`novel_coconut .6398` (+3.55), `hard_knn .6248` (+3.84), `novel_other .7758` (matching Phase-0 `.7764`), `f0_large_np .6780` (+4.24)**, E-288 **`60/133` exact / `70` scaffold / `34` @1 / `50` @3 / `CRv2 MRR@25 .3144` (+8.46 pts over Phase-0 `blend .2298`)**, and E-289 MS-GPT **`56/133` exact (`0/18/30/8`, +9 over E-289 baseline) / `36` @1 / `45` @3 / `CRv2 MRR@25 .3157` (+7.83 pts over `run-v3`, zero MS-GPT retraining)**.
 
-## Key checkpoints (all 100% fold-0 hold-out & bench clean)
+## Locked fold-0 checkpoints (all 100% fold-0 hold-out & bench clean)
 
-- **Best MIST (completed):** `outputs/experiments/fp-max/mist-np-v3/checkpoints/best_wiseft_25.ckpt` (NP/bench133 peak) and `best_wiseft.ckpt` (`0.15/0.85`, higher `novel_other`)
-- **Best Encoders (completed, native `cross_own=False`):** `outputs/experiments/fp-max/enc-wiseft/wiseft_25base_75v3.ckpt` (`bench133 .7133`), `outputs/experiments/fp-max/enc-wiseft/best_enc_soup.ckpt` (`coc .6376 / oth .7561`), `outputs/experiments/fp-max/enc-v6/cooldown/checkpoints/final_cooldown.ckpt` (`formula_top1 .9010`)
-- **Best 5-Fold Nested OOF Refiner:** `outputs/experiments/fp-max/oof-refiner-v1/oof-refiner.pt` + `oof_logits.npz` (100% OOF-clean on `29,714` hold-out novel molecules)
+- **Locked Encoder (`native cross_own=False`, 111 tensors):** `outputs/experiments/fp-max/enc-wiseft/wiseft_25base_75v3.ckpt` (also have `enc-v6/cooldown/checkpoints/final_cooldown.ckpt` with `formula_top1 .9010` and `enc-wiseft/best_enc_soup.ckpt`)
+- **Locked MIST (`cross_residuals=True`, merged-64, rule v2, `dropout=0.15`):** `outputs/experiments/fp-max/mist-np-v4/checkpoints/best_wiseft_25.ckpt` (and `best_wiseft.ckpt` `0.15/0.85` for peak `novel_other .7615`)
+- **Locked Static Union Params:** Platt `a = 0.6899, b = -0.3157`, `alpha = 0.70`, `gamma = 0.25` (zero extra inference models; `bench133 .7142`, E-288 `62/133`, E-289 `51/133`)
+- **Locked 5-Fold Nested OOF Refiner:** `outputs/experiments/fp-max/oof-refiner-v2/oof-refiner.pt` + `oof_logits.npz` (100% OOF-clean on `29,714` hold-out novel structures; E-288 `MRR .3144`, E-289 `MRR .3157`)
