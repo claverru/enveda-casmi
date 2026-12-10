@@ -623,30 +623,6 @@ def normalize_collision_energy(
     return torch.where(is_ead, u_ead, u_cid)
 
 
-def _eval_fragment_curve(
-    u: torch.Tensor,
-    amp: torch.Tensor,
-    u_on: torch.Tensor,
-    d_u: torch.Tensor,
-    beta_on: torch.Tensor,
-    beta_dec: torch.Tensor,
-) -> torch.Tensor:
-    s_peak = (
-        torch.sigmoid(0.5 * beta_on * d_u) * torch.sigmoid(0.5 * beta_dec * d_u)
-    ).clamp(min=0.05)
-    u_exp = u.unsqueeze(-1)
-    rise = torch.sigmoid(
-        beta_on.unsqueeze(1).unsqueeze(2) * (u_exp - u_on.unsqueeze(1).unsqueeze(2))
-    )
-    fall = torch.sigmoid(
-        -beta_dec.unsqueeze(1).unsqueeze(2)
-        * (u_exp - (u_on + d_u).unsqueeze(1).unsqueeze(2))
-    )
-    return (
-        amp.unsqueeze(1).unsqueeze(2) * rise * fall / s_peak.unsqueeze(1).unsqueeze(2)
-    )
-
-
 class SpecFluxModel(nn.Module):
     def __init__(
         self,

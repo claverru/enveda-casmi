@@ -24,6 +24,7 @@ from enveda_casmi.evaluation.glacier_ood import (
 )
 from enveda_casmi.specflux.data import find_prepared_dir
 from enveda_casmi.specflux.inference import SpecFluxPredictor
+from enveda_casmi.specflux.scoring import standardize_query_scores
 
 
 def _truth_precursor_mz(truth_smiles: str, adduct: str) -> float:
@@ -42,10 +43,13 @@ def _eval_entries(
     activation: str = "CID",
     swap: bool = False,
     cand_cache: dict | None = None,
+    model_indices: list[int] | None = None,
 ) -> list[tuple[bool, list]]:
     if cand_cache is None:
         all_smis = [t for e in entries for t in e.texts]
-        cand_cache = predictor.prepare_candidate_cache(all_smis, batch_size=batch_size)
+        cand_cache = predictor.prepare_candidate_cache(
+            all_smis, batch_size=batch_size, model_indices=model_indices
+        )
     out = []
     n = len(entries)
     for idx, entry in enumerate(entries):
@@ -72,10 +76,119 @@ def _eval_entries(
                 batch_size=batch_size,
                 cache=cand_cache,
                 return_truth_coverage=True,
+                model_indices=model_indices,
             )
             cond_reads.append((adduct, z_s, cov))
         out.append((entry.strict, cond_reads))
     return out
+
+
+def _eval_suites_folded(
+    predictor: SpecFluxPredictor,
+    suites: dict[str, list],
+    batch_size: int,
+    activation: str = "CID",
+    swapped_suites: dict[str, list] | None = None,
+) -> tuple[dict[str, list], dict[str, list]]:
+    n_models = len(predictor.models)
+    all_smis = [t for items in suites.values() for e in items for t in e.texts]
+    if swapped_suites:
+        all_smis.extend(
+            t for items in swapped_suites.values() for e in items for t in e.texts
+        )
+
+    def init_acc(suite_map: dict[str, list]) -> dict[str, list[list[list]]]:
+        return {
+            name: [
+                [[np.zeros(len(e.texts), dtype=np.float64), 0.0] for _ in e.queries]
+                for e in items
+            ]
+            for name, items in suite_map.items()
+        }
+
+    main_acc = init_acc(suites)
+    sw_acc = init_acc(swapped_suites) if swapped_suites else {}
+    valid_masks: dict[str, list[np.ndarray]] = {}
+
+    def accum_suites(
+        suite_map: dict[str, list],
+        acc: dict[str, list[list[list]]],
+        fold_cache: dict,
+        m_idx: int,
+        swap: bool,
+    ) -> None:
+        for s_name, items in suite_map.items():
+            n = len(items)
+            if s_name not in valid_masks:
+                valid_masks[s_name] = [
+                    np.array([t in fold_cache["by_smi"] for t in e.texts], dtype=bool)
+                    for e in items
+                ]
+            for idx, entry in enumerate(items):
+                src_entry = items[(idx + 1) % n] if swap and n > 1 else entry
+                for c_idx, (adduct, instrument, q_mz, q_int) in enumerate(
+                    src_entry.queries
+                ):
+                    prec_mz = _truth_precursor_mz(src_entry.texts[0], adduct)
+                    queries = [
+                        {
+                            "mzs": q_mz,
+                            "intensities": q_int,
+                            "ce_steps": [-1.0],
+                            "adduct": adduct,
+                            "activation": activation,
+                            "instrument": instrument,
+                            "timstof": "tims" in instrument.lower()
+                            or "tof" in instrument.lower(),
+                            "precursor_mz": prec_mz,
+                        }
+                    ]
+                    raw_s, _, cov = predictor.score_smiles_against_queries(
+                        entry.texts,
+                        queries,
+                        batch_size=batch_size,
+                        cache=fold_cache,
+                        return_truth_coverage=True,
+                        model_indices=[m_idx],
+                    )
+                    acc[s_name][idx][c_idx][0] += raw_s
+                    acc[s_name][idx][c_idx][1] += cov
+
+    for m_idx in range(n_models):
+        fold_cache = predictor.prepare_candidate_cache(
+            all_smis, batch_size=batch_size, model_indices=[m_idx]
+        )
+        accum_suites(suites, main_acc, fold_cache, m_idx, swap=False)
+        if swapped_suites:
+            accum_suites(swapped_suites, sw_acc, fold_cache, m_idx, swap=True)
+        del fold_cache
+
+    def finalize(
+        suite_map: dict[str, list], acc: dict[str, list[list[list]]]
+    ) -> dict[str, list[tuple[bool, list]]]:
+        reads: dict[str, list[tuple[bool, list]]] = {}
+        for s_name, items in suite_map.items():
+            s_out = []
+            for idx, entry in enumerate(items):
+                vmask = valid_masks[s_name][idx]
+                src_items = (
+                    [(q[0]) for q in items[(idx + 1) % len(items)].queries]
+                    if suite_map is swapped_suites and len(items) > 1
+                    else [q[0] for q in entry.queries]
+                )
+                cond_reads = []
+                for c_idx, adduct in enumerate(src_items):
+                    raw_sum, cov_sum = acc[s_name][idx][c_idx]
+                    raw_mean = raw_sum / float(n_models)
+                    z_s = standardize_query_scores(raw_mean, vmask)
+                    cond_reads.append((adduct, z_s, cov_sum / float(n_models)))
+                s_out.append((entry.strict, cond_reads))
+            reads[s_name] = s_out
+        return reads
+
+    main_reads = finalize(suites, main_acc)
+    sw_reads = finalize(swapped_suites, sw_acc) if swapped_suites else {}
+    return main_reads, sw_reads
 
 
 class EvalSpecFluxCLI(CLISettings):
@@ -147,24 +260,18 @@ class EvalSpecFluxCLI(CLISettings):
             ),
         }
 
-        all_suite_smis = [
-            t for items in suites.values() for e in items for t in e.texts
-        ]
-        suite_cache = predictor.prepare_candidate_cache(
-            all_suite_smis, batch_size=self.batch_size
+        swapped_suites = (
+            {name: items[:100] for name, items in suites.items()}
+            if self.swapped
+            else None
         )
-
-        reads = {
-            name: _eval_entries(
-                predictor,
-                items,
-                self.batch_size,
-                activation="CID",
-                swap=False,
-                cand_cache=suite_cache,
-            )
-            for name, items in suites.items()
-        }
+        reads, sw_reads = _eval_suites_folded(
+            predictor,
+            suites,
+            self.batch_size,
+            activation="CID",
+            swapped_suites=swapped_suites,
+        )
         report = {}
         for prefix, strict in (("ood", False), ("ood/strict", True)):
             found = metrics(reads, strict)
@@ -175,11 +282,9 @@ class EvalSpecFluxCLI(CLISettings):
 
         if self.ead:
             ead_entries = load_entries(prepared / "bench-ead", pl.lit(True), PACK, seen)
-            ead_reads = {
-                "ead": _eval_entries(
-                    predictor, ead_entries, self.batch_size, activation="EAD"
-                )
-            }
+            ead_reads, _ = _eval_suites_folded(
+                predictor, {"ead": ead_entries}, self.batch_size, activation="EAD"
+            )
             for prefix, strict in (("ead", False), ("ead/strict", True)):
                 report |= {
                     k.replace("ood/", f"{prefix}/", 1): v
@@ -187,17 +292,6 @@ class EvalSpecFluxCLI(CLISettings):
                 }
 
         if self.swapped:
-            sw_reads = {
-                name: _eval_entries(
-                    predictor,
-                    items[:100],
-                    self.batch_size,
-                    activation="CID",
-                    swap=True,
-                    cand_cache=suite_cache,
-                )
-                for name, items in suites.items()
-            }
             sw_m = metrics(sw_reads, False)
             report["swapped/reframe_mrr"] = sw_m["ood/reframe_timstof_mrr"]
             report["swapped/ext_np_mrr"] = sw_m["ood/ext_np_mrr"]
@@ -206,12 +300,12 @@ class EvalSpecFluxCLI(CLISettings):
         if self.check_batch_invariance and suites["reframe_timstof"]:
             probe = suites["reframe_timstof"][:8]
             ref_reads = _eval_entries(
-                predictor, probe, 1, activation="CID", cand_cache=suite_cache
+                predictor, probe, 1, activation="CID", cand_cache=None
             )
             max_diff = 0.0
             for bs in (16, 64):
                 alt_reads = _eval_entries(
-                    predictor, probe, bs, activation="CID", cand_cache=suite_cache
+                    predictor, probe, bs, activation="CID", cand_cache=None
                 )
                 for (_, r_c), (_, a_c) in zip(ref_reads, alt_reads, strict=True):
                     for (_, rs, _), (_, as_, _) in zip(r_c, a_c, strict=True):

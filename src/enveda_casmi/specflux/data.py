@@ -9,6 +9,7 @@ import polars as pl
 import torch
 from rdkit import Chem
 from rdkit.Chem import AllChem, Descriptors
+from rdkit.Chem.MolStandardize import rdMolStandardize
 from torch.utils.data import Dataset, Sampler
 
 from enveda_casmi.chemistry import SHIFTS, metric_key, morgan_generator, split_hash
@@ -138,20 +139,20 @@ def _corrected_monomer_adducts(rows: pl.DataFrame, max_ppm: float) -> pl.DataFra
     )
 
 
-def _add_smiles_keys(smiles: str | None, banned: set[str]) -> None:
-    if not smiles:
-        return
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is not None:
-        try:
-            ik = Chem.MolToInchiKey(mol)
-            if ik and len(ik) >= 14:
-                banned.add(ik[:14])
-        except (ValueError, RuntimeError):
-            pass
-    mk = metric_key(smiles)
-    if mk and len(mk) >= 14:
-        banned.add(mk[:14])
+TAUTOMER_ENUM = rdMolStandardize.TautomerEnumerator()
+TAUTOMER_ENUM.SetMaxTautomers(64)
+TAUTOMER_ENUM.SetMaxTransforms(64)
+
+
+def _bounded_tautomer_ik14(mol: Chem.Mol) -> str | None:
+    try:
+        m_copy = Chem.Mol(mol)
+        Chem.RemoveStereochemistry(m_copy)
+        canon = TAUTOMER_ENUM.Canonicalize(m_copy)
+        ik = Chem.MolToInchiKey(canon)
+        return ik[:14] if ik and len(ik) >= 14 else None
+    except (ValueError, RuntimeError, TypeError):
+        return None
 
 
 def banned_keys_for_fold(
@@ -176,36 +177,58 @@ def banned_keys_for_fold(
             banned.add(rk[:14])
 
     ood_path = find_prepared_dir(data_root, "bench-ood-keys") / "keys.parquet"
-    if ood_path.exists():
-        for ik in (
-            pl.read_parquet(ood_path, columns=["ik14"])["ik14"].drop_nulls().to_list()
-        ):
-            if len(ik) >= 14:
-                banned.add(ik[:14])
+    if not ood_path.exists():
+        raise FileNotFoundError(f"Missing required OOD keys file: {ood_path}")
+    for ik in (
+        pl.read_parquet(ood_path, columns=["ik14"])["ik14"].drop_nulls().to_list()
+    ):
+        if len(ik) >= 14:
+            banned.add(ik[:14])
 
-    for bench in ("bench-ead", "bench-multims2", "bench-ext"):
-        mol_path = data_root / "prepared" / bench / "molecules.parquet"
-        if mol_path.exists():
-            bmols = pl.read_parquet(mol_path, columns=["metric_key", "smiles"])
-            for mk, smi in bmols.iter_rows():
-                if mk and len(mk) >= 14:
-                    banned.add(mk[:14])
-                _add_smiles_keys(smi, banned)
-
+    precomputed_smis: dict[str, str] = {}
     for tm_bench in ("bench-main", "bench-ead-confirm"):
         meta_path = (
             outputs_root / "experiments" / "team-merge" / tm_bench / "metadata.parquet"
         )
-        if meta_path.exists():
-            meta = pl.read_parquet(
-                meta_path,
-                columns=["metric_key", "raw_ik14", "metric_key_rdkit26", "smiles"],
+        if not meta_path.exists():
+            raise FileNotFoundError(
+                f"Missing required team-merge OOD metadata: {meta_path}"
             )
-            for mk, rik, mk26, smi in meta.iter_rows():
-                for val in (mk, rik, mk26):
-                    if val and len(val) >= 14:
-                        banned.add(val[:14])
-                _add_smiles_keys(smi, banned)
+        meta = pl.read_parquet(
+            meta_path,
+            columns=["metric_key", "raw_ik14", "metric_key_rdkit26", "smiles"],
+        )
+        for mk, rik, mk26, smi in meta.iter_rows():
+            for val in (mk, rik, mk26):
+                if val and len(val) >= 14:
+                    banned.add(val[:14])
+            if smi and mk26 and len(mk26) >= 14:
+                precomputed_smis[smi] = mk26[:14]
+
+    for bench in ("bench-ead", "bench-multims2", "bench-ext"):
+        mol_path = data_root / "prepared" / bench / "molecules.parquet"
+        if not mol_path.exists():
+            raise FileNotFoundError(f"Missing required OOD molecules file: {mol_path}")
+        bmols = pl.read_parquet(mol_path, columns=["metric_key", "smiles"])
+        for mk, smi in bmols.iter_rows():
+            if mk and len(mk) >= 14:
+                banned.add(mk[:14])
+            if not smi:
+                continue
+            if smi in precomputed_smis:
+                banned.add(precomputed_smis[smi])
+            mol = Chem.MolFromSmiles(smi)
+            if mol is not None:
+                try:
+                    ik = Chem.MolToInchiKey(mol)
+                    if ik and len(ik) >= 14:
+                        banned.add(ik[:14])
+                except (ValueError, RuntimeError):
+                    pass
+                if smi not in precomputed_smis:
+                    tik = _bounded_tautomer_ik14(mol)
+                    if tik is not None:
+                        banned.add(tik)
 
     all_rows = roles.select(["metric_key", "raw_keys"]).to_dicts()
     while True:
@@ -309,8 +332,11 @@ def load_multims2_mgf(
             mk = metric_key(smi)
             mol = Chem.MolFromSmiles(smi)
             mass_val = float(Descriptors.ExactMolWt(mol)) if mol is not None else 0.0
-            smiles_cache[smi] = (mk, mass_val)
-        mk, mass_val = smiles_cache[smi]
+            canon_smi = (
+                Chem.MolToSmiles(mol, isomericSmiles=False) if mol is not None else smi
+            )
+            smiles_cache[smi] = (mk, mass_val, canon_smi)
+        mk, mass_val, canon_smi = smiles_cache[smi]
         if mk is None or len(mk) < 14 or mk[:14] in banned_keys:
             return
         if not ik14:
@@ -357,7 +383,7 @@ def load_multims2_mgf(
         )
         records.append(
             {
-                "smiles": smi,
+                "smiles": canon_smi,
                 "metric_key": mk,
                 "inchikey14": ik14,
                 "adduct_id": adduct_id,
@@ -642,8 +668,10 @@ def load_fold_training_bundles(
     include_multims2: bool = True,
     max_raw_rows: int | None = None,
     outputs_root: Path | None = None,
+    banned: set[str] | None = None,
 ) -> SpectrumBundleStore:
-    banned = banned_keys_for_fold(fold, data_root, outputs_root=outputs_root)
+    if banned is None:
+        banned = banned_keys_for_fold(fold, data_root, outputs_root=outputs_root)
     spec_dir = find_prepared_dir(data_root, "spectra-v3")
     struct_dir = find_prepared_dir(data_root, "structures-v2")
     roles_dir = find_prepared_dir(data_root, "roles-v2")
@@ -715,18 +743,25 @@ def load_fold_training_bundles(
             .drop("peak_hash")
         )
 
-    mol_info_cache: dict[str, tuple[int, bool]] = {}
+    mol_info_cache: dict[str, tuple[int, bool, str]] = {}
 
-    def mol_info(smi: str) -> tuple[int, bool]:
+    def mol_info(smi: str) -> tuple[int, bool, str]:
         if smi not in mol_info_cache:
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
-                mol_info_cache[smi] = (0, False)
+                mol_info_cache[smi] = (0, False, "")
             else:
+                raw_ik14 = ""
+                try:
+                    ik = Chem.MolToInchiKey(mol)
+                    if ik and len(ik) >= 14:
+                        raw_ik14 = ik[:14]
+                except (ValueError, RuntimeError):
+                    pass
                 mol = Chem.RemoveHs(mol)
                 n = mol.GetNumAtoms() if len(Chem.GetMolFrags(mol)) == 1 else 0
                 n_free = all(a.GetAtomicNum() != 7 for a in mol.GetAtoms())
-                mol_info_cache[smi] = (n, n_free)
+                mol_info_cache[smi] = (n, n_free, raw_ik14)
         return mol_info_cache[smi]
 
     rows: list[dict] = []
@@ -748,8 +783,8 @@ def load_fold_training_bundles(
             "peak_shift",
         ]
     ).iter_rows(named=True):
-        n_at, is_n_free = mol_info(r["smiles"])
-        if n_at < 1 or n_at > 96:
+        n_at, is_n_free, raw_ik14 = mol_info(r["smiles"])
+        if n_at < 1 or n_at > 96 or (raw_ik14 and raw_ik14 in banned):
             continue
         rows.append(
             {
@@ -783,23 +818,36 @@ def load_fold_training_bundles(
         mplex_dir = find_prepared_dir(data_root, "multiplex-v2")
         mplex_mzs = np.load(mplex_dir / "mzs.npy", mmap_mode="r")
         mplex_ints = np.load(mplex_dir / "intensities.npy", mmap_mode="r")
-        mplex_structs = pl.read_parquet(
-            mplex_dir / "structures" / "structures.parquet",
-            columns=["structure", "smiles"],
+        base_structs = pl.read_parquet(
+            struct_dir / "structures.parquet",
+            columns=["structure", "metric_key", "smiles"],
         ).with_columns(pl.col("structure").cast(pl.Int64))
-        mplex = (
-            pl.read_parquet(mplex_dir / "spectra.parquet")
-            .filter(
-                pl.col("isomer_free"),
-                pl.col("adduct_id").is_in(list(range(len(TEST_ADDUCTS)))),
-                pl.col("count") >= MIN_PEAKS,
-                ~pl.col("metric_key").str.slice(0, 14).is_in(list(banned)),
-                ((pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6)
-                <= MAX_PRECURSOR_PPM,
-            )
-            .join(mplex_structs, on="structure", how="inner")
-            .sort("row")
+        struct_offset = len(base_structs)
+        mp_extra = pl.read_parquet(
+            mplex_dir / "structures" / "structures.parquet",
+            columns=["structure", "metric_key", "smiles"],
+        ).with_columns(pl.col("structure").cast(pl.Int64) + struct_offset)
+        stacked_structs = pl.concat([base_structs, mp_extra]).rename(
+            {"metric_key": "struct_metric_key"}
         )
+        mplex_all = pl.read_parquet(mplex_dir / "spectra.parquet").filter(
+            pl.col("isomer_free")
+        )
+        mplex_joined = mplex_all.join(stacked_structs, on="structure", how="inner")
+        assert len(mplex_joined) == len(mplex_all), (
+            f"multiplex stacked join mismatch: {len(mplex_joined)} != {len(mplex_all)}"
+        )
+        assert int(
+            (mplex_joined["metric_key"] == mplex_joined["struct_metric_key"]).sum()
+        ) == len(mplex_joined), "multiplex stacked join metric_key mismatch"
+        mplex = mplex_joined.filter(
+            pl.col("adduct_id").is_in(list(range(len(TEST_ADDUCTS)))),
+            pl.col("count") >= MIN_PEAKS,
+            ~pl.col("metric_key").str.slice(0, 14).is_in(list(banned)),
+            ~pl.col("struct_metric_key").str.slice(0, 14).is_in(list(banned)),
+            ((pl.col("neutral_mass") - pl.col("mass")).abs() / pl.col("mass") * 1e6)
+            <= MAX_PRECURSOR_PPM,
+        ).sort("row")
         for r in mplex.select(
             [
                 "row",
@@ -813,8 +861,8 @@ def load_fold_training_bundles(
                 "precursor_mz",
             ]
         ).iter_rows(named=True):
-            n_at, is_n_free = mol_info(r["smiles"])
-            if n_at < 1 or n_at > 96:
+            n_at, is_n_free, raw_ik14 = mol_info(r["smiles"])
+            if n_at < 1 or n_at > 96 or (raw_ik14 and raw_ik14 in banned):
                 continue
             rows.append(
                 {
@@ -855,8 +903,8 @@ def load_fold_training_bundles(
         if mgf_path.exists():
             ms2_df, extra_mzs, extra_ints = load_multims2_mgf(mgf_path, banned)
             for idx, r in enumerate(ms2_df.iter_rows(named=True)):
-                n_at, is_n_free = mol_info(r["smiles"])
-                if n_at < 1 or n_at > 96:
+                n_at, is_n_free, raw_ik14 = mol_info(r["smiles"])
+                if n_at < 1 or n_at > 96 or (raw_ik14 and raw_ik14 in banned):
                     continue
                 rows.append(
                     {
@@ -975,10 +1023,12 @@ def mine_channel_c_vocab(
     max_spectra: int = 12_000,
     seed: int = 42,
     outputs_root: Path | None = None,
+    banned: set[str] | None = None,
 ) -> ChannelCVocab:
     from collections import Counter
 
-    banned = banned_keys_for_fold(fold, data_root, outputs_root=outputs_root)
+    if banned is None:
+        banned = banned_keys_for_fold(fold, data_root, outputs_root=outputs_root)
     spec_dir = find_prepared_dir(data_root, "spectra-v3")
     struct_dir = find_prepared_dir(data_root, "structures-v2")
     roles_dir = find_prepared_dir(data_root, "roles-v2")
@@ -1172,9 +1222,8 @@ def featurize_candidate_bundle(
     activation_id: int,
     instrument_id: int,
     vocab_c: ChannelCVocab | None,
-    canonicalize: bool = False,
 ) -> tuple[MolGraph, CleavedMol, SparseSpecLayout] | None:
-    graph = featurize_molecule(smiles, canonicalize=canonicalize)
+    graph = featurize_molecule(smiles)
     if graph is None:
         return None
     cleaved = cleave_lability_sorted(graph)
@@ -1324,7 +1373,7 @@ class BucketedBundleSampler(Sampler[list[tuple[int, int]]]):
                 chunk = chosen[pos[s : s + bs]]
                 batches.append(
                     [
-                        (int(idx), epoch * 1_000_000 + step * 1024 + j)
+                        (int(idx), epoch * 100_000_000 + step * 1024 + j)
                         for j, idx in enumerate(chunk)
                     ]
                 )
@@ -1340,9 +1389,9 @@ class BucketedBundleSampler(Sampler[list[tuple[int, int]]]):
 
     def __iter__(self):
         batches = self._plan_epoch(self.epoch)
+        yield from batches
         if not self.deterministic:
             self.epoch += 1
-        yield from batches
 
 
 def collate_candidate_graphs(items: list[dict]) -> dict:
@@ -1560,10 +1609,6 @@ class Stage2ListDataset(Dataset):
         self.vocab_c = vocab_c
         self.dropout_rate = dropout_rate
         self.seed = seed
-        self.epoch = 0
-
-    def set_epoch(self, epoch: int) -> None:
-        self.epoch = epoch
 
     def max_atoms_at(self, idx: int) -> int:
         b_idx, _, _ = self.isomer_lists[idx]
@@ -1576,7 +1621,7 @@ class Stage2ListDataset(Dataset):
         if isinstance(item_key, tuple):
             idx, draw_epoch = item_key
         else:
-            idx, draw_epoch = int(item_key), self.epoch
+            idx, draw_epoch = int(item_key), 0
         b_idx, _, decoy_smiles = self.isomer_lists[idx]
         b = self.store.bundles[b_idx]
         rng = np.random.default_rng(self.seed + draw_epoch * 1_000_003 + idx)
@@ -1644,12 +1689,14 @@ class Stage2BucketedSampler(Sampler[list[tuple[int, int]]]):
 
     @staticmethod
     def _queries_for_width(width: int, base_q: int) -> int:
+        if width <= 32:
+            return max(1, round(base_q * 0.625))
         if width <= 48:
-            return max(1, base_q)
-        if width <= 64:
             return max(1, base_q // 2)
+        if width <= 64:
+            return max(1, base_q // 3)
         if width <= 80:
-            return max(1, base_q // 4)
+            return max(1, base_q // 5)
         return max(1, base_q // 8)
 
     def set_epoch(self, epoch: int) -> None:
@@ -1688,9 +1735,9 @@ class Stage2BucketedSampler(Sampler[list[tuple[int, int]]]):
 
     def __iter__(self):
         batches = self._plan_epoch(self.epoch)
+        yield from batches
         if not self.deterministic:
             self.epoch += 1
-        yield from batches
 
 
 def collate_stage2(items: list[dict]) -> dict:
@@ -1709,9 +1756,6 @@ def collate_stage2(items: list[dict]) -> dict:
 
     graph_batch = collate_candidate_graphs(flat_cands)
     spec_fields = _collate_spectra_fields(items)
-    spec_fields["has_missing_ce"] = spec_fields["has_missing_ce"] or bool(
-        (graph_batch["activation_id"] == 1).any()
-    )
     out = {
         "graph_batch": graph_batch,
         "cand_valid": cand_valid,
@@ -1731,14 +1775,14 @@ def _regioisomer_edits(
     out: list[str] = []
     seen = {mk14}
     for rxn_inv, rxn_fwd in _compiled_regio_pairs():
-        prods = rxn_inv.RunReactants((mol,))
+        prods = rxn_inv.RunReactants((mol,), maxProducts=12)
         for prod_tuple in prods:
             inter = prod_tuple[0]
             try:
                 Chem.SanitizeMol(inter)
             except (ValueError, RuntimeError):
                 continue
-            re_prods = rxn_fwd.RunReactants((inter,))
+            re_prods = rxn_fwd.RunReactants((inter,), maxProducts=12)
             for rp_tuple in re_prods:
                 cand = rp_tuple[0]
                 try:
@@ -1747,17 +1791,22 @@ def _regioisomer_edits(
                     continue
                 if len(Chem.GetMolFrags(cand)) != 1 or cand.GetNumAtoms() > 96:
                     continue
-                cand_smi = Chem.MolToSmiles(cand)
-                cand_mk = metric_key(cand_smi)
-                if (
-                    cand_mk is not None
-                    and cand_mk[:14] not in seen
-                    and cand_mk[:14] not in banned
-                ):
-                    seen.add(cand_mk[:14])
-                    out.append(cand_smi)
-                    if len(out) >= max_edits:
-                        return out
+                try:
+                    raw_ik = Chem.MolToInchiKey(cand)
+                    raw_ik14 = raw_ik[:14] if raw_ik and len(raw_ik) >= 14 else ""
+                except (ValueError, RuntimeError):
+                    raw_ik14 = ""
+                if raw_ik14 and (raw_ik14 in seen or raw_ik14 in banned):
+                    continue
+                cand_mk14 = _bounded_tautomer_ik14(cand)
+                if cand_mk14 is None or cand_mk14 in seen or cand_mk14 in banned:
+                    continue
+                seen.add(cand_mk14)
+                if raw_ik14:
+                    seen.add(raw_ik14)
+                out.append(Chem.MolToSmiles(cand, isomericSmiles=False))
+                if len(out) >= max_edits:
+                    return out
     return out
 
 
@@ -1816,7 +1865,7 @@ def mine_stage2_hard_isomers(
             )
         return formula_cache[smi]
 
-    results: list[tuple[str, list[str]]] = []
+    pending: list[tuple[dict, list[str]]] = []
     for b_idx in indices.tolist():
         b = store.bundles[b_idx]
         mbin = math.floor(b["mass"] * 2000.0 + 0.5)
@@ -1852,33 +1901,54 @@ def mine_stage2_hard_isomers(
         for rs in regio:
             if rs not in cands and get_formula(rs) == truth_form:
                 cands.append(rs)
-        if not cands:
-            continue
-        if predictor is not None and len(cands) > keep_k:
-            queries = []
-            for sp in b["spectra"]:
-                raw_m, raw_i = store.get_spectrum_peaks(
-                    sp["source"], sp["row"], sp.get("peak_shift", 0.0)
+        if cands:
+            pending.append((b, cands))
+
+    results: list[tuple[str, list[str]]] = []
+    if predictor is None:
+        for b, cands in pending:
+            results.append((b["bundle_key"], cands[:keep_k]))
+        return results
+
+    chunk_size = 2000
+    for c_start in range(0, len(pending), chunk_size):
+        p_chunk = pending[c_start : c_start + chunk_size]
+        chunk_smis = sorted(
+            {smi for _, cands in p_chunk if len(cands) > keep_k for smi in cands}
+        )
+        chunk_cache = (
+            predictor.prepare_candidate_cache(chunk_smis, batch_size=64)
+            if chunk_smis
+            else None
+        )
+        for b, cands in p_chunk:
+            if len(cands) > keep_k and chunk_cache is not None:
+                queries = []
+                for sp in b["spectra"]:
+                    raw_m, raw_i = store.get_spectrum_peaks(
+                        sp["source"], sp["row"], sp.get("peak_shift", 0.0)
+                    )
+                    queries.append(
+                        {
+                            "mzs": raw_m,
+                            "intensities": raw_i,
+                            "ce_steps": sp["ce_steps"],
+                            "adduct": TEST_ADDUCTS[b["adduct_id"]],
+                            "activation": ACTIVATION_CLASSES[b["activation_id"]],
+                            "instrument": INSTRUMENT_CLASSES[b["instrument_id"]],
+                            "timstof": b["instrument_id"] == 1,
+                            "precursor_mz": sp["precursor_mz"],
+                        }
+                    )
+                cand_scores, _ = predictor.score_smiles_against_queries(
+                    cands, queries, cache=chunk_cache
                 )
-                queries.append(
-                    {
-                        "mzs": raw_m,
-                        "intensities": raw_i,
-                        "ce_steps": sp["ce_steps"],
-                        "adduct": TEST_ADDUCTS[b["adduct_id"]],
-                        "activation": ACTIVATION_CLASSES[b["activation_id"]],
-                        "instrument": INSTRUMENT_CLASSES[b["instrument_id"]],
-                        "timstof": b["instrument_id"] == 1,
-                        "precursor_mz": sp["precursor_mz"],
-                    }
-                )
-            cand_scores, _ = predictor.score_smiles_against_queries(cands, queries)
-            order = np.argsort(-cand_scores)[:keep_k]
-            picked = [cands[i] for i in order]
-        else:
-            picked = cands[:keep_k]
-        if picked:
-            results.append((b["bundle_key"], picked))
+                order = np.argsort(-cand_scores)[:keep_k]
+                picked = [cands[i] for i in order]
+            else:
+                picked = cands[:keep_k]
+            if picked:
+                results.append((b["bundle_key"], picked))
     return results
 
 

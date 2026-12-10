@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 from rdkit import Chem, RDLogger
 
-from enveda_casmi.chemistry import ADDUCT_SHIFTS, ELEMENTS, canonical_molecule
+from enveda_casmi.chemistry import ADDUCT_SHIFTS, ELEMENTS
 from enveda_casmi.formulas import EXACT_MASSES, formula_keys
 
 RDLogger.DisableLog("rdApp.*")
@@ -223,12 +223,13 @@ NL_SPECS = (
 )
 
 NUM_NL = len(NL_SPECS)
-NUM_NL_SLOTS = 1 + NUM_NL
+ADDUCT_DISSOC_NL_IDX = 1 + NUM_NL
+NUM_NL_SLOTS = 2 + NUM_NL
 
-NL_NAMES = ("direct", *(name for name, _, _, _ in NL_SPECS))
+NL_NAMES = ("direct", *(name for name, _, _, _ in NL_SPECS), "adduct_dissoc")
 NL_FORMULA_VECS = np.zeros((NUM_NL_SLOTS, len(ELEM_ORDER)), dtype=np.int16)
 NL_MASSES = np.zeros(NUM_NL_SLOTS, dtype=np.float64)
-NL_MODES = ("direct", *(mode for _, _, mode, _ in NL_SPECS))
+NL_MODES = ("direct", *(mode for _, _, mode, _ in NL_SPECS), "adduct_dissoc")
 NL_COMPILED_SMARTS = [()]
 for _nl_idx, (_, _fdict, _, _smarts) in enumerate(NL_SPECS, start=1):
     for _e, _cnt in _fdict.items():
@@ -237,6 +238,9 @@ for _nl_idx, (_, _fdict, _, _smarts) in enumerate(NL_SPECS, start=1):
         sum(ELEM_MASS_MAP[_e] * _cnt for _e, _cnt in _fdict.items())
     )
     NL_COMPILED_SMARTS.append(tuple(Chem.MolFromSmarts(_s) for _s in _smarts))
+NL_COMPILED_SMARTS.append(())
+
+PRIMARY_DISSOC_ADDUCTS = frozenset((1, 8, 9))
 
 FRAG_SCALARS_DIM = 10
 LABEL_SALT = np.uint64(0x9E3779B97F4A7C15)
@@ -329,19 +333,11 @@ def _atom_exact_mass(atom: Chem.Atom, sym: str) -> float:
     return float(atom.GetMass())
 
 
-def featurize_molecule(smiles: str, canonicalize: bool = False) -> MolGraph | None:
-    if canonicalize:
-        raw = canonical_molecule(smiles)
-        if raw is None:
-            try:
-                raw = Chem.MolFromSmiles(smiles)
-            except (ValueError, RuntimeError, TypeError):
-                return None
-    else:
-        try:
-            raw = Chem.MolFromSmiles(smiles)
-        except (ValueError, RuntimeError, TypeError):
-            return None
+def featurize_molecule(smiles: str) -> MolGraph | None:
+    try:
+        raw = Chem.MolFromSmiles(smiles)
+    except (ValueError, RuntimeError, TypeError):
+        return None
     if raw is None:
         return None
     try:
@@ -484,7 +480,7 @@ def _extract_nl_mask(
     m_nl = np.zeros((num_frags, NUM_NL_SLOTS), dtype=bool)
     m_nl[:, 0] = True
 
-    for nl_idx in range(1, NUM_NL_SLOTS):
+    for nl_idx in range(1, 1 + NUM_NL):
         pats = NL_COMPILED_SMARTS[nl_idx]
         mode = NL_MODES[nl_idx]
         nl_vec = NL_FORMULA_VECS[nl_idx]
@@ -745,15 +741,27 @@ def build_sparse_layout(
     is_direct = (f_arr > 0) & (k_arr == 0)
     is_nl = k_arr > 0
 
-    order = np.concatenate(
-        [
-            np.flatnonzero(is_prec),
-            np.flatnonzero(is_direct),
-            np.flatnonzero(is_nl),
-        ]
-    )[:K_ACT_MAX]
-    active_frag_idx = f_arr[order].astype(np.int16)
-    active_nl_idx = k_arr[order].astype(np.int16)
+    prec_idx = np.flatnonzero(is_prec)
+    if adduct_id in PRIMARY_DISSOC_ADDUCTS:
+        dissoc_f = np.array([0], dtype=np.int64)
+        dissoc_k = np.array([ADDUCT_DISSOC_NL_IDX], dtype=np.int64)
+        rest_order = np.concatenate([np.flatnonzero(is_direct), np.flatnonzero(is_nl)])
+        active_frag_idx = np.concatenate(
+            [f_arr[prec_idx], dissoc_f, f_arr[rest_order]]
+        )[:K_ACT_MAX].astype(np.int16)
+        active_nl_idx = np.concatenate([k_arr[prec_idx], dissoc_k, k_arr[rest_order]])[
+            :K_ACT_MAX
+        ].astype(np.int16)
+    else:
+        order = np.concatenate(
+            [
+                prec_idx,
+                np.flatnonzero(is_direct),
+                np.flatnonzero(is_nl),
+            ]
+        )[:K_ACT_MAX]
+        active_frag_idx = f_arr[order].astype(np.int16)
+        active_nl_idx = k_arr[order].astype(np.int16)
     active_is_prec = (active_frag_idx == 0) & (active_nl_idx == 0)
 
     k_act = len(active_frag_idx)
@@ -812,11 +820,18 @@ def build_sparse_layout(
     if precursor_mz > MIN_ION_MASS:
         ab_valid[0, 0, dh0_idx] = True
         mzs[0, 0, dh0_idx] = precursor_mz
-    if adduct_id in (1, 4, 5, 8, 9):
+    if (
+        adduct_id in PRIMARY_DISSOC_ADDUCTS
+        and k_act > 1
+        and int(active_nl_idx[1]) == ADDUCT_DISSOC_NL_IDX
+    ):
+        ab_valid[1, :, :] = False
         dissoc_mz = cleaved.graph.neutral_mass + float(c_shifts[0])
-        if MIN_ION_MASS < dissoc_mz <= max_mz:
-            ab_valid[0, 1, dh0_idx] = True
-            mzs[0, 1, dh0_idx] = dissoc_mz
+        if MIN_ION_MASS < dissoc_mz <= max_mz and int(eff_parent_fc[0]) >= int(
+            c_deprot[0]
+        ):
+            ab_valid[1, 0, dh0_idx] = True
+            mzs[1, 0, dh0_idx] = dissoc_mz
 
     ab_keys_sorted = np.zeros(0, dtype=np.int64)
     if vocab_c is not None and vocab_c.total_vocab > 0:
@@ -882,8 +897,11 @@ def build_sparse_layout(
             )
             return ~hit
 
+        min_h = int(c_deprot[0])
         if vocab_c.num_frags > 0:
-            ok_f = np.all(vocab_c.frag_formulas <= eff_parent_fc[None, :], axis=1)
+            ok_f = np.all(vocab_c.frag_formulas <= eff_parent_fc[None, :], axis=1) & (
+                vocab_c.frag_formulas[:, 0] >= min_h
+            )
             if ok_f.any():
                 cand_idx = np.flatnonzero(ok_f)
                 cand_keys = formula_keys(vocab_c.frag_formulas[cand_idx])
@@ -900,9 +918,11 @@ def build_sparse_layout(
         if vocab_c.num_nls > 0:
             nl_parent_fc = eff_parent_fc
             nl_base_mass = cleaved.graph.neutral_mass - prec_h2o * H2O_MASS
-            ok_nl = np.all(
-                cleaved.graph.parent_formula >= prec_h2o * H2O_FORMULA
-            ) & np.all(vocab_c.nl_formulas <= nl_parent_fc[None, :], axis=1)
+            ok_nl = (
+                np.all(cleaved.graph.parent_formula >= prec_h2o * H2O_FORMULA)
+                & np.all(vocab_c.nl_formulas <= nl_parent_fc[None, :], axis=1)
+                & ((nl_parent_fc[0] - vocab_c.nl_formulas[:, 0]) >= min_h)
+            )
             if ok_nl.any():
                 cand_idx = np.flatnonzero(ok_nl)
                 cand_mzs = (nl_base_mass - vocab_c.nl_masses[cand_idx]) + primary_shift

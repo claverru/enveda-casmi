@@ -17,6 +17,7 @@ from enveda_casmi.chemistry import metric_key
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.modeling.graph_encoder import load_graph_encoder
 from enveda_casmi.specflux.chemistry import (
+    ADDUCT_DISSOC_NL_IDX,
     ADDUCT_TO_ID,
     CARRIER_H2O_LOSS,
     DH_VALUES,
@@ -31,6 +32,7 @@ from enveda_casmi.specflux.chemistry import (
 )
 from enveda_casmi.specflux.data import (
     Stage1BundleDataset,
+    Stage2BucketedSampler,
     Stage2ListDataset,
     _regioisomer_edits,
     banned_keys_for_fold,
@@ -40,6 +42,7 @@ from enveda_casmi.specflux.data import (
     load_fold_training_bundles,
     mine_channel_c_vocab,
     split_val_bundles,
+    width_scaled_batch_size,
 )
 from enveda_casmi.specflux.inference import SpecFluxPredictor
 from enveda_casmi.specflux.model import (
@@ -218,39 +221,67 @@ def _check_coconut_mw500_dropout(
     }
 
 
-def _check_p0_p1_regressions(store, data_root: Path) -> None:
-    banned = store.banned_keys
-    train_mks = {b["mk14"] for b in store.bundles} | {
-        b["inchikey14"] for b in store.bundles
-    }
-    for bench in ("bench-ead", "bench-multims2", "bench-ext"):
-        mp = data_root / "prepared" / bench / "molecules.parquet"
-        if mp.exists():
+def _check_p0_p1_regressions(
+    store, vocab_c, data_root: Path, graph_weights: Path
+) -> None:
+    banned_f1 = banned_keys_for_fold(
+        1, data_root, outputs_root=data_root.parent / "outputs"
+    )
+    store_f1 = load_fold_training_bundles(
+        1,
+        data_root,
+        include_multiplex=True,
+        include_multims2=False,
+        max_raw_rows=10_000,
+        outputs_root=data_root.parent / "outputs",
+        banned=banned_f1,
+    )
+    for chk_banned, chk_store, fold_lbl in (
+        (store.banned_keys, store, "fold-0"),
+        (banned_f1, store_f1, "fold-1"),
+    ):
+        train_mks = {b["mk14"] for b in chk_store.bundles} | {
+            b["inchikey14"] for b in chk_store.bundles
+        }
+        for bench in ("bench-ead", "bench-multims2", "bench-ext"):
+            mp = data_root / "prepared" / bench / "molecules.parquet"
             for smi, mk in pl.read_parquet(
                 mp, columns=["smiles", "metric_key"]
             ).iter_rows():
-                cmk = metric_key(smi)
-                assert mk[:14] not in train_mks, f"Leak {bench} metric_key {mk}"
-                if cmk:
-                    assert cmk[:14] not in train_mks, f"Leak {bench} canonical {cmk}"
-    for tm in ("bench-main", "bench-ead-confirm"):
-        mp = (
-            data_root.parent
-            / "outputs"
-            / "experiments"
-            / "team-merge"
-            / tm
-            / "metadata.parquet"
-        )
-        if mp.exists():
-            for mk, mk26, smi in pl.read_parquet(
-                mp, columns=["metric_key", "metric_key_rdkit26", "smiles"]
+                assert mk[:14] not in train_mks, f"Leak {fold_lbl} {bench} {mk}"
+                assert mk[:14] in chk_banned
+                mol = Chem.MolFromSmiles(smi)
+                if mol is not None:
+                    ik = Chem.MolToInchiKey(mol)[:14]
+                    assert ik not in train_mks, f"Leak {fold_lbl} {bench} raw {ik}"
+        for tm in ("bench-main", "bench-ead-confirm"):
+            mp = (
+                data_root.parent
+                / "outputs"
+                / "experiments"
+                / "team-merge"
+                / tm
+                / "metadata.parquet"
+            )
+            for mk, rik, mk26 in pl.read_parquet(
+                mp, columns=["metric_key", "raw_ik14", "metric_key_rdkit26"]
             ).iter_rows():
-                assert mk[:14] not in train_mks, f"Leak {tm} mk {mk}"
-                assert mk26[:14] not in train_mks, f"Leak {tm} mk26 {mk26}"
-                cmk = metric_key(smi)
-                if cmk:
-                    assert cmk[:14] not in train_mks, f"Leak {tm} canonical {cmk}"
+                for v in (mk, rik, mk26):
+                    if v and len(v) >= 14:
+                        assert v[:14] not in train_mks, f"Leak {fold_lbl} {tm} {v}"
+                        assert v[:14] in chk_banned
+
+    tmp_miss = Path(tempfile.mkdtemp(prefix="specflux_miss_"))
+    try:
+        try:
+            banned_keys_for_fold(0, data_root, outputs_root=tmp_miss)
+            raise AssertionError("Expected FileNotFoundError on missing team-merge")
+        except FileNotFoundError:
+            pass
+    finally:
+        shutil.rmtree(tmp_miss, ignore_errors=True)
+
+    banned = store.banned_keys
 
     for b in store.bundles[:100]:
         edits = _regioisomer_edits(b["smiles"], b["mk14"], banned, max_edits=2)
@@ -269,10 +300,87 @@ def _check_p0_p1_regressions(store, data_root: Path) -> None:
     ly_nh4 = build_sparse_layout(cl_gluc, ADDUCT_TO_ID["[M+NH4]+"], 0, None)
     mh_pos = gluc.neutral_mass + PROTON_MASS
     assert np.min(np.abs(ly_nh4.bin_mz - mh_pos)) < 1e-4
+    assert ly_nh4.active_nl_idx[1] == ADDUCT_DISSOC_NL_IDX
+    assert not ly_nh4.active_is_prec[1]
 
     ly_cl = build_sparse_layout(cl_gluc, ADDUCT_TO_ID["[M+Cl]-"], 0, None)
     mh_neg = gluc.neutral_mass - PROTON_MASS
     assert np.min(np.abs(ly_cl.bin_mz - mh_neg)) < 1e-4
+    assert ly_cl.active_nl_idx[1] == ADDUCT_DISSOC_NL_IDX
+    assert not ly_cl.active_is_prec[1]
+
+    ly_na = build_sparse_layout(cl_gluc, ADDUCT_TO_ID["[M+Na]+"], 0, None)
+    ly_k = build_sparse_layout(cl_gluc, ADDUCT_TO_ID["[M+K]+"], 0, None)
+    assert ADDUCT_DISSOC_NL_IDX not in ly_na.active_nl_idx
+    assert ADDUCT_DISSOC_NL_IDX not in ly_k.active_nl_idx
+    assert np.min(np.abs(ly_na.bin_mz - mh_pos)) > 1e-2
+    assert np.min(np.abs(ly_k.bin_mz - mh_pos)) > 1e-2
+
+    m_curve_test = SpecFluxModel(
+        SpecFluxConfig(
+            graph_weights=graph_weights,
+            vocab_c_size=max(1, vocab_c.total_vocab),
+            grad_checkpointing=False,
+        ),
+        pretrained=False,
+    ).eval()
+    item_nh4 = {
+        "graph": gluc,
+        "cleaved": cl_gluc,
+        "layout": ly_nh4,
+        "adduct_id": ADDUCT_TO_ID["[M+NH4]+"],
+        "activation_id": 0,
+        "instrument_id": 0,
+        "obs_mzs": [np.array([mh_pos], dtype=np.float32)],
+        "obs_probs": [np.array([1.0], dtype=np.float32)],
+        "ce_steps": [[5.0, 60.0]],
+        "prec_surv": [0.1],
+        "tau_m": [0.01],
+        "precursor_mz": gluc.neutral_mass
+        + float(PRECURSOR_SHIFT_TABLE[ADDUCT_TO_ID["[M+NH4]+"]]),
+    }
+    b_nh4 = collate_stage1([item_nh4])
+    with torch.no_grad():
+        mg_d, nd_d, ed_d = m_curve_test.encode_candidates(
+            b_nh4["atoms"],
+            b_nh4["charges"],
+            b_nh4["bonds"],
+            b_nh4["hydrogens"],
+            b_nh4["atom_exact_masses"],
+            b_nh4["atom_mask"],
+        )
+        ab_d, c_d = m_curve_test.predict_condition_params(mg_d, nd_d, ed_d, b_nh4)
+        out_low = m_curve_test.evaluate_energies(
+            ab_d,
+            c_d,
+            b_nh4,
+            torch.tensor([[[5.0]]]),
+            torch.tensor([[[1.0]]]),
+            use_channel_c=False,
+        )
+        out_hi = m_curve_test.evaluate_energies(
+            ab_d,
+            c_d,
+            b_nh4,
+            torch.tensor([[[60.0]]]),
+            torch.tensor([[[1.0]]]),
+            use_channel_c=False,
+        )
+    dh0_idx = int(np.flatnonzero(DH_VALUES == 0)[0])
+    prec_bin = int(ly_nh4.prec_bin_idx)
+    dissoc_bin = int(ly_nh4.ab_scatter_idx[1, 0, dh0_idx])
+    assert prec_bin != dissoc_bin
+    r_low = float(
+        out_low["p_lin"][0, 0, dissoc_bin]
+        / max(float(out_low["p_lin"][0, 0, prec_bin]), 1e-8)
+    )
+    r_hi = float(
+        out_hi["p_lin"][0, 0, dissoc_bin]
+        / max(float(out_hi["p_lin"][0, 0, prec_bin]), 1e-8)
+    )
+    assert abs(r_low - r_hi) > 1e-3, (
+        f"Dissoc peak still locked to g0 ratio: {r_low} vs {r_hi}"
+    )
 
     chol = featurize_molecule(
         "CC(C)CCC[C@@H](C)[C@H]1CC[C@H]2[C@@H]3CC=C4C[C@@H](O)CC[C@]4(C)[C@H]3CC[C@@]21C"
@@ -285,7 +393,7 @@ def _check_p0_p1_regressions(store, data_root: Path) -> None:
     benz = featurize_molecule("O=C(O)c1ccccc1")
     assert benz is not None
     cl_benz = cleave_lability_sorted(benz)
-    ly_benz = build_sparse_layout(cl_benz, ADDUCT_TO_ID["[M-H]-"], 0, None)
+    ly_benz = build_sparse_layout(cl_benz, ADDUCT_TO_ID["[M-H]-"], 0, vocab_c)
     ai, ci, di = np.nonzero(ly_benz.ab_valid_mask)
     for a_i, c_i, d_i in zip(ai, ci, di, strict=True):
         if a_i == 0:
@@ -299,6 +407,72 @@ def _check_p0_p1_regressions(store, data_root: Path) -> None:
             + int(DH_VALUES[d_i])
         )
         assert rem_h >= 1, f"Negative-H ion generated: rem_h={rem_h}"
+    for vc_idx in ly_benz.c_vocab_idx:
+        if vc_idx < vocab_c.num_frags:
+            assert int(vocab_c.frag_formulas[vc_idx, 0]) >= 1
+        else:
+            nl_i = vc_idx - vocab_c.num_frags
+            assert int(benz.parent_formula[0] - vocab_c.nl_formulas[nl_i, 0]) >= 1
+
+    for w in (32, 48, 64, 80, 96):
+        assert Stage2BucketedSampler._queries_for_width(
+            w, 16
+        ) * 9 <= width_scaled_batch_size(w, 96)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="specflux_load_chk_"))
+    try:
+        try:
+            SpecFluxPredictor.load([tmp_dir], device="cpu", use_fp16=False)
+            raise AssertionError("Expected FileNotFoundError on empty dir")
+        except FileNotFoundError:
+            pass
+        run_ckpt = tmp_dir / "stage1.pt"
+        cfg_chk = SpecFluxConfig(
+            graph_weights=graph_weights,
+            vocab_c_size=vocab_c.total_vocab,
+            grad_checkpointing=False,
+        )
+        torch.save(
+            {
+                "config": cfg_chk.model_dump(mode="json"),
+                "graph_config": m_curve_test.backbone.encoder.config.model_dump(
+                    mode="json"
+                ),
+                "state_dict": m_curve_test.state_dict(),
+                "energy_clf": None,
+                "vocab_c": {
+                    "frag_formulas": torch.from_numpy(vocab_c.frag_formulas),
+                    "nl_formulas": torch.from_numpy(vocab_c.nl_formulas),
+                    "frag_masses": torch.from_numpy(vocab_c.frag_masses),
+                    "nl_masses": torch.from_numpy(vocab_c.nl_masses),
+                },
+            },
+            run_ckpt,
+        )
+        pred_dir = SpecFluxPredictor.load([tmp_dir], device="cpu", use_fp16=False)
+        enc_cpu = pred_dir.encode_unique_molecules([gluc], batch_size=1)[0][0]
+        assert enc_cpu[0].device.type == "cpu" and enc_cpu[1].device.type == "cpu"
+
+        bad_ckpt = tmp_dir / "missing_vocab.pt"
+        torch.save(
+            {
+                "config": cfg_chk.model_dump(mode="json"),
+                "graph_config": m_curve_test.backbone.encoder.config.model_dump(
+                    mode="json"
+                ),
+                "state_dict": m_curve_test.state_dict(),
+                "energy_clf": None,
+                "vocab_c": None,
+            },
+            bad_ckpt,
+        )
+        try:
+            SpecFluxPredictor.load([bad_ckpt], device="cpu", use_fp16=False)
+            raise AssertionError("Expected ValueError on missing vocab_c")
+        except ValueError:
+            pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     pent = featurize_molecule("CCCCCO")
     assert pent is not None
@@ -372,7 +546,7 @@ def _check_p0_p1_regressions(store, data_root: Path) -> None:
 
 def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) -> None:
     t0 = time.perf_counter()
-    _check_p0_p1_regressions(store, data_root)
+    _check_p0_p1_regressions(store, vocab_c, data_root, graph_weights)
     train_store, val_store = split_val_bundles(store)
     assert len(val_store.bundles) > 0
     assert not (
@@ -671,7 +845,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
                 "mzs": items8[3]["obs_mzs"][0],
                 "intensities": items8[3]["obs_probs"][0],
                 "ce_steps": items8[3]["ce_steps"][0],
-                "adduct": list(ADDUCT_TO_ID.keys())[items8[0]["adduct_id"]],
+                "adduct": list(ADDUCT_TO_ID.keys())[items8[3]["adduct_id"]],
                 "activation": "CID",
                 "instrument": "timsTOF",
                 "timstof": True,
@@ -739,6 +913,7 @@ class ProfileSpecFluxPrepCLI(CLISettings):
             include_multiplex=True,
             include_multims2=True,
             max_raw_rows=100_000,
+            banned=banned,
         )
         print(
             f"Loaded {len(store.bundles):,} fold-{self.fold} bundles (strided 100k raw + multiplex + multims2); "
@@ -781,7 +956,7 @@ class ProfileSpecFluxPrepCLI(CLISettings):
         )
 
         vocab_c = mine_channel_c_vocab(
-            self.fold, self.data_root, max_spectra=1000, seed=42
+            self.fold, self.data_root, max_spectra=1000, seed=42, banned=banned
         )
         print(
             f"Channel C vocab smoke: frags={vocab_c.num_frags}, nls={vocab_c.num_nls}, "

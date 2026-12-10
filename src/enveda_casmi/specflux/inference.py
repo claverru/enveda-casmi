@@ -94,8 +94,14 @@ class SpecFluxPredictor:
                 folds = sorted(path.glob("fold-*.pt"))
                 if folds:
                     resolved_paths.extend(folds)
+                elif (path / "stage2.pt").exists():
+                    resolved_paths.append(path / "stage2.pt")
+                elif (path / "stage1.pt").exists():
+                    resolved_paths.append(path / "stage1.pt")
                 else:
-                    resolved_paths.append(path / "model.pt")
+                    raise FileNotFoundError(
+                        f"No fold-*.pt, stage2.pt, or stage1.pt found in {path}"
+                    )
             else:
                 resolved_paths.append(path)
 
@@ -121,7 +127,12 @@ class SpecFluxPredictor:
             else:
                 clfs.append(None)
 
-            vocabs.append(_decode_vocab(payload.get("vocab_c")))
+            vocab = _decode_vocab(payload.get("vocab_c"))
+            if cfg.vocab_c_size > 0 and vocab is None:
+                raise ValueError(
+                    f"Checkpoint {ckpt_path} has vocab_c_size={cfg.vocab_c_size} but missing vocab_c"
+                )
+            vocabs.append(vocab)
         return cls(models, clfs, vocabs, dev, use_fp16=use_fp16)
 
     def _autocast_ctx(self):
@@ -146,15 +157,22 @@ class SpecFluxPredictor:
         self,
         mol_graphs: list[MolGraph],
         batch_size: int = 64,
-    ) -> list[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
+        model_indices: list[int] | None = None,
+    ) -> dict[int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
         buckets: dict[int, list[int]] = {}
         for idx, g in enumerate(mol_graphs):
             buckets.setdefault(bucket_width(len(g.atoms)), []).append(idx)
 
+        m_indices = (
+            list(range(len(self.models)))
+            if model_indices is None
+            else [int(i) for i in model_indices]
+        )
         n_mols = len(mol_graphs)
-        per_model_cache: list[
-            list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]
-        ] = [[None] * n_mols for _ in self.models]
+        per_model_cache: dict[
+            int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]
+        ] = {m_idx: [None] * n_mols for m_idx in m_indices}
+        cache_dtype = torch.float16 if self.use_fp16 else torch.float32
         for width, indices in buckets.items():
             for start in range(0, len(indices), batch_size):
                 chunk_idx = indices[start : start + batch_size]
@@ -188,20 +206,25 @@ class SpecFluxPredictor:
                 mask_d = atom_mask.to(self.device)
 
                 with self._autocast_ctx():
-                    for m_idx, model in enumerate(self.models):
+                    for m_idx in m_indices:
+                        model = self.models[m_idx]
                         mg, nd, ed = model.encode_candidates(
                             atoms_d, charges_d, bonds_d, hydrogens_d, masses_d, mask_d
                         )
+                        mg_cpu = mg.detach().to(device="cpu", dtype=cache_dtype)
+                        nd_cpu = nd.detach().to(device="cpu", dtype=cache_dtype)
+                        ed_cpu = ed.detach().to(device="cpu", dtype=cache_dtype)
                         for row_i, orig_i in enumerate(chunk_idx):
                             n = len(mol_graphs[orig_i].atoms)
                             per_model_cache[m_idx][orig_i] = (
-                                mg[row_i].detach().clone(),
-                                nd[row_i, :n].detach().clone(),
-                                ed[row_i, :n, :n].detach().clone(),
+                                mg_cpu[row_i].clone(),
+                                nd_cpu[row_i, :n].clone(),
+                                ed_cpu[row_i, :n, :n].clone(),
                             )
-        return [
-            [item for item in cache if item is not None] for cache in per_model_cache
-        ]
+        return {
+            m_idx: [item for item in cache if item is not None]
+            for m_idx, cache in per_model_cache.items()
+        }
 
     @torch.inference_mode()
     def _predict_collated(
@@ -294,20 +317,34 @@ class SpecFluxPredictor:
         )
 
     def prepare_candidate_cache(
-        self, smiles_list: list[str], batch_size: int = 64
+        self,
+        smiles_list: list[str],
+        batch_size: int = 64,
+        model_indices: list[int] | None = None,
     ) -> dict:
         unique_smis = sorted(set(smiles_list))
         parsed: list[tuple[str, MolGraph, CleavedMol]] = []
         valid_smis: set[str] = set()
         for smi in unique_smis:
-            g = featurize_molecule(smi, canonicalize=True)
+            g = featurize_molecule(smi)
             if g is not None:
                 parsed.append((smi, g, cleave_lability_sorted(g)))
                 valid_smis.add(smi)
         encoded = (
-            self.encode_unique_molecules([p[1] for p in parsed], batch_size=batch_size)
+            self.encode_unique_molecules(
+                [p[1] for p in parsed],
+                batch_size=batch_size,
+                model_indices=model_indices,
+            )
             if parsed
-            else [[] for _ in self.models]
+            else {
+                m_idx: []
+                for m_idx in (
+                    list(range(len(self.models)))
+                    if model_indices is None
+                    else [int(i) for i in model_indices]
+                )
+            }
         )
         by_smi = {smi: i for i, (smi, _, _) in enumerate(parsed)}
         return {
@@ -325,6 +362,7 @@ class SpecFluxPredictor:
         batch_size: int = 32,
         cache: dict | None = None,
         return_truth_coverage: bool = False,
+        model_indices: list[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, float]:
         n_cand = len(smiles_list)
         if n_cand == 0 or not queries:
@@ -333,8 +371,15 @@ class SpecFluxPredictor:
                 return zeros, zeros, 0.0
             return zeros, zeros
 
+        active_models = (
+            list(range(len(self.models)))
+            if model_indices is None
+            else [int(i) for i in model_indices]
+        )
         if cache is None:
-            cache = self.prepare_candidate_cache(smiles_list, batch_size=batch_size)
+            cache = self.prepare_candidate_cache(
+                smiles_list, batch_size=batch_size, model_indices=active_models
+            )
 
         parsed: list[tuple[int, MolGraph, CleavedMol, int]] = []
         valid_mask = np.zeros(n_cand, dtype=bool)
@@ -370,7 +415,7 @@ class SpecFluxPredictor:
 
         raw_scores = np.zeros(n_cand, dtype=np.float64)
         truth_covs: list[float] = []
-        for m_idx in range(len(self.models)):
+        for m_idx in active_models:
             vocab_c = self.vocabs[m_idx]
             model_cache = cache["encoded"][m_idx]
             for (adduct_id, act_id, inst_id), q_group in bundles.items():
@@ -399,6 +444,7 @@ class SpecFluxPredictor:
                     for i in range(0, len(q_sorted), MAX_SPECTRA_PER_BUNDLE)
                 ]
                 cond_scores = np.zeros(n_cand, dtype=np.float64)
+                cond_weight_sum = 0.0
                 for q_chunk in chunks:
                     s_cnt = len(q_chunk)
                     obs_mzs, obs_probs, prec_survs, tau_ms, ce_lists = (
@@ -431,6 +477,10 @@ class SpecFluxPredictor:
                             has_missing_ce = True
                         elif sk:
                             known_means.append(float(np.mean(sk)))
+                    n_valid_specs = sum(1 for pm in obs_mzs if len(pm) > 0)
+                    if n_valid_specs == 0:
+                        continue
+                    cond_weight_sum += float(n_valid_specs)
                     has_multi_ce = len(known_means) >= 2 and (
                         max(known_means) - min(known_means) > 1.0
                     )
@@ -460,19 +510,23 @@ class SpecFluxPredictor:
 
                         mg_b = torch.stack(
                             [model_cache[c_i][0] for _, _, _, c_i in chunk]
-                        )
+                        ).to(device=self.device, dtype=torch.float32)
                         nd_b = torch.zeros(
-                            (b, max_n, dim_n), device=self.device, dtype=mg_b.dtype
+                            (b, max_n, dim_n), device=self.device, dtype=torch.float32
                         )
                         ed_b = torch.zeros(
                             (b, max_n, max_n, dim_e),
                             device=self.device,
-                            dtype=mg_b.dtype,
+                            dtype=torch.float32,
                         )
                         for i, (_, g, _, c_i) in enumerate(chunk):
                             n = len(g.atoms)
-                            nd_b[i, :n] = model_cache[c_i][1]
-                            ed_b[i, :n, :n] = model_cache[c_i][2]
+                            nd_b[i, :n] = model_cache[c_i][1].to(
+                                device=self.device, dtype=torch.float32
+                            )
+                            ed_b[i, :n, :n] = model_cache[c_i][2].to(
+                                device=self.device, dtype=torch.float32
+                            )
 
                         ce_vals_t = torch.full(
                             (b, s_cnt, max_e), -1.0, dtype=torch.float32
@@ -533,8 +587,8 @@ class SpecFluxPredictor:
                             has_multi_ce=has_multi_ce,
                         )
                         for i, (orig_i, _, _, _) in enumerate(chunk):
-                            cond_scores[orig_i] += float(b_scores[i]) / float(
-                                len(chunks)
+                            cond_scores[orig_i] += float(b_scores[i]) * float(
+                                n_valid_specs
                             )
                             if return_truth_coverage and orig_i == 0:
                                 p_mz_0 = preds["bin_mz"][i].detach().cpu().numpy()
@@ -563,7 +617,10 @@ class SpecFluxPredictor:
                                             / max(float(qp.sum()), 1e-12)
                                         )
                                     )
-                raw_scores += cond_scores / float(len(self.models))
+                if cond_weight_sum > 0:
+                    raw_scores += (cond_scores / cond_weight_sum) / float(
+                        len(active_models)
+                    )
 
         z_scores = standardize_query_scores(raw_scores, valid_mask)
         if valid_mask.any() and (~valid_mask).any():

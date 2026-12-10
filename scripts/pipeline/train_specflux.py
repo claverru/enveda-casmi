@@ -9,13 +9,16 @@ from pydantic_settings import CliApp, CliSubCommand
 from pytorch_lightning.callbacks import ModelCheckpoint
 from torch.utils.data import DataLoader
 
+from enveda_casmi.chemistry import split_hash
 from enveda_casmi.cli import CLISettings, command, describe
+from enveda_casmi.modeling.graph_encoder import GraphEncoderConfig
 from enveda_casmi.specflux.chemistry import ChannelCVocab
 from enveda_casmi.specflux.data import (
     BucketedBundleSampler,
     Stage1BundleDataset,
     Stage2BucketedSampler,
     Stage2ListDataset,
+    banned_keys_for_fold,
     collate_stage1,
     collate_stage2,
     load_channel_c_vocab,
@@ -95,17 +98,24 @@ class Prepare(BaseModel):
     def cli_cmd(self) -> None:
         out_dir = self.output_dir or _default_prep_dir(self.fold)
         out_dir.mkdir(parents=True, exist_ok=True)
+        banned = banned_keys_for_fold(
+            self.fold, self.data_root, outputs_root=self.outputs_root
+        )
         vocab_c = mine_channel_c_vocab(
             self.fold,
             self.data_root,
             max_spectra=self.max_vocab_spectra,
             seed=self.seed,
             outputs_root=self.outputs_root,
+            banned=banned,
         )
         save_channel_c_vocab(vocab_c, out_dir / "vocab_c.npz")
 
         store = load_fold_training_bundles(
-            self.fold, self.data_root, outputs_root=self.outputs_root
+            self.fold,
+            self.data_root,
+            outputs_root=self.outputs_root,
+            banned=banned,
         )
         train_store, val_store = split_val_bundles(store)
         clf = fit_energy_depth_classifier(train_store, seed=self.seed)
@@ -141,6 +151,9 @@ class TrainStage1(BaseModel):
         description="Run name under output_root (defaults to specflux-v2-f{fold}-s1)",
     )
     data_root: Path = Field(default=Path("data"), description="Data root")
+    outputs_root: Path = Field(
+        default=Path("outputs"), description="Outputs root for team-merge OOD metadata"
+    )
     output_root: Path = Field(
         default=Path("outputs/training"), description="Training output root"
     )
@@ -180,7 +193,7 @@ class TrainStage1(BaseModel):
         vocab_c = load_channel_c_vocab(prep_dir / "vocab_c.npz")
         energy_clf = _load_energy_clf(prep_dir / "energy_clf.pt")
         store = load_fold_training_bundles(
-            self.fold, self.data_root, outputs_root=self.output_root.parent
+            self.fold, self.data_root, outputs_root=self.outputs_root
         )
         train_store, val_store = split_val_bundles(store)
 
@@ -336,6 +349,9 @@ class TrainStage2(BaseModel):
         default=None, description="Mined Stage-2 lists JSON path"
     )
     data_root: Path = Field(default=Path("data"), description="Data root")
+    outputs_root: Path = Field(
+        default=Path("outputs"), description="Outputs root for team-merge OOD metadata"
+    )
     output_root: Path = Field(
         default=Path("outputs/training"), description="Training output root"
     )
@@ -376,13 +392,27 @@ class TrainStage2(BaseModel):
             energy_clf = _load_energy_clf(prep_dir / "energy_clf.pt")
 
         store = load_fold_training_bundles(
-            self.fold, self.data_root, outputs_root=self.output_root.parent
+            self.fold, self.data_root, outputs_root=self.outputs_root
         )
         train_store, _ = split_val_bundles(store)
         all_lists = load_stage2_lists(lists_path)
-        split_n = min(512, max(1, len(all_lists) // 20))
-        train_lists = all_lists[split_n:] if len(all_lists) > split_n else all_lists
-        val_lists = all_lists[:split_n]
+        all_mks = sorted({bkey.split("|", 1)[0] for bkey, _ in all_lists})
+        val_mks = {mk for mk in all_mks if (split_hash(mk) % 1000) < 50}
+        if len(val_mks) > 512:
+            val_mks = set(sorted(val_mks, key=split_hash)[:512])
+        if not val_mks and len(all_mks) >= 2:
+            val_mks = {min(all_mks, key=split_hash)}
+        train_lists = [
+            item for item in all_lists if item[0].split("|", 1)[0] not in val_mks
+        ]
+        val_lists = [item for item in all_lists if item[0].split("|", 1)[0] in val_mks]
+        assert len(train_lists) > 0 and len(val_lists) > 0, (
+            f"Empty Stage-2 split: train={len(train_lists)}, val={len(val_lists)}"
+        )
+        assert not (
+            {x[0].split("|", 1)[0] for x in train_lists}
+            & {x[0].split("|", 1)[0] for x in val_lists}
+        )
 
         train_ds = Stage2ListDataset(
             train_store, train_lists, vocab_c=vocab_c, dropout_rate=0.15, seed=self.seed
@@ -417,8 +447,13 @@ class TrainStage2(BaseModel):
             freeze_c_steps=0,
             precision=precision,
         )
+        g_cfg = (
+            GraphEncoderConfig.model_validate(payload["graph_config"])
+            if payload.get("graph_config") is not None
+            else None
+        )
         module = SpecFluxLightningModule(
-            train_cfg, pretrained=False, energy_clf=energy_clf
+            train_cfg, pretrained=False, energy_clf=energy_clf, graph_config=g_cfg
         )
         module.model.load_state_dict(payload["state_dict"], strict=True)
         if self.resume is not None and self.resume.exists():

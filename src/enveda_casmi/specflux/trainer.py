@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from pydantic import BaseModel, ConfigDict, Field
 from torch import nn
 
+from enveda_casmi.modeling.graph_encoder import GraphEncoderConfig
 from enveda_casmi.specflux.losses import stage1_loss, stage2_loss
 from enveda_casmi.specflux.model import (
     EnergyDepthClassifier,
@@ -43,10 +44,13 @@ class SpecFluxLightningModule(ClippedModule):
         settings: SpecFluxTrainSettings,
         pretrained: bool = True,
         energy_clf: EnergyDepthClassifier | None = None,
+        graph_config: GraphEncoderConfig | None = None,
     ):
         super().__init__()
         self.settings = settings
-        self.model = SpecFluxModel(settings.model, pretrained=pretrained)
+        self.model = SpecFluxModel(
+            settings.model, pretrained=pretrained, graph_config=graph_config
+        )
         self.energy_clf = energy_clf
         if self.energy_clf is not None:
             for p in self.energy_clf.parameters():
@@ -165,34 +169,31 @@ class SpecFluxLightningModule(ClippedModule):
         if self.settings.stage == 1:
             freeze_c = self.global_step < self.settings.freeze_c_steps
             loss, metrics = self.stage1_step(batch, freeze_c=freeze_c)
+            bs = int(batch["atoms"].shape[0])
         else:
             loss, metrics = self.stage2_step(batch)
+            bs = int(batch["cand_valid"].shape[0])
         for k, v in metrics.items():
-            self.log(f"train/{k}", v, prog_bar=(k == "loss"))
+            self.log(f"train/{k}", v, prog_bar=(k == "loss"), batch_size=bs)
         return loss
 
     def validation_step(self, batch: dict, batch_idx: int) -> None:
         if self.settings.stage == 1:
             _, metrics = self.stage1_step(batch, freeze_c=False)
+            bs = int(batch["atoms"].shape[0])
         else:
             _, metrics = self.stage2_step(batch)
+            bs = int(batch["cand_valid"].shape[0])
         for k, v in metrics.items():
-            self.log(f"val/{k}", v, prog_bar=(k == "loss"), sync_dist=False)
-
-    def on_train_epoch_start(self) -> None:
-        if self.trainer is not None and self.trainer.train_dataloader is not None:
-            ds = getattr(self.trainer.train_dataloader, "dataset", None)
-            if ds is not None and hasattr(ds, "set_epoch"):
-                ds.set_epoch(self.current_epoch)
+            self.log(
+                f"val/{k}", v, prog_bar=(k == "loss"), sync_dist=False, batch_size=bs
+            )
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.trainer is not None and self.trainer.train_dataloader is not None:
             bs = getattr(self.trainer.train_dataloader, "batch_sampler", None)
             if bs is not None and hasattr(bs, "epoch"):
                 checkpoint["sampler_epoch"] = int(bs.epoch)
-
-    def on_load_checkpoint(self, checkpoint: dict) -> None:
-        self._restored_sampler_epoch = checkpoint.get("sampler_epoch")
 
     def configure_optimizers(self):
         backbone_params = set(self.model.backbone.parameters())

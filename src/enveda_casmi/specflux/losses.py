@@ -16,8 +16,8 @@ def gaussian_route_2neighbor(
     _, p_obs = obs_mz.shape
     obs_safe = torch.where(
         obs_valid, obs_mz.float(), torch.full_like(obs_mz, 1e9, dtype=torch.float32)
-    )
-    pmz = pred_mz.float()
+    ).contiguous()
+    pmz = pred_mz.float().contiguous()
 
     n_valid = obs_valid.sum(dim=-1, keepdim=True)
     max_valid_idx = (n_valid - 1).clamp(min=0)
