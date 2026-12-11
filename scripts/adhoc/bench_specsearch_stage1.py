@@ -37,6 +37,7 @@ from enveda_casmi.ranking.dataset import (
     molecule_spectra,
 )
 from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
+from enveda_casmi.specsearch.graft import RGroupIndex
 from enveda_casmi.specsearch.grammar import metric_and_ik14
 from enveda_casmi.specsearch.search import (
     CORE_DELTAS,
@@ -237,7 +238,8 @@ def _build_joint_groups(
     e180_only: set[str],
     max_ss_per_group: int = 8,
     min_sf_delta_for_crv2: float = 0.08,
-    min_db_rivals: int = 2,
+    min_db_rivals: int = 1,
+    graft_sf_min: float = 0.20,
 ) -> tuple[list[dict], float]:
     t0 = time.perf_counter()
     joint_groups: list[dict] = []
@@ -245,7 +247,8 @@ def _build_joint_groups(
         passing = [
             c
             for c in ss_by_mid.get(mid, [])
-            if float(c.get("sf_delta", -999.0)) >= min_sf_delta_for_crv2
+            if float(c.get("sf_delta", -999.0))
+            >= (max(min_sf_delta_for_crv2, graft_sf_min) if c.get("op") == "rgroup_graft" else min_sf_delta_for_crv2)
         ]
         if not passing:
             continue
@@ -365,15 +368,21 @@ class Stage1BenchCLI(CLISettings):
     out: Path = Field(default=REPO_ROOT / "outputs/experiments/specsearch")
     workers: int = Field(default=4, ge=1, le=8)
     limit: int = Field(default=0, ge=0)
-    d1_budget: int = Field(default=48, ge=8, le=200)
-    bo_quota: int = Field(default=12, ge=0, le=64)
-    alt_quota: int = Field(default=6, ge=0, le=32)
-    top_k_out: int = Field(default=6, ge=1, le=20)
+    d1_budget: int = Field(default=50, ge=8, le=200)
+    bo_quota: int = Field(default=8, ge=0, le=64)
+    alt_quota: int = Field(default=5, ge=0, le=32)
+    graft_quota: int = Field(default=9, ge=0, le=48)
+    graft_k_cos: int = Field(default=8, ge=0, le=40)
+    graft_k_rec: int = Field(default=10, ge=0, le=40)
+    graft_k_bern: int = Field(default=0, ge=0, le=40)
+    graft_max_db_cos: float = Field(default=0.60, ge=0.0, le=1.0)
+    graft_sf_min: float = Field(default=0.20)
+    top_k_out: int = Field(default=5, ge=1, le=20)
     per_delta_cos: int = Field(default=2, ge=1, le=8)
     per_delta_bern: int = Field(default=2, ge=1, le=8)
     crv2_sf_prefilter: float = Field(default=0.12)
     use_missing_token: bool = Field(default=True)
-    report_tag: str = Field(default="v4_fast")
+    report_tag: str = Field(default="v5_final")
 
     def cli_cmd(self) -> None:
         t_all = time.perf_counter()
@@ -422,6 +431,20 @@ class Stage1BenchCLI(CLISettings):
         b133_items = cohort[: self.limit] if self.limit > 0 else cohort
         mask_b133 = {x["ik14"] for x in cohort} | {x["key"] for x in cohort}
         ref_b133 = FastRefIndex(ref_f, ref_bits, ref_off, ref_smi, ref_ik, ref_mk, mask_b133)
+
+        rg_b133: RGroupIndex | None = None
+        if self.graft_quota > 0:
+            rg_b133_path = self.out / "rgroups_rh_228k_b133.npz"
+            if rg_b133_path.exists():
+                rg_b133 = RGroupIndex.load(rg_b133_path)
+            else:
+                valid_b133_smis = [
+                    s for s, ok in zip(ref_smi, ref_b133.valid_mask, strict=True) if ok
+                ]
+                rg_b133 = RGroupIndex.build_from_smiles(
+                    valid_b133_smis, min_count=2, workers=self.workers, stride=3
+                )
+                rg_b133.save(rg_b133_path)
 
         b133_spec_paths = (
             REPO_ROOT / "outputs/experiments/team-merge/bench-main/test.parquet",
@@ -513,6 +536,7 @@ class Stage1BenchCLI(CLISettings):
                     "mid": mid,
                     "tag": x["tag"],
                     "target_mf": target_mf,
+                    "pf0": pf0_t,
                     "pred_fp": fp_pred_b133[i],
                     "queries": q_b133.get(x["source"], []),
                     "same_seeds": same_seeds,
@@ -522,6 +546,22 @@ class Stage1BenchCLI(CLISettings):
                 }
             )
 
+        if rg_b133 is not None and b133_specs:
+            need_idx = [
+                k
+                for k, ms in enumerate(b133_specs)
+                if ref_b133.max_same_cos(ms["pred_fp"], ms["pf0"]) < self.graft_max_db_cos
+            ]
+            if need_idx:
+                b133_donors = ref_b133.retrieve_graft_donors(
+                    [b133_specs[k]["pred_fp"] for k in need_idx],
+                    k_cos=self.graft_k_cos,
+                    k_rec=self.graft_k_rec,
+                    k_bern=self.graft_k_bern,
+                )
+                for k, donors in zip(need_idx, b133_donors, strict=True):
+                    b133_specs[k]["graft_donors"] = donors
+
         b133_prep_s = round(time.perf_counter() - t_b_prep, 2)
         b133_ss, b133_stats = run_specsearch_batch(
             b133_specs,
@@ -530,8 +570,10 @@ class Stage1BenchCLI(CLISettings):
             d1_budget=self.d1_budget,
             bo_quota=self.bo_quota,
             alt_quota=self.alt_quota,
+            graft_quota=self.graft_quota,
             top_k_out=self.top_k_out,
             use_missing_token=self.use_missing_token,
+            rg_index=rg_b133,
         )
 
         b133_tz_specs = [ms for ms in b133_specs if ms["tag"] in ("in86_tz_np", "out86_tz")]
@@ -582,6 +624,18 @@ class Stage1BenchCLI(CLISettings):
         t_idx = time.perf_counter()
         ref_unmasked = FastRefIndex(ref_f, ref_bits, ref_off, ref_smi, ref_ik, ref_mk, set())
         ref_index_init_s = round(time.perf_counter() - t_idx, 2)
+        rg_unmasked: RGroupIndex | None = None
+        rg_load_s = 0.0
+        if self.graft_quota > 0:
+            rg_unm_path = self.out / "rgroups_rh_228k_unmasked.npz"
+            if not rg_unm_path.exists():
+                rg_tmp = RGroupIndex.build_from_smiles(
+                    ref_smi, min_count=2, workers=self.workers, stride=3
+                )
+                rg_tmp.save(rg_unm_path)
+            t_rgl = time.perf_counter()
+            rg_unmasked = RGroupIndex.load(rg_unm_path)
+            rg_load_s = round(time.perf_counter() - t_rgl, 2)
         q_s98 = _load_specflux_queries((self.bench_main_dir / "test.parquet",), s98_mid_set)
 
         s98_specs: list[dict] = []
@@ -657,6 +711,7 @@ class Stage1BenchCLI(CLISettings):
                 {
                     "mid": mid,
                     "target_mf": target_mf,
+                    "pf0": pf0_t,
                     "pred_fp": p_vec,
                     "queries": q_s98.get(mid, []),
                     "same_seeds": same_seeds,
@@ -666,6 +721,22 @@ class Stage1BenchCLI(CLISettings):
                 }
             )
 
+        if rg_unmasked is not None and s98_specs:
+            need_s98 = [
+                k
+                for k, ms in enumerate(s98_specs)
+                if ref_unmasked.max_same_cos(ms["pred_fp"], ms["pf0"]) < self.graft_max_db_cos
+            ]
+            if need_s98:
+                s98_donors = ref_unmasked.retrieve_graft_donors(
+                    [s98_specs[k]["pred_fp"] for k in need_s98],
+                    k_cos=self.graft_k_cos,
+                    k_rec=self.graft_k_rec,
+                    k_bern=self.graft_k_bern,
+                )
+                for k, donors in zip(need_s98, s98_donors, strict=True):
+                    s98_specs[k]["graft_donors"] = donors
+
         s98_prep_s = round(time.perf_counter() - t_s_prep, 2)
         s98_ss, s98_stats = run_specsearch_batch(
             s98_specs,
@@ -674,8 +745,10 @@ class Stage1BenchCLI(CLISettings):
             d1_budget=self.d1_budget,
             bo_quota=self.bo_quota,
             alt_quota=self.alt_quota,
+            graft_quota=self.graft_quota,
             top_k_out=self.top_k_out,
             use_missing_token=self.use_missing_token,
+            rg_index=rg_unmasked,
         )
         s98_sf5_n, s98_sf5_cpu_s, s98_sf5_gpu_s = rescore_finalists_multifold(
             s98_specs,
@@ -699,6 +772,7 @@ class Stage1BenchCLI(CLISettings):
             b133_ss,
             e180_only,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
+            graft_sf_min=self.graft_sf_min,
         )
         b133_cr_specs = _load_crv2_spectra(b133_spec_paths, {x["source"] for x in b133_items})
         b133_scores_f0, b133_cr_f0_s, b133_cr_inf_s = _score_groups_crv2(
@@ -713,6 +787,7 @@ class Stage1BenchCLI(CLISettings):
             b133_ss_tz5,
             e180_only,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
+            graft_sf_min=self.graft_sf_min,
         )
         b133_scores_tz5, _, _ = _score_groups_crv2(
             b133_tz5_groups, b133_cr_specs, self.crv2_dir, (0, 1, 2, 3, 4), device
@@ -725,6 +800,7 @@ class Stage1BenchCLI(CLISettings):
             s98_ss,
             e180_only,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
+            graft_sf_min=self.graft_sf_min,
         )
         s98_cr_specs = _load_crv2_spectra((self.bench_main_dir / "test.parquet",), s98_mid_set)
         s98_scores_5f, s98_cr_5f_s, s98_cr_inf_s = _score_groups_crv2(
@@ -865,6 +941,31 @@ class Stage1BenchCLI(CLISettings):
         if s98_flat_rows:
             pl.DataFrame(s98_flat_rows).write_parquet(self.out / f"s98_scored{sfx_pq}.parquet")
 
+        def pick_best(rows: list[dict], sf_min: float, tau: float) -> dict | None:
+            t1 = [
+                c
+                for c in rows
+                if c["op"] != "rgroup_graft" and c["rel_margin"] >= tau and c["sf_delta"] >= sf_min
+            ]
+            t2 = [
+                c
+                for c in rows
+                if c["op"] == "rgroup_graft"
+                and c["rel_margin"] >= tau
+                and c["sf_delta"] >= max(sf_min, self.graft_sf_min)
+            ]
+            pool = t1 if t1 else t2
+            if not pool:
+                return None
+            pool.sort(
+                key=lambda r: (
+                    -(r["rel_margin"] + 6.0 * r["sf_delta"]),
+                    -r["sf_raw"],
+                    -r["n_seeds"],
+                )
+            )
+            return pool[0]
+
         sweep_rows = []
         for sf_min in (0.10, 0.12, 0.15, 0.20, 0.25):
             for tau in (0.40, 0.50, 0.65, 0.75):
@@ -876,21 +977,9 @@ class Stage1BenchCLI(CLISettings):
                 for x in b133_misses:
                     mid = x["mid"]
                     tkeys = b133_truth_keys[mid]
-                    cands = [
-                        c
-                        for c in b133_scored.get(mid, [])
-                        if c["rel_margin"] >= tau and c["sf_delta"] >= sf_min
-                    ]
-                    if not cands:
+                    pick = pick_best(b133_scored.get(mid, []), sf_min, tau)
+                    if pick is None:
                         continue
-                    cands.sort(
-                        key=lambda r: (
-                            -(r["rel_margin"] + 6.0 * r["sf_delta"]),
-                            -r["sf_raw"],
-                            -r["n_seeds"],
-                        )
-                    )
-                    pick = cands[0]
                     b133_fired_misses += 1
                     if _matches_truth(pick["smiles"], tkeys):
                         b133_added += 1
@@ -915,21 +1004,8 @@ class Stage1BenchCLI(CLISettings):
                         continue
                     mid = x["mid"]
                     tkeys = b133_truth_keys[mid]
-                    cands = [
-                        c
-                        for c in b133_tz5_scored.get(mid, [])
-                        if c["rel_margin"] >= tau and c["sf_delta"] >= sf_min
-                    ]
-                    if not cands:
-                        continue
-                    cands.sort(
-                        key=lambda r: (
-                            -(r["rel_margin"] + 6.0 * r["sf_delta"]),
-                            -r["sf_raw"],
-                            -r["n_seeds"],
-                        )
-                    )
-                    if _matches_truth(cands[0]["smiles"], tkeys):
+                    pick5 = pick_best(b133_tz5_scored.get(mid, []), sf_min, tau)
+                    if pick5 is not None and _matches_truth(pick5["smiles"], tkeys):
                         tz5_added += 1
                         tz5_hits.append(mid)
 
@@ -954,21 +1030,9 @@ class Stage1BenchCLI(CLISettings):
                     if lib_max_s98.get(mid, 0.0) >= 0.90:
                         continue
                     s98_open += 1
-                    cands = [
-                        c
-                        for c in s98_scored.get(mid, [])
-                        if c["rel_margin"] >= tau and c["sf_delta"] >= sf_min
-                    ]
-                    if not cands:
+                    pick = pick_best(s98_scored.get(mid, []), sf_min, tau)
+                    if pick is None:
                         continue
-                    cands.sort(
-                        key=lambda r: (
-                            -(r["rel_margin"] + 6.0 * r["sf_delta"]),
-                            -r["sf_raw"],
-                            -r["n_seeds"],
-                        )
-                    )
-                    pick = cands[0]
                     s98_fires_all += 1
                     old_list = s98_sub_lists[mid]
                     new_list = (old_list[:2] + [pick["smiles"]] + old_list[2:])[:25]
@@ -1020,7 +1084,11 @@ class Stage1BenchCLI(CLISettings):
         ) / n_s98_specs
         gpu_s_per_mol = (s98_stats["sf_gpu_s"] + s98_sf5_gpu_s + s98_cr_inf_s) / n_s98_specs
         proj_1400_xeon_2xt4_min = round(
-            (1400.0 * (2.5 * cpu_s_per_mol + 1.0 * gpu_s_per_mol) + ref_index_init_s * 2.5 + 30.0)
+            (
+                1400.0 * (2.5 * cpu_s_per_mol + 1.0 * gpu_s_per_mol)
+                + (ref_index_init_s + rg_load_s) * 2.5
+                + 30.0
+            )
             / 60.0,
             2,
         )
@@ -1032,6 +1100,12 @@ class Stage1BenchCLI(CLISettings):
                 "d1_budget": self.d1_budget,
                 "bo_quota": self.bo_quota,
                 "alt_quota": self.alt_quota,
+                "graft_quota": self.graft_quota,
+                "graft_k_cos": self.graft_k_cos,
+                "graft_k_rec": self.graft_k_rec,
+                "graft_k_bern": self.graft_k_bern,
+                "graft_max_db_cos": self.graft_max_db_cos,
+                "graft_sf_min": self.graft_sf_min,
                 "top_k_out": self.top_k_out,
                 "per_delta_cos": self.per_delta_cos,
                 "per_delta_bern": self.per_delta_bern,
@@ -1042,6 +1116,7 @@ class Stage1BenchCLI(CLISettings):
             "timing": {
                 "total_s": round(time.perf_counter() - t_all, 2),
                 "ref_index_init_s": ref_index_init_s,
+                "rg_load_s": rg_load_s,
                 "b133_prep_s": b133_prep_s,
                 "b133_search": b133_stats,
                 "b133_tz5_mols": b133_tz5_n,

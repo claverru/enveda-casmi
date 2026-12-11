@@ -23,6 +23,11 @@ from enveda_casmi.specflux.data import (
 from enveda_casmi.specflux.scoring import (
     resolve_batch_energies as _orig_resolve_batch_energies,
 )
+from enveda_casmi.specsearch.graft import (
+    RGroupIndex,
+    expand_rgroup_graft_one,
+    retrieve_any_formula_donors_batched,
+)
 from enveda_casmi.specsearch.grammar import (
     FORMULA_DELTAS,
     op_bond_order_shifts,
@@ -61,6 +66,7 @@ SEC_DELTAS: tuple[str, ...] = (
 CLEAN_DELTAS: tuple[str, ...] = CORE_DELTAS + SEC_DELTAS
 
 _SF_VOCABS: dict[int, object] = {}
+_RG_INDEX: RGroupIndex | None = None
 
 
 class FastRefIndex:
@@ -84,19 +90,50 @@ class FastRefIndex:
             shape=(len(ref_off) - 1, 4096),
         )
         counts = np.diff(ref_off).astype(np.float32)
+        self.counts = counts
         self.inv_norms = np.where(
             counts > 0, 1.0 / np.sqrt(np.maximum(counts, 1.0)), 0.0
         ).astype(np.float32)
+        valid_mask = np.zeros(len(ref_smi), dtype=bool)
         raw_map: dict[tuple[int, ...], list[int]] = {}
         for idx, (ik, mk) in enumerate(zip(ref_ik, ref_mk, strict=True)):
             if counts[idx] == 0:
                 continue
             if mask_keys and (ik in mask_keys or mk in mask_keys):
                 continue
+            valid_mask[idx] = True
             raw_map.setdefault(tuple(ref_f[idx].tolist()), []).append(idx)
+        self.valid_mask = valid_mask
         self.f_rows: dict[tuple[int, ...], np.ndarray] = {
             k: np.asarray(v, dtype=np.int32) for k, v in raw_map.items()
         }
+
+    def max_same_cos(self, pred_fp: np.ndarray, pf_t: tuple[int, ...]) -> float:
+        rows = self.f_rows.get(pf_t)
+        if rows is None or len(rows) == 0:
+            return 0.0
+        punit = (pred_fp / (float(np.linalg.norm(pred_fp)) + 1e-8)).astype(np.float32)
+        sc = np.asarray(self.mat[rows] @ punit, dtype=np.float32) * self.inv_norms[rows]
+        return float(sc.max())
+
+    def retrieve_graft_donors(
+        self,
+        pred_fps: list[np.ndarray],
+        k_cos: int = 16,
+        k_rec: int = 10,
+        k_bern: int = 6,
+    ) -> list[list[tuple[str, str]]]:
+        return retrieve_any_formula_donors_batched(
+            self.mat,
+            self.inv_norms,
+            self.counts,
+            self.valid_mask,
+            self.smi,
+            pred_fps,
+            k_cos=k_cos,
+            k_rec=k_rec,
+            k_bern=k_bern,
+        )
 
     def _top_rows(
         self,
@@ -201,8 +238,10 @@ class FastRefIndex:
         return out
 
 
-def _init_worker_quiet() -> None:
+def _init_d1_worker(rg_index: RGroupIndex | None) -> None:
+    global _RG_INDEX
     RDLogger.DisableLog("rdApp.*")
+    _RG_INDEX = rg_index
 
 
 def _init_sf_layout_worker(vocabs_by_model: dict[int, object]) -> None:
@@ -238,8 +277,11 @@ def _expand_d1_one(task: dict) -> dict:
     delta_seeds: list[tuple[str, str]] = task["delta_seeds"]
     alt_delta_seeds: list[tuple[str, str, str]] = task.get("alt_delta_seeds", [])
     d1_budget: int = task["d1_budget"]
-    bo_quota: int = task.get("bo_quota", 16)
-    alt_quota: int = task.get("alt_quota", 8)
+    bo_quota: int = task.get("bo_quota", 12)
+    alt_quota: int = task.get("alt_quota", 6)
+    graft_quota: int = task.get("graft_quota", 12)
+    graft_donors: list[tuple[str, str]] = task.get("graft_donors", [])
+    pf0: tuple[int, ...] | None = task.get("pf0")
 
     pnorm = float(np.linalg.norm(pred_fp)) + 1e-8
     lo = bernoulli_log_odds(pred_fp)
@@ -345,6 +387,35 @@ def _expand_d1_one(task: dict) -> dict:
             if val is not None and (es not in alt_map or val > alt_map[es]):
                 alt_map[es] = val
 
+    graft_map: dict[str, float] = {}
+    if _RG_INDEX is not None and graft_donors and pf0 is not None and graft_quota > 0:
+        for rec in expand_rgroup_graft_one(
+            graft_donors,
+            pf0,
+            target_mf,
+            pred_fp,
+            _RG_INDEX,
+            seed_set,
+            top_rgs_per_cut=4,
+            max_out=graft_quota + 6,
+        ):
+            es = rec["smiles"]
+            if es in cands:
+                cands[es]["parents"].add("rgroup_graft")
+            else:
+                cands[es] = {
+                    "smiles": es,
+                    "src": rec["src"],
+                    "op": rec["op"],
+                    "sub": rec["sub"],
+                    "parents": {"rgroup_graft"},
+                    "fp_cos": rec["fp_cos"],
+                    "fp_bern": rec["fp_bern"],
+                }
+            val = cands[es]["fp_bern"]
+            if es not in graft_map or val > graft_map[es]:
+                graft_map[es] = val
+
     buckets.sort(key=lambda b: -b[0][0])
 
     selected: list[dict] = []
@@ -378,6 +449,8 @@ def _expand_d1_one(task: dict) -> dict:
         if esmi not in sel_set:
             add_selected(esmi)
 
+    graft_reserve = min(graft_quota, len(graft_map)) if graft_map else 0
+    bucket_cap = max(len(selected), d1_budget - graft_reserve)
     max_rounds = max((len(b) for b in buckets), default=0)
     for rank_idx in range(min(max_rounds, 8)):
         for b_list in buckets:
@@ -386,11 +459,20 @@ def _expand_d1_one(task: dict) -> dict:
             esmi = b_list[rank_idx][1]
             if esmi in sel_set:
                 continue
-            add_selected(esmi)
-            if len(selected) >= d1_budget:
+            if len(selected) >= bucket_cap:
                 break
-        if len(selected) >= d1_budget:
+            add_selected(esmi)
+        if len(selected) >= bucket_cap:
             break
+
+    if graft_map and len(selected) < d1_budget:
+        for _, esmi in sorted(((v, k) for k, v in graft_map.items()), key=lambda r: -r[0])[
+            :graft_quota
+        ]:
+            if esmi not in sel_set:
+                add_selected(esmi)
+                if len(selected) >= d1_budget:
+                    break
 
     if len(selected) < d1_budget:
         rest = sorted(
@@ -593,12 +675,14 @@ def run_specsearch_batch(
     mol_specs: list[dict],
     specflux_predictor,
     workers: int = 4,
-    d1_budget: int = 48,
+    d1_budget: int = 56,
     bo_quota: int = 12,
     alt_quota: int = 6,
+    graft_quota: int = 12,
     top_k_out: int = 6,
     sf_batch_size: int = 128,
     use_missing_token: bool = True,
+    rg_index: RGroupIndex | None = None,
 ) -> tuple[dict[str, list[dict]], dict]:
     t0 = time.perf_counter()
 
@@ -606,26 +690,30 @@ def run_specsearch_batch(
         {
             "mid": ms["mid"],
             "target_mf": ms["target_mf"],
+            "pf0": ms.get("pf0"),
             "pred_fp": ms["pred_fp"],
             "same_seeds": ms["same_seeds"],
             "alt_same_seeds": ms.get("alt_same_seeds", []),
             "delta_seeds": ms["delta_seeds"],
             "alt_delta_seeds": ms.get("alt_delta_seeds", []),
-            "d1_budget": d1_budget,
+            "graft_donors": ms.get("graft_donors", []),
+            "d1_budget": d1_budget if ms.get("graft_donors") else max(42, d1_budget - graft_quota),
             "bo_quota": bo_quota,
             "alt_quota": alt_quota,
+            "graft_quota": graft_quota if ms.get("graft_donors") else 0,
         }
         for ms in mol_specs
     ]
 
     t_d1_cpu = time.perf_counter()
     if workers == 1:
-        _init_worker_quiet()
+        _init_d1_worker(rg_index)
         d1_res = [_expand_d1_one(t) for t in d1_tasks]
     else:
         with ProcessPoolExecutor(
             max_workers=workers,
-            initializer=_init_worker_quiet,
+            initializer=_init_d1_worker,
+            initargs=(rg_index,),
         ) as ex:
             d1_res = list(ex.map(_expand_d1_one, d1_tasks))
     d1_cpu_s = time.perf_counter() - t_d1_cpu
@@ -681,7 +769,11 @@ def run_specsearch_batch(
             rec["sf_delta"] = float(c_raw[idx] - ref_base)
             scored_items.append(rec)
         scored_items.sort(key=lambda r: (-r["sf_raw"], -r["n_seeds"]))
-        final_by_mid[mid] = scored_items[:top_k_out]
+        classic_top = [r for r in scored_items if r["op"] != "rgroup_graft"][:top_k_out]
+        graft_top = [r for r in scored_items if r["op"] == "rgroup_graft"][: min(3, top_k_out)]
+        merged = classic_top + graft_top
+        merged.sort(key=lambda r: (-r["sf_raw"], -r["n_seeds"]))
+        final_by_mid[mid] = merged
 
     stats = {
         "n_mols": len(mol_specs),
