@@ -98,6 +98,33 @@ def _check_smarts_specificity() -> dict[str, list[str]]:
         assert bad not in matched["ethanol"], f"Ethanol false positive: {bad}"
     for bad in ("H2O", "2H2O", "H2O+CO", "CO2", "CH3OH", "coumaroyl", "caffeoyl"):
         assert bad not in matched["phenol"], f"Phenol false positive: {bad}"
+    for bad in ("C2H4", "CH2O", "CH3", "SO2", "HF", "HCl", "HBr"):
+        assert bad not in matched["thp_ether"], f"THP ether false positive: {bad}"
+        assert bad not in matched["thp_phenyl_ether"], (
+            f"THP phenyl ether false positive: {bad}"
+        )
+    cage_probe = featurize_molecule("C12C3CC1C4C2CC34")
+    assert cage_probe is not None
+    cl_cage = cleave_lability_sorted(cage_probe)
+    assert (cl_cage.kinds == 3).any(), "Expected 3-cut fragments on cubane cage"
+    adj: list[list[int]] = [[] for _ in range(len(cage_probe.atoms))]
+    for b_row in cage_probe.bonds:
+        u, v = int(b_row[0]), int(b_row[1])
+        adj[u].append(v)
+        adj[v].append(u)
+    for m_row in cl_cage.members[1:]:
+        idx_s = np.flatnonzero(m_row)
+        idx_c = np.flatnonzero(~m_row)
+        for comp in (idx_s, idx_c):
+            comp_set = set(comp.tolist())
+            seen_bfs = {int(comp[0])}
+            q_bfs = [int(comp[0])]
+            for cur in q_bfs:
+                for nxt in adj[cur]:
+                    if nxt in comp_set and nxt not in seen_bfs:
+                        seen_bfs.add(nxt)
+                        q_bfs.append(nxt)
+            assert len(seen_bfs) == len(comp_set), "Disconnected 3-cut fragment found"
     return matched
 
 
@@ -323,6 +350,7 @@ def _check_p0_p1_regressions(
         ),
         pretrained=False,
     ).eval()
+    m_curve_test.set_channel_c_vocab(vocab_c)
     item_nh4 = {
         "graph": gluc,
         "cleaved": cl_gluc,
@@ -474,7 +502,8 @@ def _check_p0_p1_regressions(
     pent = featurize_molecule("CCCCCO")
     assert pent is not None
     cl_pent = cleave_lability_sorted(pent)
-    ly_pent = build_sparse_layout(cl_pent, ADDUCT_TO_ID["[M-H2O+H]+"], 0, None)
+    ly_pent = build_sparse_layout(cl_pent, ADDUCT_TO_ID["[M-H2O+H]+"], 0, vocab_c)
+    assert np.sum(ly_pent.ab_scatter_idx[1:] == ly_pent.prec_bin_idx) == 0
     max_mz_pent = pent.neutral_mass + float(
         PRECURSOR_SHIFT_TABLE[ADDUCT_TO_ID["[M-H2O+H]+"]]
     )
@@ -568,6 +597,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
     assert 25_000_000 <= total_params <= 30_000_000, (
         f"Unexpected param count {total_params}"
     )
+    model.set_channel_c_vocab(vocab_c)
 
     neutral_smiles = ["COc1ccc(C(=O)O)cc1", "CC1OC(O)C(O)C(O)C1O"]
     neutral_items = []
@@ -626,11 +656,19 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
 
     multi_ce_idx = [
         i for i, b in enumerate(train_store.bundles) if len(b["spectra"]) >= 2
+    ][:3]
+    miss_ce_idx = [
+        i
+        for i, b in enumerate(train_store.bundles)
+        if i not in multi_ce_idx
+        and any(c < 0 for sp in b["spectra"] for c in sp["ce_steps"])
+    ][:3]
+    other_idx = [
+        i
+        for i, b in enumerate(train_store.bundles)
+        if i not in multi_ce_idx and i not in miss_ce_idx
     ][:4]
-    other_idx = [i for i, b in enumerate(train_store.bundles) if i not in multi_ce_idx][
-        :4
-    ]
-    picked_idx = (multi_ce_idx + other_idx)[:8]
+    picked_idx = (multi_ce_idx + miss_ce_idx + other_idx)[:8]
     ds1 = Stage1BundleDataset(train_store, vocab_c=vocab_c, dropout_rate=0.0, seed=42)
     items8 = [ds1[i] for i in picked_idx]
     b8 = collate_stage1(items8)
@@ -639,6 +677,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         SpecFluxTrainSettings(model=cfg, stage=1, precision="32-true"),
         pretrained=True,
     ).train()
+    s1_mod.model.set_channel_c_vocab(vocab_c)
 
     def _check_grads(
         mod: torch.nn.Module, freeze_c: bool, check_raw_tau: bool = False
@@ -696,6 +735,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         SpecFluxTrainSettings(model=cfg, stage=1, precision="32-true"),
         pretrained=False,
     ).train()
+    rand_mod.model.set_channel_c_vocab(vocab_c)
     rand_mod.zero_grad(set_to_none=True)
     loss_rand, _ = rand_mod.stage1_step(b8, freeze_c=False)
     assert torch.isfinite(loss_rand)
@@ -710,6 +750,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         f"E2E [3/6] Stage-1 (A_C unfrozen) loss={float(loss_unfrozen.detach()):.4f}, ALL 100% params finite & nonzero grad"
     )
 
+    s2_idx = [picked_idx[0], miss_ce_idx[0] if miss_ce_idx else picked_idx[1]]
     synth_lists = [
         (
             train_store.bundles[idx]["bundle_key"],
@@ -718,7 +759,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
                 for _ in range(3)
             ],
         )
-        for j, idx in enumerate(picked_idx[:2])
+        for j, idx in enumerate(s2_idx)
     ]
     ds2 = Stage2ListDataset(
         train_store, synth_lists, vocab_c=vocab_c, dropout_rate=0.0, seed=42
@@ -729,13 +770,15 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         pretrained=False,
     ).train()
     s2_mod.model.load_state_dict(s1_mod.model.state_dict(), strict=True)
+    s2_mod.model.set_channel_c_vocab(vocab_c)
     s2_mod.zero_grad(set_to_none=True)
     loss_s2, _ = s2_mod.stage2_step(b2)
-    assert torch.isfinite(loss_s2) and float(s2_mod.current_tau()) >= 0.03
+    tau_s2 = float(s2_mod.current_tau().detach())
+    assert torch.isfinite(loss_s2) and tau_s2 >= 0.03
     loss_s2.backward()
     _check_grads(s2_mod, freeze_c=False, check_raw_tau=True)
     print(
-        f"E2E [4/6] Stage-2 loss={float(loss_s2.detach()):.4f}, tau={float(s2_mod.current_tau()):.4f}, ALL grads finite & nonzero"
+        f"E2E [4/6] Stage-2 loss={float(loss_s2.detach()):.4f}, tau={tau_s2:.4f}, ALL grads finite & nonzero"
     )
 
     eval_items = items8[:4]

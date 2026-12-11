@@ -78,13 +78,15 @@ def ramp_loss(
     ce_mask: torch.Tensor,
     spec_mask: torch.Tensor,
 ) -> torch.Tensor:
+    has_ce = (ce_mask & (ce_vals >= 0)).any(dim=-1)
+    known_spec = spec_mask & has_ce
     abs_err = (
         F.smooth_l1_loss(
             p_0.float(), obs_prec_share.float(), beta=0.05, reduction="none"
         )
-        * spec_mask.float()
+        * known_spec.float()
     )
-    loss_abs = abs_err.sum(dim=-1) / spec_mask.float().sum(dim=-1).clamp(min=1.0)
+    loss_abs = abs_err.sum(dim=-1) / known_spec.float().sum(dim=-1).clamp(min=1.0)
 
     if p_0.shape[1] < 2:
         return loss_abs
@@ -92,7 +94,6 @@ def ramp_loss(
     ce_clean = torch.where(ce_mask & (ce_vals >= 0), ce_vals, 0.0)
     ce_cnt = (ce_mask & (ce_vals >= 0)).float().sum(dim=-1).clamp(min=1.0)
     mean_ce = ce_clean.sum(dim=-1) / ce_cnt
-    has_ce = (ce_mask & (ce_vals >= 0)).any(dim=-1)
     pair_valid = (
         spec_mask[:, 1:]
         & spec_mask[:, :-1]
@@ -214,6 +215,8 @@ def stage1_loss(
     preds: dict[str, torch.Tensor],
     batch: dict,
     c_mass_weight: float = 0.02,
+    gt_c_hit: torch.Tensor | None = None,
+    c_top_k: int = 256,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     p_lin = preds["p_lin"]
     p_sqrt = preds["p_sqrt"]
@@ -328,6 +331,31 @@ def stage1_loss(
         + 0.15 * m_frag_delta
         + c_mass_weight * m_c_sqrt
     )
+    m_c_pre_bce = p_lin.new_zeros(())
+    m_c_pre_rec = p_lin.new_zeros(())
+    c_pre_logits = preds.get("c_pre_logits")
+    if c_pre_logits is not None and gt_c_hit is not None:
+        c_valid = batch["c_valid_mask"]
+        c_valid_f = c_valid.float()
+        bce = (
+            F.binary_cross_entropy_with_logits(
+                c_pre_logits.float(),
+                gt_c_hit.float(),
+                pos_weight=c_pre_logits.new_tensor(10.0),
+                reduction="none",
+            )
+            * c_valid_f
+        )
+        m_c_pre_bce = bce.sum() / c_valid_f.sum().clamp(min=1.0)
+        total = total + 0.05 * m_c_pre_bce
+        with torch.no_grad():
+            k_sel = min(c_top_k, c_pre_logits.shape[1])
+            scores_masked = c_pre_logits.float().masked_fill(~c_valid, -1e9)
+            top_idx = torch.topk(scores_masked, k=k_sel, dim=-1).indices
+            hits_top = gt_c_hit.gather(1, top_idx) & c_valid.gather(1, top_idx)
+            n_gt = (gt_c_hit & c_valid).float().sum().clamp(min=1.0)
+            m_c_pre_rec = hits_top.float().sum() / n_gt
+
     metrics = {
         "loss": total.detach(),
         "js_sqrt": m_js_sqrt.detach(),
@@ -337,6 +365,8 @@ def stage1_loss(
         "frag_delta": m_frag_delta.detach(),
         "c_sqrt_mass": m_c_sqrt.detach(),
         "c_lin_mass": m_c_lin.detach(),
+        "c_pre_bce": m_c_pre_bce.detach(),
+        "c_pre_recall": m_c_pre_rec.detach(),
         "p_sqrt_top100_mass": m_top100.detach(),
         "eff_peaks": m_eff_peaks.detach(),
     }

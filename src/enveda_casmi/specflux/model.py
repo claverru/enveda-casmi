@@ -34,11 +34,12 @@ from enveda_casmi.specflux.chemistry import (
     NUM_ELEMENTS,
     NUM_INSTRUMENTS,
     NUM_NL_SLOTS,
+    ChannelCVocab,
 )
 
 TOP_C_FRAGS_DEFAULT = 2048
 TOP_C_NLS_DEFAULT = 1024
-MISSING_CE_GRID_CID = (20.0, 40.0, 60.0)
+MISSING_CE_GRID_CID = (15.0, 25.0, 35.0, 50.0, 65.0)
 MISSING_CE_GRID_EAD = (12.0, 16.0, 24.0)
 ATTN_MASK_VAL = -1e4
 
@@ -62,7 +63,10 @@ class SpecFluxConfig(BaseModel):
     ce_basis_rank: int = Field(default=6, gt=0)
     ce_frag_dim: int = Field(default=64, gt=0)
     vocab_c_size: int = Field(default=TOP_C_FRAGS_DEFAULT + TOP_C_NLS_DEFAULT, gt=0)
-    vocab_c_dim: int = Field(default=36, gt=0)
+    c_pre_dim: int = Field(default=64, gt=0)
+    c_dim: int = Field(default=128, gt=0)
+    c_top_k: int = Field(default=256, gt=0)
+    c_heads: int = Field(default=4, gt=0)
     dropout: float = Field(default=0.05, ge=0.0, lt=1.0)
     grad_checkpointing: bool = Field(default=False)
 
@@ -474,8 +478,13 @@ class FragInit(nn.Module):
         c0 = frag_cuts[..., 0].clamp(min=0)
         c1 = frag_cuts[..., 1].clamp(min=0)
         cut_edges = edges[b_idx, c0, c1] * cut_valid.unsqueeze(-1).to(dtype)
-        e0, e1 = cut_edges.unbind(dim=2)
-        edge_feats = torch.cat([e0 + e1, (e0 - e1).abs()], dim=-1)
+        e_sum = cut_edges.sum(dim=2)
+        n_cuts = cut_valid.sum(dim=2, keepdim=True).clamp(min=1).to(dtype)
+        e_mean = e_sum / n_cuts
+        e_disp = (
+            (cut_edges - e_mean.unsqueeze(2)).abs() * cut_valid.unsqueeze(-1).to(dtype)
+        ).sum(dim=2) / n_cuts
+        edge_feats = torch.cat([e_sum, e_disp], dim=-1)
 
         form_emb = self.formula_embedder(frag_formula, comp_formula, frag_has_other)
         g_exp = g_cf.unsqueeze(1).expand(-1, frag_members.shape[1], -1)
@@ -608,7 +617,7 @@ class ChannelABHead(nn.Module):
         self.prec_head = nn.Sequential(
             nn.Linear(2 * frag_dim + graph_dim, 128),
             nn.GELU(),
-            nn.Linear(128, 3),
+            nn.Linear(128, 4),
         )
         self.base_mlp = nn.Sequential(
             nn.Linear(frag_dim, 256),
@@ -618,6 +627,7 @@ class ChannelABHead(nn.Module):
         self.basis_proj = nn.Linear(frag_dim, self.ce_basis_rank * self.ce_frag_dim)
         with torch.no_grad():
             self.prec_head[-1].bias[0] = 1.0
+            self.prec_head[-1].bias[3] = 0.0
             self.base_mlp[-1].bias[0] = 0.0
 
     def forward(
@@ -655,18 +665,20 @@ class ChannelABHead(nn.Module):
         prec_raw = self.prec_head(
             torch.cat([frag_states[:, 0], pool[:, 0], g_cf], dim=-1)
         ).float()
-        log_a0 = prec_raw[:, 0].clamp(-12.0, 6.0)
+        a0 = prec_raw[:, 0].clamp(-6.0, 6.0)
         u50_0 = 1.2 * torch.sigmoid(prec_raw[:, 1])
         beta0 = 2.0 + 18.0 * torch.sigmoid(prec_raw[:, 2])
+        a0_miss = prec_raw[:, 3].clamp(-6.0, 6.0)
 
         base_out = self.base_mlp(h).float()
         h_basis = self.basis_proj(h).view(
             b, k_act, self.ce_basis_rank, self.ce_frag_dim
         )
         return {
-            "log_a0": log_a0,
+            "a0": a0,
             "u50_0": u50_0,
             "beta0": beta0,
+            "a0_miss": a0_miss,
             "log_amp_base": base_out[..., 0],
             "car_base": base_out[..., 1 : 1 + MAX_CARRIERS],
             "dh_base": base_out[..., 1 + MAX_CARRIERS :],
@@ -679,46 +691,173 @@ class ChannelCHead(nn.Module):
         self,
         graph_dim: int,
         vocab_size: int,
-        vocab_dim: int,
+        c_pre_dim: int = 64,
+        c_dim: int = 128,
+        c_top_k: int = 256,
+        c_heads: int = 4,
+        dropout: float = 0.05,
         ce_basis_rank: int = 6,
     ):
         super().__init__()
-        self.query_proj = nn.Sequential(
-            nn.Linear(3 * graph_dim, vocab_dim * 2),
-            nn.GELU(),
-            nn.Linear(vocab_dim * 2, vocab_dim),
+        self.c_dim = int(c_dim)
+        self.c_top_k = int(c_top_k)
+        self.c_heads = int(c_heads)
+        self.head_dim = self.c_dim // self.c_heads
+        self.ce_basis_rank = int(ce_basis_rank)
+
+        self.register_buffer(
+            "vocab_formulas",
+            torch.zeros(vocab_size, 10, dtype=torch.float32),
         )
-        self.vocab_emb = nn.Embedding(vocab_size, vocab_dim)
-        self.vocab_amp_bias = nn.Embedding(vocab_size, 1)
-        self.vocab_basis = nn.Embedding(vocab_size, ce_basis_rank)
-        self.basis_scale = nn.Linear(vocab_dim, ce_basis_rank)
+        self.register_buffer(
+            "vocab_is_nl",
+            torch.zeros(vocab_size, dtype=torch.bool),
+        )
+
+        self.pre_query = nn.Sequential(
+            nn.Linear(3 * graph_dim, c_pre_dim * 2),
+            nn.GELU(),
+            nn.Linear(c_pre_dim * 2, c_pre_dim),
+        )
+        self.vocab_emb = nn.Embedding(vocab_size, c_pre_dim)
+        self.vocab_bias = nn.Embedding(vocab_size, 1)
+
+        self.c_formula_embedder = FormulaEmbedder(c_dim)
+        self.c_id_emb = nn.Embedding(vocab_size, c_dim)
+        self.c_cond_proj = nn.Linear(3 * graph_dim, c_dim)
+
+        self.norm_q = nn.LayerNorm(c_dim)
+        self.norm_kv = nn.LayerNorm(graph_dim)
+        self.q_proj = nn.Linear(c_dim, c_dim)
+        self.k_proj = nn.Linear(graph_dim, c_dim)
+        self.v_proj = nn.Linear(graph_dim, c_dim)
+        self.out_proj = nn.Linear(c_dim, c_dim)
+        self.norm2 = nn.LayerNorm(c_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(c_dim, 2 * c_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * c_dim, c_dim),
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.delta_head = nn.Linear(c_dim, 1)
+        self.basis_head = nn.Linear(c_dim, ce_basis_rank)
+
         nn.init.normal_(self.vocab_emb.weight, std=0.02)
-        nn.init.constant_(self.vocab_amp_bias.weight, -3.5)
-        nn.init.normal_(self.vocab_basis.weight, std=0.02)
-        nn.init.normal_(self.basis_scale.weight, std=0.01)
-        nn.init.zeros_(self.basis_scale.bias)
+        nn.init.constant_(self.vocab_bias.weight, -3.5)
+        nn.init.normal_(self.c_id_emb.weight, std=0.02)
+        nn.init.zeros_(self.delta_head.weight)
+        nn.init.zeros_(self.delta_head.bias)
+        nn.init.normal_(self.basis_head.weight, std=0.02)
+        nn.init.zeros_(self.basis_head.bias)
+
+    def set_vocab(self, vocab_c: ChannelCVocab) -> None:
+        v_max = self.vocab_formulas.shape[0]
+        n_f = min(vocab_c.num_frags, v_max)
+        n_n = min(vocab_c.num_nls, max(0, v_max - n_f))
+        with torch.no_grad():
+            self.vocab_formulas.zero_()
+            self.vocab_is_nl.zero_()
+            if n_f > 0:
+                self.vocab_formulas[:n_f].copy_(
+                    torch.from_numpy(vocab_c.frag_formulas[:n_f]).float()
+                )
+            if n_n > 0:
+                self.vocab_formulas[n_f : n_f + n_n].copy_(
+                    torch.from_numpy(vocab_c.nl_formulas[:n_n]).float()
+                )
+                self.vocab_is_nl[n_f : n_f + n_n] = True
 
     def forward(
         self,
+        nodes: torch.Tensor,
+        atom_mask: torch.Tensor,
         g_cf: torch.Tensor,
         h_charge: torch.Tensor,
         cond: torch.Tensor,
         c_vocab_idx: torch.Tensor,
+        c_scatter_idx: torch.Tensor,
         c_valid_mask: torch.Tensor,
+        eff_parent_formula: torch.Tensor,
+        parent_has_other: torch.Tensor,
+        gt_c_hit: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        q = self.query_proj(torch.cat([g_cf, h_charge, cond], dim=-1))
-        v_emb = self.vocab_emb(c_vocab_idx)
-        v_bias = self.vocab_amp_bias(c_vocab_idx).squeeze(-1)
-        amp_dot = (q.unsqueeze(1) * v_emb).sum(dim=-1)
-        log_amp_base = (amp_dot.float() + v_bias.float()).masked_fill(
-            ~c_valid_mask, -60.0
+        b, c_max = c_vocab_idx.shape
+        cond_all = torch.cat([g_cf, h_charge, cond], dim=-1)
+        q_pre = self.pre_query(cond_all)
+        v_pre = self.vocab_emb(c_vocab_idx)
+        b_pre = self.vocab_bias(c_vocab_idx).squeeze(-1)
+        s_pre = (
+            (q_pre.unsqueeze(1) * v_pre).sum(dim=-1).float() + b_pre.float()
+        ).masked_fill(~c_valid_mask, -60.0)
+
+        k_sel = min(self.c_top_k, c_max)
+        sel_score = torch.where(c_valid_mask, s_pre.detach(), -1e9)
+        if gt_c_hit is not None:
+            sel_score = torch.where(c_valid_mask & gt_c_hit, sel_score + 1e3, sel_score)
+        sel_pos = torch.topk(sel_score, k=k_sel, dim=-1).indices
+        sel_vocab = c_vocab_idx.gather(1, sel_pos)
+        sel_scatter = c_scatter_idx.gather(1, sel_pos)
+        sel_valid = c_valid_mask.gather(1, sel_pos)
+        sel_s_pre = s_pre.gather(1, sel_pos)
+
+        v_form = self.vocab_formulas[sel_vocab]
+        is_nl = self.vocab_is_nl[sel_vocab].unsqueeze(-1)
+        ep = eff_parent_formula.unsqueeze(1).float()
+        ep_minus_v = (ep - v_form).clamp(min=0.0)
+        c_form = torch.where(is_nl, ep_minus_v, v_form)
+        c_comp = torch.where(is_nl, v_form, ep_minus_v)
+        m_sel_f = sel_valid.unsqueeze(-1).float()
+        c_form = c_form * m_sel_f
+        c_comp = c_comp * m_sel_f
+        p_other = parent_has_other.view(b, 1).expand(b, k_sel) * sel_valid.float()
+
+        c_tok = (
+            self.c_formula_embedder(c_form, c_comp, p_other).to(nodes.dtype)
+            + self.c_id_emb(sel_vocab).to(nodes.dtype)
+            + self.c_cond_proj(cond_all).to(nodes.dtype).unsqueeze(1)
         )
-        c_basis = (
-            self.vocab_basis(c_vocab_idx) + self.basis_scale(q).unsqueeze(1)
-        ) * c_valid_mask.unsqueeze(-1).to(q.dtype)
+
+        n_atoms = nodes.shape[1]
+        q_in = self.norm_q(c_tok)
+        kv_in = self.norm_kv(nodes)
+        q = (
+            self.q_proj(q_in)
+            .view(b, k_sel, self.c_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        k = (
+            self.k_proj(kv_in)
+            .view(b, n_atoms, self.c_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj(kv_in)
+            .view(b, n_atoms, self.c_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        attn_mask = torch.zeros(
+            (b, 1, 1, n_atoms), dtype=q.dtype, device=nodes.device
+        ).masked_fill(~atom_mask.view(b, 1, 1, n_atoms), ATTN_MASK_VAL)
+        attended = (
+            F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+            .transpose(1, 2)
+            .reshape(b, k_sel, self.c_dim)
+        )
+        c_tok = c_tok + self.dropout(self.out_proj(attended))
+        c_tok = c_tok + self.dropout(self.ffn(self.norm2(c_tok)))
+        c_tok = c_tok * sel_valid.unsqueeze(-1).to(c_tok.dtype)
+
+        log_amp_base = (
+            sel_s_pre + self.delta_head(c_tok).squeeze(-1).float()
+        ).masked_fill(~sel_valid, -60.0)
+        c_basis = self.basis_head(c_tok) * sel_valid.unsqueeze(-1).to(c_tok.dtype)
         return {
             "log_amp_base": log_amp_base,
             "c_basis": c_basis,
+            "c_scatter_idx": sel_scatter,
+            "c_valid_mask": sel_valid,
+            "pre_logits": s_pre,
         }
 
 
@@ -730,7 +869,6 @@ class EnergyEncoder(nn.Module):
         ce_frag_dim: int = 64,
     ):
         super().__init__()
-        self.delta_inst = nn.Parameter(torch.zeros(NUM_INSTRUMENTS - 1))
         self.register_buffer(
             "freqs",
             torch.tensor([0.5, 1.0, 2.0, 4.0, 6.0, 8.0], dtype=torch.float32),
@@ -739,6 +877,12 @@ class EnergyEncoder(nn.Module):
         in_dim = 14 + NUM_ACTIVATIONS + NUM_INSTRUMENTS
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, ce_dim),
+            nn.SiLU(),
+            nn.Linear(ce_dim, ce_dim),
+            nn.SiLU(),
+        )
+        self.missing_mlp = nn.Sequential(
+            nn.Linear(NUM_ACTIVATIONS + NUM_INSTRUMENTS, ce_dim),
             nn.SiLU(),
             nn.Linear(ce_dim, ce_dim),
             nn.SiLU(),
@@ -759,20 +903,20 @@ class EnergyEncoder(nn.Module):
         ce_vals: torch.Tensor,
         activation_id: torch.Tensor,
         instrument_id: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         b, s, e_steps = ce_vals.shape
-        u_base = normalize_collision_energy(ce_vals.float(), activation_id)
-        d_table = torch.cat(
-            [
-                self.delta_inst.new_zeros((1,), dtype=torch.float32),
-                0.15 * torch.tanh(self.delta_inst.float()),
-            ],
-            dim=0,
+        ce_is_missing = ce_vals < 0.0
+        u_base = normalize_collision_energy(
+            ce_vals.float().clamp(min=0.0), activation_id
         )
-        is_cid = (activation_id == 0).float()
-        d_inst = (d_table[instrument_id.long()] * is_cid).view(b, 1, 1)
-        u_eff = (u_base + d_inst).clamp(-0.15, 1.40)
-        phases = u_eff.unsqueeze(-1) * self.freqs
+        phases = u_base.unsqueeze(-1) * self.freqs
         act_oh = (
             F.one_hot(activation_id.long(), NUM_ACTIVATIONS)
             .float()
@@ -785,22 +929,26 @@ class EnergyEncoder(nn.Module):
             .view(b, 1, 1, NUM_INSTRUMENTS)
             .expand(b, s, e_steps, NUM_INSTRUMENTS)
         )
+        dtype = self.mlp[0].weight.dtype
         feats = torch.cat(
             [
                 torch.sin(phases),
                 torch.cos(phases),
-                u_eff.unsqueeze(-1),
-                (u_eff * u_eff).unsqueeze(-1),
+                u_base.unsqueeze(-1),
+                (u_base * u_base).unsqueeze(-1),
                 act_oh,
                 inst_oh,
             ],
             dim=-1,
-        ).to(self.mlp[0].weight.dtype)
-        z = self.mlp(feats)
+        ).to(dtype)
+        miss_feats = torch.cat([act_oh, inst_oh], dim=-1).to(dtype)
+        z_known = self.mlp(feats)
+        z_miss = self.missing_mlp(miss_feats)
+        z = torch.where(ce_is_missing.unsqueeze(-1), z_miss, z_known)
         w_ab = self.ab_weights(z)
         gamma_ab, beta_ab = self.ab_film(z).chunk(2, dim=-1)
         w_c = self.c_weights(z)
-        return u_eff, w_ab, gamma_ab, beta_ab, w_c
+        return u_base, ce_is_missing, w_ab, gamma_ab, beta_ab, w_c
 
 
 def normalize_collision_energy(
@@ -879,11 +1027,22 @@ class SpecFluxModel(nn.Module):
             g_dim, config.frag_dim, config.ce_basis_rank, config.ce_frag_dim
         )
         self.channel_c = ChannelCHead(
-            g_dim, config.vocab_c_size, config.vocab_c_dim, config.ce_basis_rank
+            g_dim,
+            config.vocab_c_size,
+            config.c_pre_dim,
+            config.c_dim,
+            config.c_top_k,
+            config.c_heads,
+            config.dropout,
+            config.ce_basis_rank,
         )
         self.energy_enc = EnergyEncoder(
             config.ce_dim, config.ce_basis_rank, config.ce_frag_dim
         )
+
+    def set_channel_c_vocab(self, vocab_c: ChannelCVocab | None) -> None:
+        if vocab_c is not None:
+            self.channel_c.set_vocab(vocab_c)
 
     def encode_candidates(
         self,
@@ -911,7 +1070,7 @@ class SpecFluxModel(nn.Module):
         has_mem = mem_b.any(dim=-1, keepdim=True)
         mask_s = torch.where(has_mem, mem_b, atom_valid.expand(-1, f_sz, -1))
 
-        c_atoms = frag_cuts.reshape(b_sz, f_sz, 4)
+        c_atoms = frag_cuts.reshape(b_sz, f_sz, -1)
         buf = torch.zeros(
             (b_sz, f_sz, n_sz + 1), dtype=torch.bool, device=frag_members.device
         )
@@ -953,6 +1112,7 @@ class SpecFluxModel(nn.Module):
         edges_lower: torch.Tensor,
         batch: dict,
         freeze_channel_c: bool = False,
+        gt_c_hit: torch.Tensor | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         _, nodes, edges, alpha, h_charge, g_cf, cond = self.backbone.encode_conditioned(
             globals_lower,
@@ -1019,23 +1179,40 @@ class SpecFluxModel(nn.Module):
         )
         if freeze_channel_c:
             c_idx = batch["c_vocab_idx"]
+            k_sel = min(self.config.c_top_k, c_idx.shape[1])
             c_params = {
                 "log_amp_base": torch.full(
-                    c_idx.shape, -60.0, dtype=torch.float32, device=frag_states.device
+                    (c_idx.shape[0], k_sel),
+                    -60.0,
+                    dtype=torch.float32,
+                    device=frag_states.device,
                 ),
                 "c_basis": torch.zeros(
-                    (*c_idx.shape, self.config.ce_basis_rank),
+                    (c_idx.shape[0], k_sel, self.config.ce_basis_rank),
                     dtype=frag_states.dtype,
                     device=frag_states.device,
                 ),
+                "c_scatter_idx": batch["c_scatter_idx"][:, :k_sel],
+                "c_valid_mask": torch.zeros(
+                    (c_idx.shape[0], k_sel),
+                    dtype=torch.bool,
+                    device=frag_states.device,
+                ),
+                "pre_logits": None,
             }
         else:
             c_params = self.channel_c(
+                nodes,
+                batch["atom_mask"],
                 g_cf,
                 h_charge,
                 cond,
                 batch["c_vocab_idx"],
+                batch["c_scatter_idx"],
                 batch["c_valid_mask"],
+                batch["eff_parent_formula"],
+                batch["parent_has_other"],
+                gt_c_hit=gt_c_hit,
             )
         return ab_params, c_params
 
@@ -1052,21 +1229,29 @@ class SpecFluxModel(nn.Module):
         k_act = ab_params["log_amp_base"].shape[1]
         max_p = int(batch["max_p"])
         device = ce_vals.device
-        u_eff, w_ab, gamma_ab, beta_ab, w_c = self.energy_enc(
+        u_base, ce_is_missing, w_ab, gamma_ab, beta_ab, w_c = self.energy_enc(
             ce_vals, batch["activation_id"], batch["instrument_id"]
         )
         w_all = ce_weights.float()
 
         active_mask = batch["active_mask"]
+        frag_active = active_mask & (~batch["active_is_prec"])
         ab_valid_mask = batch["ab_valid_mask"]
-        ab_valid_exp = ab_valid_mask.unsqueeze(1)
-        car_valid_exp = ab_valid_mask.any(dim=-1).unsqueeze(1)
+        frag_ab_valid = ab_valid_mask & (~batch["active_is_prec"][..., None, None])
+        frag_ab_valid_exp = frag_ab_valid.unsqueeze(1)
+        car_valid_exp = frag_ab_valid.any(dim=-1).unsqueeze(1)
         idx_ab = batch["ab_scatter_idx"].reshape(b, 1, -1).expand(b, s, -1)
-
-        log_g0 = 2.0 * ab_params["log_a0"].view(b, 1, 1) + F.logsigmoid(
-            -ab_params["beta0"].view(b, 1, 1)
-            * (u_eff - ab_params["u50_0"].view(b, 1, 1))
+        prec_idx_e = (
+            batch["prec_bin_idx"].clamp(0, max_p - 1).view(b, 1, 1).expand(b, s, 1)
         )
+
+        p0_known = torch.sigmoid(
+            ab_params["a0"].view(b, 1, 1)
+            - ab_params["beta0"].view(b, 1, 1)
+            * (u_base - ab_params["u50_0"].view(b, 1, 1))
+        )
+        p0_miss = torch.sigmoid(ab_params["a0_miss"]).view(b, 1, 1).expand_as(u_base)
+        p0_all = torch.where(ce_is_missing, p0_miss, p0_known)
 
         h_basis = ab_params["h_basis"]
         r_ce = self.config.ce_basis_rank
@@ -1077,8 +1262,8 @@ class SpecFluxModel(nn.Module):
         dh_base = ab_params["dh_base"]
 
         if use_channel_c:
-            c_valid = batch["c_valid_mask"]
-            idx_c = batch["c_scatter_idx"].view(b, 1, -1).expand(b, s, -1)
+            c_valid = c_params["c_valid_mask"]
+            idx_c = c_params["c_scatter_idx"].view(b, 1, -1).expand(b, s, -1)
             c_log_base = c_params["log_amp_base"]
             c_basis_t = c_params["c_basis"].transpose(1, 2).contiguous()
 
@@ -1092,11 +1277,10 @@ class SpecFluxModel(nn.Module):
             h_e = F.silu(h_e * (1.0 + gamma_e) + beta_e)
             ce_out = self.energy_enc.ab_head(h_e).float()
 
-            log_amp_e = (log_amp_base.unsqueeze(1) + ce_out[..., 0]).clamp(-12.0, 6.0)
-            log_g_ab_e = (2.0 * log_amp_e).masked_fill(~active_mask.unsqueeze(1), -60.0)
-            log_g_ab_e = torch.cat(
-                [log_g0[:, :, e_idx : e_idx + 1], log_g_ab_e[..., 1:]], dim=-1
-            )
+            log_amp_e = (
+                log_amp_base.unsqueeze(1) + 3.0 * torch.tanh(ce_out[..., 0])
+            ).clamp(-12.0, 6.0)
+            log_g_ab_e = (2.0 * log_amp_e).masked_fill(~frag_active.unsqueeze(1), -60.0)
 
             car_logits_e = (
                 car_base.unsqueeze(1) + ce_out[..., 1 : 1 + MAX_CARRIERS]
@@ -1107,18 +1291,20 @@ class SpecFluxModel(nn.Module):
                 (dh_base.unsqueeze(1) + ce_out[..., 1 + MAX_CARRIERS :])
                 .unsqueeze(3)
                 .expand(b, s, k_act, MAX_CARRIERS, NUM_DH)
-                .masked_fill(~ab_valid_exp, ATTN_MASK_VAL)
+                .masked_fill(~frag_ab_valid_exp, ATTN_MASK_VAL)
             )
             log_p_dh_e = F.log_softmax(dh_logits_e, dim=-1)
 
             log_ion_e = (
                 log_g_ab_e[:, :, :, None, None] + log_p_car_e.unsqueeze(-1) + log_p_dh_e
-            ).masked_fill(~ab_valid_exp, -60.0)
+            ).masked_fill(~frag_ab_valid_exp, -60.0)
             max_log_e = log_ion_e.reshape(b, s, -1).amax(dim=-1, keepdim=True)
             if use_channel_c:
                 w_c_e = w_c[:, :, e_idx].to(c_basis_t.dtype)
                 c_delta_e = torch.bmm(w_c_e, c_basis_t).float()
-                log_amp_c_e = (c_log_base.unsqueeze(1) + c_delta_e).clamp(-12.0, 6.0)
+                log_amp_c_e = (
+                    c_log_base.unsqueeze(1) + 2.0 * torch.tanh(c_delta_e)
+                ).clamp(-12.0, 6.0)
                 log_g_c_e = (2.0 * log_amp_c_e).masked_fill(
                     ~c_valid.unsqueeze(1), -60.0
                 )
@@ -1133,11 +1319,12 @@ class SpecFluxModel(nn.Module):
                         min=-40.0, max=0.0
                     )
                 )
-                * ab_valid_exp.float()
+                * frag_ab_valid_exp.float()
             )
             buf_ab = torch.zeros((b, s, max_p + 1), dtype=torch.float32, device=device)
             buf_ab.scatter_add_(2, idx_ab, flux_ab_e.reshape(b, s, -1))
-            g_ab_e = buf_ab[..., :max_p]
+            g_ab_frag_e = buf_ab[..., :max_p].scatter(2, prec_idx_e, 0.0)
+
             w_e = w_all[:, :, e_idx]
             if use_channel_c:
                 flux_c_e = (
@@ -1148,20 +1335,29 @@ class SpecFluxModel(nn.Module):
                     (b, s, max_p + 1), dtype=torch.float32, device=device
                 )
                 buf_c.scatter_add_(2, idx_c, flux_c_e)
-                g_c_e = buf_c[..., :max_p]
-                g_bin_e = g_ab_e + g_c_e
-                sum_g_e = g_bin_e.sum(dim=-1, keepdim=True) + 1e-12
+                g_c_e = buf_c[..., :max_p].scatter(2, prec_idx_e, 0.0)
+                g_frag_e = g_ab_frag_e + g_c_e
+            else:
+                g_frag_e = g_ab_frag_e
+
+            sum_g_frag_e = g_frag_e.sum(dim=-1, keepdim=True)
+            has_frag = sum_g_frag_e > 1e-11
+            p_frag_e = g_frag_e / (sum_g_frag_e + 1e-12)
+            p0_e_s = torch.where(
+                has_frag,
+                p0_all[:, :, e_idx : e_idx + 1],
+                torch.ones_like(sum_g_frag_e),
+            )
+            p_lin_e = ((1.0 - p0_e_s) * p_frag_e).scatter_add(2, prec_idx_e, p0_e_s)
+            p_lin = p_lin + p_lin_e * w_e.unsqueeze(-1)
+            if use_channel_c:
                 sum_g_c_safe = (
-                    g_ab_e.detach().sum(dim=-1, keepdim=True)
+                    g_ab_frag_e.detach().sum(dim=-1, keepdim=True)
                     + g_c_e.sum(dim=-1, keepdim=True)
                     + 1e-12
                 )
-                p_lin_c = p_lin_c + (g_c_e / sum_g_c_safe) * w_e.unsqueeze(-1)
-            else:
-                g_bin_e = g_ab_e
-                sum_g_e = g_bin_e.sum(dim=-1, keepdim=True) + 1e-12
-
-            p_lin = p_lin + (g_bin_e / sum_g_e) * w_e.unsqueeze(-1)
+                p_c_e = (1.0 - p0_e_s.detach()) * (g_c_e / sum_g_c_safe)
+                p_lin_c = p_lin_c + p_c_e * w_e.unsqueeze(-1)
 
         bin_valid = batch["bin_valid"].unsqueeze(1)
         p_lin = p_lin * bin_valid
@@ -1197,6 +1393,7 @@ class SpecFluxModel(nn.Module):
             "p_0": p_0,
             "c_lin_mass": c_lin_mass,
             "c_sqrt_mass": c_sqrt_mass,
+            "c_pre_logits": c_params.get("pre_logits") if use_channel_c else None,
         }
 
     def forward(
@@ -1205,6 +1402,7 @@ class SpecFluxModel(nn.Module):
         ce_vals: torch.Tensor,
         ce_weights: torch.Tensor,
         freeze_channel_c: bool = False,
+        gt_c_hit: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         mol_global, nodes, edges = self.encode_candidates(
             batch["atoms"],
@@ -1215,7 +1413,12 @@ class SpecFluxModel(nn.Module):
             batch["atom_mask"],
         )
         ab_params, c_params = self.predict_condition_params(
-            mol_global, nodes, edges, batch, freeze_channel_c=freeze_channel_c
+            mol_global,
+            nodes,
+            edges,
+            batch,
+            freeze_channel_c=freeze_channel_c,
+            gt_c_hit=gt_c_hit,
         )
         return self.evaluate_energies(
             ab_params,

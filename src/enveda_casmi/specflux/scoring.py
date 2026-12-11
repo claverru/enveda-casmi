@@ -19,6 +19,7 @@ def resolve_batch_energies(
     ce_mask: torch.Tensor,
     activation_id: torch.Tensor,
     has_missing_ce: bool | None = None,
+    use_missing_token: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     b, s, e_steps = ce_vals.shape
     device = ce_vals.device
@@ -34,28 +35,49 @@ def resolve_batch_energies(
         return known_vals, known_weights
 
     spec_has_known = has_known.any(dim=-1)
-    n_grid = len(MISSING_CE_GRID_CID)
-    if e_steps < n_grid:
-        pad = n_grid - e_steps
+    if use_missing_token:
+        miss_vals = torch.zeros_like(known_vals)
+        miss_vals[..., 0] = -1.0
+        miss_weights = torch.zeros_like(known_weights)
+        miss_weights[..., 0] = 1.0
+        resolved_vals = torch.where(spec_has_known.unsqueeze(-1), known_vals, miss_vals)
+        resolved_weights = torch.where(
+            spec_has_known.unsqueeze(-1), known_weights, miss_weights
+        )
+        return resolved_vals, resolved_weights
+
+    n_cid = len(MISSING_CE_GRID_CID)
+    n_ead = len(MISSING_CE_GRID_EAD)
+    out_steps = max(e_steps, n_cid, n_ead)
+    if e_steps < out_steps:
+        pad = out_steps - e_steps
         known_vals = F.pad(known_vals, (0, pad), value=0.0)
         known_weights = F.pad(known_weights, (0, pad), value=0.0)
-        out_steps = n_grid
-    else:
-        out_steps = e_steps
 
-    grid_cid = torch.tensor(
-        MISSING_CE_GRID_CID, dtype=torch.float32, device=device
-    ).view(1, 1, n_grid)
-    grid_ead = torch.tensor(
-        MISSING_CE_GRID_EAD, dtype=torch.float32, device=device
-    ).view(1, 1, n_grid)
+    cid_vals = F.pad(
+        torch.tensor(MISSING_CE_GRID_CID, dtype=torch.float32, device=device),
+        (0, out_steps - n_cid),
+        value=0.0,
+    ).view(1, 1, out_steps)
+    ead_vals = F.pad(
+        torch.tensor(MISSING_CE_GRID_EAD, dtype=torch.float32, device=device),
+        (0, out_steps - n_ead),
+        value=0.0,
+    ).view(1, 1, out_steps)
+    cid_w = F.pad(
+        torch.full((n_cid,), 1.0 / n_cid, dtype=torch.float32, device=device),
+        (0, out_steps - n_cid),
+        value=0.0,
+    ).view(1, 1, out_steps)
+    ead_w = F.pad(
+        torch.full((n_ead,), 1.0 / n_ead, dtype=torch.float32, device=device),
+        (0, out_steps - n_ead),
+        value=0.0,
+    ).view(1, 1, out_steps)
+
     is_ead = (activation_id == 1).view(b, 1, 1)
-    grid_vals = torch.where(is_ead, grid_ead, grid_cid).expand(b, s, n_grid)
-    probs = torch.full((b, s, n_grid), 1.0 / n_grid, dtype=torch.float32, device=device)
-
-    if out_steps > n_grid:
-        grid_vals = F.pad(grid_vals, (0, out_steps - n_grid), value=0.0)
-        probs = F.pad(probs, (0, out_steps - n_grid), value=0.0)
+    grid_vals = torch.where(is_ead, ead_vals, cid_vals).expand(b, s, out_steps)
+    probs = torch.where(is_ead, ead_w, cid_w).expand(b, s, out_steps)
 
     resolved_vals = torch.where(spec_has_known.unsqueeze(-1), known_vals, grid_vals)
     resolved_weights = torch.where(spec_has_known.unsqueeze(-1), known_weights, probs)

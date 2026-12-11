@@ -77,8 +77,9 @@ class SpecFluxPredictor:
         self.device = device
         self.use_fp16 = bool(use_fp16 and device.type == "cuda")
         self.models = []
-        for m in models:
+        for m, v in zip(models, vocabs, strict=True):
             m.eval()
+            m.set_channel_c_vocab(v)
             m.to(device=device, dtype=torch.float32)
             self.models.append(m)
         self.vocabs = vocabs

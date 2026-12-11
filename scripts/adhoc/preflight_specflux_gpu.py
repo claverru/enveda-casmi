@@ -78,10 +78,19 @@ def _move(batch: dict, device: torch.device) -> dict:
     }
 
 
-def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
-    sorted_b = sorted(store.bundles, key=lambda b: -int(b["num_atoms"]))
-    heavy = [b for b in sorted_b if int(b["num_atoms"]) <= 96][:bs]
-    assert heavy, "No bundles found for width=96"
+def _worst_width_batch(store, vocab_c, width: int, bs: int) -> dict:
+    lo = 1 if width <= 16 else width - 7
+    sorted_b = sorted(
+        [b for b in store.bundles if lo <= int(b["num_atoms"]) <= width],
+        key=lambda b: -int(b["num_atoms"]),
+    )
+    if not sorted_b:
+        sorted_b = sorted(
+            [b for b in store.bundles if int(b["num_atoms"]) <= width],
+            key=lambda b: -int(b["num_atoms"]),
+        )
+    heavy = sorted_b[:bs]
+    assert heavy, f"No bundles found for width={width}"
     ds = Stage1BundleDataset(store, vocab_c=vocab_c, dropout_rate=0.0, seed=42)
     idx_map = {id(b): i for i, b in enumerate(store.bundles)}
     items = [ds[idx_map[id(b)]] for b in heavy]
@@ -90,8 +99,8 @@ def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
     batch = collate_stage1(items)
     b_sz = batch["atoms"].shape[0]
     n_cur = batch["atoms"].shape[1]
-    if n_cur < 96:
-        pad_n = 96 - n_cur
+    if n_cur < width:
+        pad_n = width - n_cur
         batch["atoms"] = torch.nn.functional.pad(batch["atoms"], (0, pad_n), value=0)
         batch["charges"] = torch.nn.functional.pad(
             batch["charges"], (0, pad_n), value=2
@@ -112,8 +121,8 @@ def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
             batch["frag_members"], (0, pad_n), value=0.0
         )
     f_cur = batch["frag_mask"].shape[1]
-    if f_cur < 392:
-        pad_f = 392 - f_cur
+    if f_cur < 520:
+        pad_f = 520 - f_cur
         batch["frag_members"] = torch.nn.functional.pad(
             batch["frag_members"], (0, 0, 0, pad_f), value=0.0
         )
@@ -136,8 +145,8 @@ def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
             batch["frag_mask"], (0, pad_f), value=False
         )
     k_cur = batch["active_mask"].shape[1]
-    if k_cur < 2048:
-        pad_k = 2048 - k_cur
+    if k_cur < 3072:
+        pad_k = 3072 - k_cur
         max_p = int(batch["max_p"])
         batch["active_frag_idx"] = torch.nn.functional.pad(
             batch["active_frag_idx"], (0, pad_k), value=0
@@ -244,33 +253,35 @@ class PreflightSpecFluxCLI(CLISettings):
             precision="bf16-mixed",
         )
         mod = SpecFluxLightningModule(train_cfg, pretrained=True).to(device).train()
+        mod.model.set_channel_c_vocab(vocab_c)
         opt = mod.configure_optimizers()["optimizer"]
 
-        bs_96 = width_scaled_batch_size(96, self.batch_size)
-        w96_cpu = _worst_width96_batch(train_store, vocab_c, bs_96)
-        w96_gpu = _move(w96_cpu, device)
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats(device)
-        t_w96 = time.perf_counter()
-        for _ in range(3):
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                loss96, _ = mod.stage1_step(w96_gpu, freeze_c=False)
-            assert torch.isfinite(loss96)
-            loss96.backward()
-            torch.nn.utils.clip_grad_norm_(mod.parameters(), 1.0)
-            opt.step()
-        torch.cuda.synchronize()
-        vram_96 = torch.cuda.max_memory_allocated(device) / (1024.0**3)
-        print(
-            f"[Preflight width=96] bs={bs_96} F={w96_cpu['frag_mask'].shape[1]} "
-            f"K={w96_cpu['active_mask'].shape[1]} S={w96_cpu['spec_mask'].shape[1]} "
-            f"E={w96_cpu['ce_vals'].shape[2]} | "
-            f"3 steps in {time.perf_counter() - t_w96:.2f}s | peak_vram={vram_96:.2f} GiB"
-        )
-        assert vram_96 <= 20.0, f"width=96 peak VRAM {vram_96:.2f} > 20.0 GiB"
-        del w96_cpu, w96_gpu
-        torch.cuda.empty_cache()
+        for w in (32, 48, 96):
+            bs_w = width_scaled_batch_size(w, self.batch_size)
+            w_cpu = _worst_width_batch(train_store, vocab_c, w, bs_w)
+            w_gpu = _move(w_cpu, device)
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats(device)
+            t_w = time.perf_counter()
+            for _ in range(3):
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    loss_w, _ = mod.stage1_step(w_gpu, freeze_c=False)
+                assert torch.isfinite(loss_w)
+                loss_w.backward()
+                torch.nn.utils.clip_grad_norm_(mod.parameters(), 1.0)
+                opt.step()
+            torch.cuda.synchronize()
+            vram_w = torch.cuda.max_memory_allocated(device) / (1024.0**3)
+            print(
+                f"[Preflight width={w}] bs={bs_w} F={w_cpu['frag_mask'].shape[1]} "
+                f"K={w_cpu['active_mask'].shape[1]} C={w_cpu['c_valid_mask'].shape[1]} "
+                f"S={w_cpu['spec_mask'].shape[1]} E={w_cpu['ce_vals'].shape[2]} | "
+                f"3 steps in {time.perf_counter() - t_w:.2f}s | peak_vram={vram_w:.2f} GiB"
+            )
+            assert vram_w <= 20.0, f"width={w} peak VRAM {vram_w:.2f} > 20.0 GiB"
+            del w_cpu, w_gpu
+            torch.cuda.empty_cache()
 
         train_ds = Stage1BundleDataset(
             train_store, vocab_c=vocab_c, dropout_rate=0.15, seed=42
@@ -373,8 +384,11 @@ class PreflightSpecFluxCLI(CLISettings):
             "channel_ab.nl_comp_in",
             "channel_ab.nl_comp_out",
             "channel_ab.basis_proj",
-            "channel_c.vocab_basis",
-            "energy_enc.delta_inst",
+            "channel_c.pre_query",
+            "channel_c.c_formula_embedder",
+            "channel_c.delta_head",
+            "channel_c.basis_head",
+            "energy_enc.missing_mlp",
             "energy_enc.ab_weights",
             "energy_enc.ab_film",
             "energy_enc.ab_head",

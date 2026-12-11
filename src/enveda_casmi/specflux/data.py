@@ -26,6 +26,7 @@ from enveda_casmi.specflux.chemistry import (
     INSTRUMENT_TO_ID,
     MAX_ATOMS,
     MAX_CARRIERS,
+    MAX_CUTS,
     NUM_DH,
     OTHER_ELEMENT,
     PRECURSOR_SHIFT_TABLE,
@@ -1413,11 +1414,13 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
     atom_mask = torch.zeros((b_size, max_n), dtype=torch.bool)
 
     frag_members = torch.zeros((b_size, max_f, max_n), dtype=torch.float32)
-    frag_cuts = torch.full((b_size, max_f, 2, 2), -1, dtype=torch.long)
+    frag_cuts = torch.full((b_size, max_f, MAX_CUTS, 2), -1, dtype=torch.long)
     frag_scalars = torch.zeros((b_size, max_f, FRAG_SCALARS_DIM), dtype=torch.float32)
     frag_formula = torch.zeros((b_size, max_f, 10), dtype=torch.float32)
     comp_formula = torch.zeros((b_size, max_f, 10), dtype=torch.float32)
     frag_has_other = torch.zeros((b_size, max_f), dtype=torch.float32)
+    eff_parent_formula = torch.zeros((b_size, 10), dtype=torch.float32)
+    parent_has_other = torch.zeros(b_size, dtype=torch.float32)
     frag_mask = torch.zeros((b_size, max_f), dtype=torch.bool)
 
     active_frag_idx = torch.zeros((b_size, max_k), dtype=torch.long)
@@ -1472,6 +1475,10 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
             )
         )
         frag_has_other[b, :f] = torch.from_numpy(cl.frag_has_other.astype(np.float32))
+        eff_parent_formula[b] = torch.from_numpy(
+            ly.eff_parent_formula.astype(np.float32)
+        )
+        parent_has_other[b] = float(ly.parent_has_other)
         frag_mask[b, :f] = True
 
         active_frag_idx[b, :k] = torch.from_numpy(ly.active_frag_idx.astype(np.int64))
@@ -1511,6 +1518,8 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
         "frag_formula": frag_formula,
         "comp_formula": comp_formula,
         "frag_has_other": frag_has_other,
+        "eff_parent_formula": eff_parent_formula,
+        "parent_has_other": parent_has_other,
         "frag_mask": frag_mask,
         "active_frag_idx": active_frag_idx,
         "active_nl_idx": active_nl_idx,

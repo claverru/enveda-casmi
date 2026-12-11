@@ -35,6 +35,47 @@ class SpecFluxTrainSettings(BaseModel):
     precision: str = Field(default="bf16-mixed")
 
 
+def _compute_gt_c_hit(
+    bin_mz: torch.Tensor,
+    c_scatter_idx: torch.Tensor,
+    c_valid_mask: torch.Tensor,
+    obs_mz: torch.Tensor,
+    obs_mask: torch.Tensor,
+    spec_mask: torch.Tensor,
+) -> torch.Tensor:
+    b, c_max = c_valid_mask.shape
+    s, p_obs = obs_mz.shape[1], obs_mz.shape[2]
+    max_p = bin_mz.shape[1]
+    safe_idx = torch.where(c_valid_mask, c_scatter_idx.clamp(0, max(max_p - 1, 0)), 0)
+    c_mz = bin_mz.gather(1, safe_idx).float()
+    c_mz_exp = c_mz.unsqueeze(1).expand(b, s, c_max).reshape(b * s, c_max).contiguous()
+
+    obs_safe = (
+        torch.where(
+            obs_mask, obs_mz.float(), torch.full_like(obs_mz, 1e9, dtype=torch.float32)
+        )
+        .reshape(b * s, p_obs)
+        .contiguous()
+    )
+    obs_m_flat = obs_mask.reshape(b * s, p_obs)
+    n_valid = obs_m_flat.sum(dim=-1, keepdim=True)
+    max_v_idx = (n_valid - 1).clamp(min=0)
+    idx_r = torch.minimum(
+        torch.searchsorted(obs_safe, c_mz_exp).clamp(0, max(p_obs - 1, 0)),
+        max_v_idx,
+    )
+    idx_l = (idx_r - 1).clamp(min=0)
+    mz_l = obs_safe.gather(-1, idx_l)
+    mz_r = obs_safe.gather(-1, idx_r)
+    v_l = obs_m_flat.gather(-1, idx_l)
+    v_r = obs_m_flat.gather(-1, idx_r)
+    tol = torch.maximum(20e-6 * c_mz_exp, torch.full_like(c_mz_exp, 0.015))
+    hit_l = ((c_mz_exp - mz_l).abs() <= tol) & v_l
+    hit_r = ((c_mz_exp - mz_r).abs() <= tol) & v_r
+    hit_spec = (hit_l | hit_r).view(b, s, c_max) & spec_mask.view(b, s, 1)
+    return hit_spec.any(dim=1) & c_valid_mask
+
+
 class SpecFluxLightningModule(ClippedModule):
     def __init__(
         self,
@@ -57,15 +98,42 @@ class SpecFluxLightningModule(ClippedModule):
         assert self.raw_tau is not None
         return F.softplus(self.raw_tau) + 0.03
 
-    def stage1_step(self, batch: dict, freeze_c: bool) -> tuple[torch.Tensor, dict]:
+    def stage1_step(
+        self, batch: dict, freeze_c: bool, use_gt_c_union: bool = True
+    ) -> tuple[torch.Tensor, dict]:
         ce_vals, ce_weights = resolve_batch_energies(
             batch["ce_vals"],
             batch["ce_mask"],
             batch["activation_id"],
             has_missing_ce=batch.get("has_missing_ce"),
+            use_missing_token=True,
         )
-        preds = self.model(batch, ce_vals, ce_weights, freeze_channel_c=freeze_c)
-        return stage1_loss(preds, batch, c_mass_weight=self.settings.c_mass_weight)
+        gt_c_hit = (
+            None
+            if freeze_c
+            else _compute_gt_c_hit(
+                batch["bin_mz"],
+                batch["c_scatter_idx"],
+                batch["c_valid_mask"],
+                batch["obs_mz"],
+                batch["obs_mask"],
+                batch["spec_mask"],
+            )
+        )
+        preds = self.model(
+            batch,
+            ce_vals,
+            ce_weights,
+            freeze_channel_c=freeze_c,
+            gt_c_hit=(gt_c_hit if use_gt_c_union else None),
+        )
+        return stage1_loss(
+            preds,
+            batch,
+            c_mass_weight=self.settings.c_mass_weight,
+            gt_c_hit=gt_c_hit,
+            c_top_k=self.settings.model.c_top_k,
+        )
 
     def stage2_step(self, batch: dict) -> tuple[torch.Tensor, dict]:
         gb = batch["graph_batch"]
@@ -87,8 +155,23 @@ class SpecFluxLightningModule(ClippedModule):
             ce_mask_b,
             gb["activation_id"],
             has_missing_ce=batch.get("has_missing_ce"),
+            use_missing_token=True,
         )
-        preds = self.model(gb, resolved_ce, resolved_w, freeze_channel_c=False)
+        gt_c_hit_b = _compute_gt_c_hit(
+            gb["bin_mz"],
+            gb["c_scatter_idx"],
+            gb["c_valid_mask"],
+            obs_mz_b,
+            obs_mask_b,
+            spec_mask_b,
+        )
+        preds = self.model(
+            gb,
+            resolved_ce,
+            resolved_w,
+            freeze_channel_c=False,
+            gt_c_hit=None,
+        )
         flat_scores = score_candidate_bundle(
             preds,
             gb["bin_mz"],
@@ -118,6 +201,7 @@ class SpecFluxLightningModule(ClippedModule):
         truth_gb = {
             "bin_mz": gb["bin_mz"][truth_mask],
             "bin_valid": gb["bin_valid"][truth_mask],
+            "c_valid_mask": gb["c_valid_mask"][truth_mask],
             "obs_mz": batch["obs_mz"],
             "obs_prob": batch["obs_prob"],
             "obs_mask": batch["obs_mask"],
@@ -129,7 +213,11 @@ class SpecFluxLightningModule(ClippedModule):
             "ce_mask": batch["ce_mask"],
         }
         t_stage1, _ = stage1_loss(
-            truth_preds, truth_gb, c_mass_weight=self.settings.c_mass_weight
+            truth_preds,
+            truth_gb,
+            c_mass_weight=self.settings.c_mass_weight,
+            gt_c_hit=gt_c_hit_b[truth_mask],
+            c_top_k=self.settings.model.c_top_k,
         )
         return stage2_loss(
             score_grid,
@@ -143,7 +231,9 @@ class SpecFluxLightningModule(ClippedModule):
     def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         if self.settings.stage == 1:
             freeze_c = self.global_step < self.settings.freeze_c_steps
-            loss, metrics = self.stage1_step(batch, freeze_c=freeze_c)
+            loss, metrics = self.stage1_step(
+                batch, freeze_c=freeze_c, use_gt_c_union=True
+            )
             bs = int(batch["atoms"].shape[0])
         else:
             loss, metrics = self.stage2_step(batch)
@@ -154,7 +244,7 @@ class SpecFluxLightningModule(ClippedModule):
 
     def validation_step(self, batch: dict, batch_idx: int) -> None:
         if self.settings.stage == 1:
-            _, metrics = self.stage1_step(batch, freeze_c=False)
+            _, metrics = self.stage1_step(batch, freeze_c=False, use_gt_c_union=False)
             bs = int(batch["atoms"].shape[0])
         else:
             _, metrics = self.stage2_step(batch)

@@ -170,6 +170,8 @@ class SpecFluxOODCallback(L.Callback):
                     parsed_ead=self.parsed_ead,
                 )
         finally:
+            if "predictor" in locals():
+                del predictor
             pl_module.model.train(was_training)
             gc.collect()
             if torch.cuda.is_available():
@@ -410,6 +412,7 @@ class TrainStage1(BaseModel):
             precision=precision,
         )
         module = SpecFluxLightningModule(train_cfg, pretrained=True)
+        module.model.set_channel_c_vocab(vocab_c)
         if self.resume is not None and self.resume.exists():
             saved_ckpt = torch.load(self.resume, map_location="cpu", weights_only=False)
             if saved_ckpt.get("sampler_epoch") is not None:
@@ -694,6 +697,7 @@ class TrainStage2(BaseModel):
             train_cfg, pretrained=False, graph_config=g_cfg
         )
         module.model.load_state_dict(payload["state_dict"], strict=True)
+        module.model.set_channel_c_vocab(vocab_c)
         if self.resume is not None and self.resume.exists():
             saved_ckpt = torch.load(self.resume, map_location="cpu", weights_only=False)
             if saved_ckpt.get("sampler_epoch") is not None:

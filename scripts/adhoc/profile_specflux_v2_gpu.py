@@ -29,6 +29,7 @@ from enveda_casmi.specflux.inference import SpecFluxPredictor
 from enveda_casmi.specflux.losses import stage1_loss, stage2_loss
 from enveda_casmi.specflux.model import SpecFluxConfig, SpecFluxModel
 from enveda_casmi.specflux.scoring import resolve_batch_energies, score_candidate_bundle
+from enveda_casmi.specflux.trainer import _compute_gt_c_hit
 from enveda_casmi.training.runs import configure_process
 
 
@@ -108,6 +109,15 @@ def _profile_stage1_bucket(
             batch["ce_mask"],
             batch["activation_id"],
             has_missing_ce=batch.get("has_missing_ce"),
+            use_missing_token=True,
+        )
+        gt_c_hit = _compute_gt_c_hit(
+            batch["bin_mz"],
+            batch["c_scatter_idx"],
+            batch["c_valid_mask"],
+            batch["obs_mz"],
+            batch["obs_mask"],
+            batch["spec_mask"],
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             e_bb0.record()
@@ -184,18 +194,24 @@ def _profile_stage1_bucket(
                 batch["active_mask"],
             )
             c_params = model.channel_c(
+                nodes,
+                batch["atom_mask"],
                 g_cf,
                 h_charge,
                 cond,
                 batch["c_vocab_idx"],
+                batch["c_scatter_idx"],
                 batch["c_valid_mask"],
+                batch["eff_parent_formula"],
+                batch["parent_has_other"],
+                gt_c_hit=gt_c_hit,
             )
             e_ev0.record()
             preds = model.evaluate_energies(
                 ab_params, c_params, batch, ce_vals, ce_weights, use_channel_c=True
             )
             e_ls0.record()
-            loss, _ = stage1_loss(preds, batch, c_mass_weight=0.02)
+            loss, _ = stage1_loss(preds, batch, c_mass_weight=0.02, gt_c_hit=gt_c_hit)
         e_bw0.record()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -265,8 +281,23 @@ def _profile_stage2_bucket(
                 ce_mask_b,
                 gb["activation_id"],
                 has_missing_ce=batch.get("has_missing_ce"),
+                use_missing_token=True,
             )
-            preds = model(gb, resolved_ce, resolved_w, freeze_channel_c=False)
+            gt_c_hit_b = _compute_gt_c_hit(
+                gb["bin_mz"],
+                gb["c_scatter_idx"],
+                gb["c_valid_mask"],
+                obs_mz_b,
+                obs_mask_b,
+                spec_mask_b,
+            )
+            preds = model(
+                gb,
+                resolved_ce,
+                resolved_w,
+                freeze_channel_c=False,
+                gt_c_hit=None,
+            )
             flat_scores = score_candidate_bundle(
                 preds,
                 gb["bin_mz"],
@@ -294,6 +325,7 @@ def _profile_stage2_bucket(
             truth_gb = {
                 "bin_mz": gb["bin_mz"][truth_mask],
                 "bin_valid": gb["bin_valid"][truth_mask],
+                "c_valid_mask": gb["c_valid_mask"][truth_mask],
                 "obs_mz": batch["obs_mz"],
                 "obs_prob": batch["obs_prob"],
                 "obs_mask": batch["obs_mask"],
@@ -304,7 +336,13 @@ def _profile_stage2_bucket(
                 "ce_vals": batch["ce_vals"],
                 "ce_mask": batch["ce_mask"],
             }
-            t_s1, _ = stage1_loss(truth_preds, truth_gb, c_mass_weight=0.02)
+            t_s1, _ = stage1_loss(
+                truth_preds,
+                truth_gb,
+                c_mass_weight=0.02,
+                gt_c_hit=gt_c_hit_b[truth_mask],
+                c_top_k=model.config.c_top_k,
+            )
             loss, _ = stage2_loss(score_grid, batch["cand_valid"], tau, t_s1)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -480,6 +518,7 @@ class ProfileSpecFluxGPUCLI(CLISettings):
             grad_checkpointing=True,
         )
         model = SpecFluxModel(cfg, pretrained=True).to(device)
+        model.set_channel_c_vocab(vocab_c)
         opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)
 
         print("\n=== Stage 1 Bucket Profile (bf16-mixed, grad_checkpointing=True) ===")
