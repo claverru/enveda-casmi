@@ -56,9 +56,9 @@ class TrainDigressFpMax(CLISettings):
         default=Path("outputs/experiments/fp-max"),
         description="FP-Max root containing fold{0..4}/oof-full/oof_full.npz",
     )
-    roles_dir: Path = Field(
-        default=Path("data/prepared/roles-v2-b3578b55c159"),
-        description="Folder of roles-v2 parquets",
+    roles_dir: Path | None = Field(
+        default=None,
+        description="Folder of roles-v2 parquets (defaults to config.roles_dir under data_root)",
     )
     team_dir: Path = Field(
         default=Path("outputs/experiments/team-merge"),
@@ -124,18 +124,31 @@ class TrainDigressFpMax(CLISettings):
             seed += resumed_step(last) + 1
         L.seed_everything(seed, workers=True)
         module = DecoderPretraining(config.model_dump(mode="json"))
-        marginals = load_bond_marginals(config.pretraining_dir)
+        marginals_manifest = config.pretraining_dir / "manifest.json"
+        marginals = (
+            load_bond_marginals(config.pretraining_dir)
+            if marginals_manifest.exists()
+            else None
+        )
         loaded = load_exact(module, joint_state(joint_dir / CHECKPOINT), KEPT_PREFIXES)
-        if not torch.allclose(marginals, module.model.diffusion.marginals, atol=1e-6):
+        if marginals is not None and not torch.allclose(
+            marginals, module.model.diffusion.marginals, atol=1e-6
+        ):
             raise ValueError("joint bond marginals differ from pretraining_dir")
+        if (
+            not torch.isfinite(module.model.diffusion.marginals).all()
+            or float(module.model.diffusion.marginals.sum()) <= 0
+        ):
+            raise ValueError("invalid diffusion bond marginals")
         if self.decoder is not None:
             override = torch.load(self.decoder, map_location="cpu", weights_only=True)
             load_exact(module, override, DECODER_PREFIXES)
+        roles_dir = self.roles_dir or config.roles_dir
         module.dataset = PredictedStructureDataset(
             config.structures_dir,
             self.fpmax_oof_root,
             self.fold,
-            self.roles_dir,
+            roles_dir,
             self.team_dir,
             self.benchmark_keys,
             config.fingerprint.bits,

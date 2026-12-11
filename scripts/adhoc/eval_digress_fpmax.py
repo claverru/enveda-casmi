@@ -165,7 +165,9 @@ class EvalDigressFpMax(CLISettings):
         description="bench133.npz of eval_fp_max.py",
     )
     cohort: Path = Field(
-        default=Path("outputs/experiments/fp-max/oof-refiner-v2/msgpt-oof_refiner/cohort.json"),
+        default=Path(
+            "outputs/experiments/fp-max/oof-refiner-v2/msgpt-oof_refiner/cohort.json"
+        ),
         description="cohort.json matching bench133.npz rows",
     )
     arm: str = Field(default="oof_refiner", description="Arm of bench133.npz")
@@ -180,7 +182,8 @@ class EvalDigressFpMax(CLISettings):
         description="Fold-0 joint folder providing architecture and diffusion schedule",
     )
     decoder: Path | None = Field(
-        default=None, description="Optional trained decoder.pt overriding joint decoder weights"
+        default=None,
+        description="Optional trained decoder.pt overriding joint decoder weights",
     )
     reference: Path = Field(
         default=Path("outputs/experiments/decoder-inpaint/reference"),
@@ -201,6 +204,8 @@ class EvalDigressFpMax(CLISettings):
     )
 
     def cli_cmd(self) -> None:
+        if TOP_BITS != 128:
+            raise ValueError(f"expected TOP_BITS=128, got {TOP_BITS}")
         RDLogger.DisableLog("rdApp.*")
         started = time.perf_counter()
         print(f"code {enveda_casmi.__file__} top_bits={TOP_BITS}", flush=True)
@@ -216,7 +221,9 @@ class EvalDigressFpMax(CLISettings):
         index = reference_index(self.reference, excluded, self.workers)
         device = torch.device("cuda")
         config = joint_config(self.joint)
-        joint = JointModel.load(self.joint / CHECKPOINT, config, False).to(device).eval()
+        joint = (
+            JointModel.load(self.joint / CHECKPOINT, config, False).to(device).eval()
+        )
         if self.decoder is not None:
             state = torch.load(self.decoder, map_location="cpu", weights_only=True)
             wanted = {
@@ -248,9 +255,11 @@ class EvalDigressFpMax(CLISettings):
         scaffolds = retrieved_scaffolds(probs, index, formulas)
         arms = {"flat-fold0": flat_draws(unit, tokens, cohort, DRAWS, device)}
         half = flat_draws(unit, tokens, cohort, DRAWS // 2, device)
-        inpainted, _ = inpaint_draws(unit, tokens, cohort, scaffolds, DRAWS // 2, device)
+        inpainted, _ = inpaint_draws(
+            unit, tokens, cohort, scaffolds, DRAWS // 2, device
+        )
         arms["mixed-fold0"] = [a + b for a, b in zip(half, inpainted, strict=True)]
-        del joint, tokens
+        del joint, unit, probs, tokens, lists
         torch.cuda.empty_cache()
 
         results = {
@@ -288,9 +297,7 @@ class EvalDigressFpMax(CLISettings):
             ]["rows"]
             ms_hits = {r["mid"] for r in ms_rows if r["hit"]}
             for name in ("flat-fold0", "mixed-fold0"):
-                dg_hits = {
-                    r["mid"] for r in results["arms"][name]["rows"] if r["hit"]
-                }
+                dg_hits = {r["mid"] for r in results["arms"][name]["rows"] if r["hit"]}
                 print(
                     f"union({name}, msgpt-f0): DG={len(dg_hits)} MS={len(ms_hits)} union={len(dg_hits | ms_hits)}/133",
                     flush=True,

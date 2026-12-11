@@ -168,7 +168,9 @@ class PretrainDecoderInpaint(CLISettings):
         default=Path("outputs/kaggle/joint-definitive-fold0/dataset"),
         description="Joint folder whose config and decoder weights start the run",
     )
-    cache: Path = Field(description="Compact structure cache of the natural-product pass")
+    cache: Path = Field(
+        description="Compact structure cache of the natural-product pass"
+    )
     decoder: Path | None = Field(
         default=None, description="decoder.pt loaded over the joint's decoder"
     )

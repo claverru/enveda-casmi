@@ -92,9 +92,11 @@ class DecoderPretraining(ClippedModule):
         self.save_hyperparameters()
         self.config = ExperimentConfig.model_validate(config)
         self.model = MoleculeModel(self.config)
-        self.model.diffusion.marginals.copy_(
-            load_bond_marginals(self.config.pretraining_dir)
-        )
+        manifest_path = self.config.pretraining_dir / "manifest.json"
+        if manifest_path.exists():
+            self.model.diffusion.marginals.copy_(
+                load_bond_marginals(self.config.pretraining_dir)
+            )
         self.cooldown: tuple[int, float] | None = None
         self.dataset: Dataset | None = None
 

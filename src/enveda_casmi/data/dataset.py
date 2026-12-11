@@ -776,9 +776,7 @@ def _smiles_keys_and_hashes(
     RDLogger.DisableLog("rdApp.*")
     chunk = 5_000
     if workers > 1 and len(smiles_list) > chunk:
-        chunks = [
-            smiles_list[i : i + chunk] for i in range(0, len(smiles_list), chunk)
-        ]
+        chunks = [smiles_list[i : i + chunk] for i in range(0, len(smiles_list), chunk)]
         keys, hashes = [], []
         with mp.get_context("fork").Pool(workers) as pool:
             for part_keys, part_hashes in tqdm(
@@ -804,8 +802,7 @@ def _check_chunk_filter(job: tuple[list[str], set[str], set[str]]) -> list[bool]
         ik14 = Chem.MolToInchiKey(molecule)[:14]
         hashes = graph_hashes(text)
         keep.append(
-            ik14 not in excluded_keys
-            and not any(h in excluded_graphs for h in hashes)
+            ik14 not in excluded_keys and not any(h in excluded_graphs for h in hashes)
         )
     return keep
 
@@ -821,8 +818,12 @@ def fpmax_exclusions(
     if fold not in FOLDS:
         raise ValueError(f"invalid fold {fold}")
     role_zero = roles_dir / "roles.parquet"
-    role_fold = roles_dir / ("roles.parquet" if fold == 0 else f"fold-{fold}/roles.parquet")
-    struct_table = pl.read_parquet(structures / STRUCTURES, columns=["structure", "smiles"])
+    role_fold = roles_dir / (
+        "roles.parquet" if fold == 0 else f"fold-{fold}/roles.parquet"
+    )
+    struct_table = pl.read_parquet(
+        structures / STRUCTURES, columns=["structure", "smiles"]
+    )
     benchmark = set(json.loads(benchmark_keys_path.read_text()))
     role_k = (
         pl.read_parquet(
@@ -955,7 +956,9 @@ class PredictedStructureDataset(Dataset):
                 raise ValueError(f"{folder} contains non-finite logits")
             probs = sigmoid(logits).astype(np.float16)
             self.probabilities.append(probs)
-            owners.append(np.full(kept.height, len(self.probabilities) - 1, dtype=np.int64))
+            owners.append(
+                np.full(kept.height, len(self.probabilities) - 1, dtype=np.int64)
+            )
             rows.append(np.arange(kept.height, dtype=np.int64))
             members.append(kept["structure"].to_numpy())
         self.owners = np.concatenate(owners)
