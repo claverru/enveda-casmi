@@ -17,12 +17,11 @@ import enveda_casmi
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.crossencoder.queries import CHECKPOINT, CONFIG
-from enveda_casmi.data.dataset import PredictedStructureDataset, StructureDataset
+from enveda_casmi.data.dataset import StructureDataset
 from enveda_casmi.modeling.bits import TOP_BITS
 from enveda_casmi.modular.joint import strip_removed_config
 from enveda_casmi.training.pretraining import DECODER_PREFIXES, DecoderPretraining
 from enveda_casmi.training.runs import keep_metrics, resumed_step, run_trainer
-from scripts.adhoc.build_np_decoder_cache import excluded_keys
 
 WEIGHTS = "decoder.pt"
 CHECKPOINT_STEPS = 20_000
@@ -160,26 +159,19 @@ class Smoke(Callback):
 
 class PretrainDecoderInpaint(CLISettings):
     model_config = describe(
-        "Adapt the fold-0 joint's graph decoder to 128 condition bits, encoder-like bit noise and scaffold "
-        "inpainting. Without --predicted: one pass over a natural-product cache at a constant rate after "
-        "warmup. With --predicted: a linear cooldown on the bank-masked out-of-fold fingerprints of the "
-        "given ranker hold-outs. Starts from the joint's decoder, or from --decoder"
+        "Adapt the fold-0 joint's graph decoder to 128 condition bits and encoder-like bit noise: "
+        "one pass over a natural-product cache at a constant rate after warmup. Starts from the joint's "
+        "decoder, or from --decoder"
     )
     run_id: str = Field(description="Run name under the output root")
     joint: Path = Field(
         default=Path("outputs/kaggle/joint-definitive-fold0/dataset"),
         description="Joint folder whose config and decoder weights start the run",
     )
-    cache: Path | None = Field(
-        default=None, description="Compact structure cache of the natural-product pass"
-    )
+    cache: Path = Field(description="Compact structure cache of the natural-product pass")
     decoder: Path | None = Field(
         default=None, description="decoder.pt loaded over the joint's decoder"
     )
-    predicted: list[Path] = Field(
-        default=[], description="Ranker hold-out folders with out-of-fold fingerprints"
-    )
-    cooldown_steps: int = Field(default=20_000, gt=0, description="Cooldown steps")
     learning_rate: float = Field(default=2e-4, gt=0, description="Learning rate")
     warmup_steps: int = Field(
         default=2_000, gt=0, description="Warmup steps of the pass"
@@ -193,10 +185,6 @@ class PretrainDecoderInpaint(CLISettings):
     resume: bool = Field(default=False, description="Continue from the last checkpoint")
 
     def cli_cmd(self) -> None:
-        if (self.cache is None) == (not self.predicted):
-            raise ValueError(
-                "give --cache for the pass or --predicted for the cooldown"
-            )
         raw = strip_removed_config(yaml.safe_load((self.joint / CONFIG).read_text()))
         raw["trainer"]["num_workers"] = self.workers
         raw["pretraining"] |= {
@@ -216,7 +204,7 @@ class PretrainDecoderInpaint(CLISettings):
                 yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
             )
             (run_dir / "options.json").write_text(self.model_dump_json(indent=1) + "\n")
-        seed = config.seed + bool(self.predicted)
+        seed = config.seed
         if self.resume:
             seed += resumed_step(last) + 1
         L.seed_everything(seed, workers=True)
@@ -234,17 +222,7 @@ class PretrainDecoderInpaint(CLISettings):
             state = torch.load(self.decoder, map_location="cpu", weights_only=True)
             print(f"{load_exact(module, state, DECODER_PREFIXES)} from {self.decoder}")
         limits = {}
-        if self.predicted:
-            module.dataset = PredictedStructureDataset(
-                config.structures_dir,
-                self.predicted,
-                excluded_keys(),
-                config.fingerprint.bits,
-            )
-            module.cooldown = (self.cooldown_steps, self.learning_rate)
-            limits["max_steps"] = self.cooldown_steps
-        else:
-            module.dataset = StructureDataset(self.cache, config.fingerprint.bits)
+        module.dataset = StructureDataset(self.cache, config.fingerprint.bits)
         print(f"{len(module.dataset)} sample rows", flush=True)
         callbacks = [
             ModelCheckpoint(
@@ -261,7 +239,7 @@ class PretrainDecoderInpaint(CLISettings):
         trainer = run_trainer(
             run_dir,
             config.trainer.precision,
-            -1 if self.predicted else 1,
+            1,
             callbacks,
             **limits,
         )

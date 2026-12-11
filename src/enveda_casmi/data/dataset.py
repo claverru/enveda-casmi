@@ -1,4 +1,5 @@
 import json
+import multiprocessing as mp
 import operator
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +7,10 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import torch
+from rdkit import Chem, RDLogger
+from rdkit.Chem import rdMolHash
 from torch.utils.data import DataLoader, Dataset, Sampler
+from tqdm import tqdm
 
 from enveda_casmi.chemistry import (
     ADDUCTS,
@@ -51,9 +55,9 @@ INDEX_MASK = 2**INDEX_BITS - 1
 GAP_STEP = 255
 MANIFEST = "manifest.json"
 SAMPLE_ROWS = "sample_rows.npy"
-MOLECULES = "molecules.parquet"
-PREDICTED_BITS = Path("packs/definitive/probabilities.npy")
-MASKED_WORLD = 1
+BENCHES = ("bench-main", "bench-ead-confirm")
+BENCH_KEYS = ("metric_key", "metric_key_rdkit26", "raw_ik14")
+FOLDS = (0, 1, 2, 3, 4)
 MAX_SPECTRA = 16
 SET_SIZE_SUCCESS = 0.25
 BATCHES_PER_POOL = 50
@@ -706,17 +710,6 @@ def graph_tensors(
     }
 
 
-def scaffold_atoms(bonds: np.ndarray) -> np.ndarray:
-    linked = bonds > 0
-    kept = linked.any(axis=2)
-    while True:
-        leaves = kept & ((linked & kept[:, None, :]).sum(axis=2) <= 1)
-        if not leaves.any():
-            break
-        kept &= ~leaves
-    return kept | ((bonds == 2) & kept[:, None, :]).any(axis=2)
-
-
 class StructureDataset(Dataset):
     def __init__(self, directory: Path, bits: int):
         manifest = json.loads((directory / MANIFEST).read_text())
@@ -738,36 +731,260 @@ class StructureDataset(Dataset):
         return np.ones(len(self))
 
     def collate(self, items: list[int]) -> dict:
-        batch = self.graphs.tensors(self.rows[np.array(items)].astype(np.int64))
-        batch["scaffold"] = torch.from_numpy(scaffold_atoms(batch["bonds"].numpy()))
-        return batch
+        return self.graphs.tensors(self.rows[np.array(items)].astype(np.int64))
+
+
+def sigmoid(logits: np.ndarray) -> np.ndarray:
+    x = np.asarray(logits, dtype=np.float32)
+    pos = x >= 0
+    out = np.empty_like(x)
+    out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+    ex = np.exp(x[~pos])
+    out[~pos] = ex / (1.0 + ex)
+    return out
+
+
+def graph_hashes(smiles: str) -> list[str]:
+    molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        return []
+    Chem.RemoveStereochemistry(molecule)
+    text = Chem.MolToSmiles(molecule)
+    molecule = Chem.MolFromSmiles(text)
+    if molecule is None:
+        return []
+    return [
+        f"{rdMolHash.MolHash(part, rdMolHash.HashFunction.ElementGraph)}|{sum(a.GetTotalNumHs() for a in part.GetAtoms())}"
+        for part in Chem.GetMolFrags(molecule, asMols=True)
+    ]
+
+
+def _hash_smiles_chunk(smiles_list: list[str]) -> tuple[list[str], list[str]]:
+    RDLogger.DisableLog("rdApp.*")
+    keys, hashes = [], []
+    for text in smiles_list:
+        hashes.extend(graph_hashes(text))
+        molecule = Chem.MolFromSmiles(text)
+        if molecule is not None:
+            keys.append(Chem.MolToInchiKey(molecule)[:14])
+    return keys, hashes
+
+
+def _smiles_keys_and_hashes(
+    smiles_list: list[str], workers: int, desc: str
+) -> tuple[list[str], list[str]]:
+    RDLogger.DisableLog("rdApp.*")
+    chunk = 5_000
+    if workers > 1 and len(smiles_list) > chunk:
+        chunks = [
+            smiles_list[i : i + chunk] for i in range(0, len(smiles_list), chunk)
+        ]
+        keys, hashes = [], []
+        with mp.get_context("fork").Pool(workers) as pool:
+            for part_keys, part_hashes in tqdm(
+                pool.imap(_hash_smiles_chunk, chunks, chunksize=1),
+                total=len(chunks),
+                desc=desc,
+            ):
+                keys.extend(part_keys)
+                hashes.extend(part_hashes)
+        return keys, hashes
+    return _hash_smiles_chunk(smiles_list)
+
+
+def _check_chunk_filter(job: tuple[list[str], set[str], set[str]]) -> list[bool]:
+    RDLogger.DisableLog("rdApp.*")
+    smiles_list, excluded_keys, excluded_graphs = job
+    keep = []
+    for text in smiles_list:
+        molecule = Chem.MolFromSmiles(text)
+        if molecule is None:
+            keep.append(False)
+            continue
+        ik14 = Chem.MolToInchiKey(molecule)[:14]
+        hashes = graph_hashes(text)
+        keep.append(
+            ik14 not in excluded_keys
+            and not any(h in excluded_graphs for h in hashes)
+        )
+    return keep
+
+
+def fpmax_exclusions(
+    structures: Path,
+    fold: int,
+    roles_dir: Path,
+    team_dir: Path,
+    benchmark_keys_path: Path,
+    workers: int,
+) -> tuple[set[str], set[str]]:
+    if fold not in FOLDS:
+        raise ValueError(f"invalid fold {fold}")
+    role_zero = roles_dir / "roles.parquet"
+    role_fold = roles_dir / ("roles.parquet" if fold == 0 else f"fold-{fold}/roles.parquet")
+    struct_table = pl.read_parquet(structures / STRUCTURES, columns=["structure", "smiles"])
+    benchmark = set(json.loads(benchmark_keys_path.read_text()))
+    role_k = (
+        pl.read_parquet(
+            role_fold, columns=["structure", "metric_key", "source", "role"]
+        )
+        .filter((pl.col("source") == "labelled") & (pl.col("role") == "hold-out"))
+        .join(struct_table, on="structure", how="left")
+    )
+    keys = set(role_k["metric_key"].drop_nulls())
+    smiles = role_k["smiles"].drop_nulls().to_list()
+    bench_struct = (
+        pl.read_parquet(role_zero, columns=["structure", "metric_key", "source"])
+        .filter(
+            (pl.col("source") == "labelled")
+            & pl.col("metric_key").is_in(list(benchmark))
+        )
+        .join(struct_table, on="structure", how="left")
+    )
+    keys |= set(bench_struct["metric_key"].drop_nulls())
+    smiles.extend(bench_struct["smiles"].drop_nulls().to_list())
+    for bench in BENCHES:
+        table = pl.read_parquet(
+            team_dir / bench / "metadata.parquet", columns=[*BENCH_KEYS, "smiles"]
+        )
+        for column in BENCH_KEYS:
+            keys |= set(table[column].drop_nulls())
+        smiles.extend(table["smiles"].drop_nulls().to_list())
+    unique_smiles = list(dict.fromkeys(smiles))
+    part_keys, part_hashes = _smiles_keys_and_hashes(
+        unique_smiles, workers, f"excluded structures (fold {fold})"
+    )
+    keys.update(part_keys)
+    hashes = set(part_hashes)
+    if not benchmark <= keys:
+        raise ValueError(f"{len(benchmark - keys)} benchmark keys have no structure")
+    if len(keys) < 50_000:
+        raise ValueError(f"only {len(keys)} excluded keys built")
+    return keys, hashes
 
 
 class PredictedStructureDataset(Dataset):
     def __init__(
-        self, structures: Path, holdouts: list[Path], excluded: set[str], bits: int
+        self,
+        structures: Path,
+        fpmax_root: Path,
+        fold: int,
+        roles_dir: Path,
+        team_dir: Path,
+        benchmark_keys_path: Path,
+        bits: int,
+        static_mix: float = 0.0,
+        workers: int = 8,
     ):
+        if fold not in FOLDS:
+            raise ValueError(f"invalid fold {fold}")
+        if not 0.0 <= static_mix <= 1.0:
+            raise ValueError(f"invalid static_mix {static_mix}")
         self.graphs = load_graphs(structures)
         self.bits = bits
         sizes = np.diff(self.graphs.atom_offsets)
+        excluded_keys, excluded_graphs = fpmax_exclusions(
+            structures, fold, roles_dir, team_dir, benchmark_keys_path, workers
+        )
+        struct_table = pl.read_parquet(
+            structures / STRUCTURES, columns=["structure", "metric_key", "smiles"]
+        )
         self.probabilities, owners, rows, members = [], [], [], []
-        for number, holdout in enumerate(holdouts):
-            molecules = pl.read_parquet(
-                holdout / MOLECULES, columns=["structure", "metric_key"]
-            ).with_row_index("row")
-            saved = np.load(holdout / PREDICTED_BITS, mmap_mode="r")
-            if len(saved) != molecules.height or saved.shape[2] != bits:
-                raise ValueError(f"{holdout} predictions do not match its molecules")
-            kept = molecules.filter(~pl.col("metric_key").is_in(list(excluded)))
-            kept = kept.filter(pl.Series(sizes[kept["structure"].to_numpy()] > 0))
-            self.probabilities.append(saved)
-            owners.append(np.full(kept.height, number))
-            rows.append(kept["row"].to_numpy())
+        dropped_excluded = 0
+        for other in FOLDS:
+            if other == fold:
+                continue
+            folder = fpmax_root / f"fold{other}" / "oof-full"
+            manifest = json.loads((folder / MANIFEST).read_text())
+            if manifest.get("fold") != other:
+                raise ValueError(
+                    f"{folder} manifest fold {manifest.get('fold')} != {other}"
+                )
+            z = np.load(folder / "oof_full.npz", allow_pickle=True)
+            meta = pl.read_parquet(folder / "meta.parquet", columns=["structure"])
+            if not np.array_equal(z["structures"], meta["structure"].to_numpy()):
+                raise ValueError(f"{folder} structures differ from meta.parquet")
+            has_spectra = z["has_spectra"].astype(bool)
+            cand = (
+                pl.DataFrame(
+                    {
+                        "structure": z["structures"],
+                        "npz_row": np.arange(len(has_spectra), dtype=np.int64),
+                        "has_spectra": has_spectra,
+                    }
+                )
+                .filter(pl.col("has_spectra"))
+                .join(struct_table, on="structure", how="left", maintain_order="left")
+                .filter(pl.col("smiles").is_not_null())
+            )
+            cand = cand.filter(pl.Series(sizes[cand["structure"].to_numpy()] > 0))
+            before_key = cand.height
+            cand = cand.filter(~pl.col("metric_key").is_in(list(excluded_keys)))
+            dropped_excluded += before_key - cand.height
+            cand_smiles = cand["smiles"].to_list()
+            chunk = 5_000
+            if workers > 1 and len(cand_smiles) > chunk:
+                jobs = [
+                    (cand_smiles[i : i + chunk], excluded_keys, excluded_graphs)
+                    for i in range(0, len(cand_smiles), chunk)
+                ]
+                keep_flags = []
+                with mp.get_context("fork").Pool(workers) as pool:
+                    for flags in tqdm(
+                        pool.imap(_check_chunk_filter, jobs, chunksize=1),
+                        total=len(jobs),
+                        desc=f"filter fold{other}",
+                    ):
+                        keep_flags.extend(flags)
+            else:
+                keep_flags = _check_chunk_filter(
+                    (cand_smiles, excluded_keys, excluded_graphs)
+                )
+            keep_arr = np.asarray(keep_flags, dtype=bool)
+            dropped_excluded += int((~keep_arr).sum())
+            kept = cand.filter(pl.Series(keep_arr))
+            selected = kept["npz_row"].to_numpy()
+            logits = z["oof_refiner_logits"][selected].astype(np.float32)
+            if static_mix > 0.0:
+                logits = (1.0 - static_mix) * logits + static_mix * z["static_logits"][
+                    selected
+                ].astype(np.float32)
+            if logits.shape[1] != bits:
+                raise ValueError(f"{folder} logits width {logits.shape[1]} != {bits}")
+            if not np.isfinite(logits).all():
+                raise ValueError(f"{folder} contains non-finite logits")
+            probs = sigmoid(logits).astype(np.float16)
+            self.probabilities.append(probs)
+            owners.append(np.full(kept.height, len(self.probabilities) - 1, dtype=np.int64))
+            rows.append(np.arange(kept.height, dtype=np.int64))
             members.append(kept["structure"].to_numpy())
         self.owners = np.concatenate(owners)
         self.rows = np.concatenate(rows).astype(np.int64)
         self.structures = np.concatenate(members).astype(np.int64)
         self.sizes = sizes[self.structures]
+        kept_meta = struct_table.filter(
+            pl.col("structure").is_in(self.structures.tolist())
+        )
+        key_overlap = int(kept_meta["metric_key"].is_in(list(excluded_keys)).sum())
+        check_k, check_h = _smiles_keys_and_hashes(
+            kept_meta["smiles"].drop_nulls().to_list(), workers, "verify 0 overlap"
+        )
+        ik14_overlap = sum(k in excluded_keys for k in check_k)
+        graph_overlap = sum(h in excluded_graphs for h in check_h)
+        if key_overlap or ik14_overlap or graph_overlap:
+            raise ValueError(
+                f"overlap detected: metric={key_overlap} ik14={ik14_overlap} graph={graph_overlap}"
+            )
+        self.stats = {
+            "fold": fold,
+            "static_mix": static_mix,
+            "molecules": len(self.rows),
+            "excluded_keys": len(excluded_keys),
+            "excluded_graphs": len(excluded_graphs),
+            "dropped_excluded": int(dropped_excluded),
+            "excluded_overlap": 0,
+            "excluded_graph_overlap": 0,
+        }
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -787,11 +1004,10 @@ class PredictedStructureDataset(Dataset):
         batch = graph_tensors(
             self.graphs, structures, *graph_arrays(self.graphs, structures), self.bits
         )
-        batch["scaffold"] = torch.from_numpy(scaffold_atoms(batch["bonds"].numpy()))
         batch["probabilities"] = torch.from_numpy(
             np.stack(
                 [
-                    self.probabilities[owner][row, MASKED_WORLD]
+                    self.probabilities[owner][row]
                     for owner, row in zip(
                         self.owners[items], self.rows[items], strict=True
                     )
