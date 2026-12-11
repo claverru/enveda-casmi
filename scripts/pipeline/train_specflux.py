@@ -513,6 +513,16 @@ class TrainStage1(BaseModel):
             num_sanity_val_steps=0,
         )
         trainer.fit(module, loader, val_loader, ckpt_path=self.resume)
+        final_payload = {
+            "config": model_cfg.model_dump(mode="json"),
+            "graph_config": module.model.backbone.encoder.config.model_dump(
+                mode="json"
+            ),
+            "state_dict": module.model.state_dict(),
+            "energy_clf": None if energy_clf is None else energy_clf.state_dict(),
+            "vocab_c": _vocab_to_tensors(vocab_c),
+        }
+        torch.save(final_payload, run_dir / "final.pt")
         if ood_cb is not None and ood_cb.best_ckpt_path.exists():
             best_ood = torch.load(
                 ood_cb.best_ckpt_path, map_location="cpu", weights_only=True
@@ -618,6 +628,9 @@ class TrainStage2(BaseModel):
     )
     accumulate: int = Field(default=2, gt=0, description="Gradient accumulation steps")
     workers: int = Field(default=8, ge=0, description="DataLoader worker processes")
+    grad_checkpointing: bool = Field(
+        default=True, description="Enable activation checkpointing"
+    )
     resume: Path | None = Field(
         default=None, description="Optional Lightning checkpoint to resume from"
     )
@@ -635,7 +648,9 @@ class TrainStage2(BaseModel):
         run_dir.mkdir(parents=True, exist_ok=True)
 
         payload = torch.load(self.stage1_bundle, map_location="cpu", weights_only=True)
-        model_cfg = SpecFluxConfig.model_validate(payload["config"])
+        model_cfg = SpecFluxConfig.model_validate(payload["config"]).model_copy(
+            update={"grad_checkpointing": self.grad_checkpointing}
+        )
         vocab_c = _decode_vocab(payload.get("vocab_c"))
         if vocab_c is None:
             vocab_c = load_channel_c_vocab(prep_dir / "vocab_c.npz")
@@ -696,6 +711,7 @@ class TrainStage2(BaseModel):
             model=model_cfg,
             stage=2,
             backbone_lr=2e-5,
+            upper_backbone_lr=5e-5,
             head_lr=1e-4,
             warmup_steps=min(200, max(1, total_steps // 10)),
             total_steps=total_steps,

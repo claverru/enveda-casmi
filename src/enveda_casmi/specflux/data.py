@@ -1400,7 +1400,7 @@ class BucketedBundleSampler(Sampler[list[tuple[int, int]]]):
 def collate_candidate_graphs(items: list[dict]) -> dict:
     b_size = len(items)
     max_n = bucket_width(max(len(x["graph"].atoms) for x in items))
-    max_f = max(len(x["cleaved"].masses) for x in items)
+    max_f = ((max(len(x["cleaved"].masses) for x in items) + 7) // 8) * 8
     max_k = max(len(x["layout"].active_frag_idx) for x in items)
     max_c = max((len(x["layout"].c_vocab_idx) for x in items), default=0)
     max_p = max(len(x["layout"].bin_mz) for x in items)
@@ -1415,6 +1415,9 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
     frag_members = torch.zeros((b_size, max_f, max_n), dtype=torch.float32)
     frag_cuts = torch.full((b_size, max_f, 2, 2), -1, dtype=torch.long)
     frag_scalars = torch.zeros((b_size, max_f, FRAG_SCALARS_DIM), dtype=torch.float32)
+    frag_formula = torch.zeros((b_size, max_f, 10), dtype=torch.float32)
+    comp_formula = torch.zeros((b_size, max_f, 10), dtype=torch.float32)
+    frag_has_other = torch.zeros((b_size, max_f), dtype=torch.float32)
     frag_mask = torch.zeros((b_size, max_f), dtype=torch.bool)
 
     active_frag_idx = torch.zeros((b_size, max_k), dtype=torch.long)
@@ -1462,6 +1465,13 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
         frag_members[b, :f, :n] = torch.from_numpy(cl.members.astype(np.float32))
         frag_cuts[b, :f] = torch.from_numpy(cl.cuts.astype(np.int64))
         frag_scalars[b, :f] = torch.from_numpy(cl.scalars)
+        frag_formula[b, :f] = torch.from_numpy(cl.frag_formula.astype(np.float32))
+        comp_formula[b, :f] = torch.from_numpy(
+            np.maximum(g.parent_formula[None, :] - cl.frag_formula, 0).astype(
+                np.float32
+            )
+        )
+        frag_has_other[b, :f] = torch.from_numpy(cl.frag_has_other.astype(np.float32))
         frag_mask[b, :f] = True
 
         active_frag_idx[b, :k] = torch.from_numpy(ly.active_frag_idx.astype(np.int64))
@@ -1498,6 +1508,9 @@ def collate_candidate_graphs(items: list[dict]) -> dict:
         "frag_members": frag_members,
         "frag_cuts": frag_cuts,
         "frag_scalars": frag_scalars,
+        "frag_formula": frag_formula,
+        "comp_formula": comp_formula,
+        "frag_has_other": frag_has_other,
         "frag_mask": frag_mask,
         "active_frag_idx": active_frag_idx,
         "active_nl_idx": active_nl_idx,

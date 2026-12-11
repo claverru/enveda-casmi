@@ -52,13 +52,12 @@ class SpecFluxConfig(BaseModel):
         ),
         description="Pretrained GraphEncoder checkpoint",
     )
-    charge_layers: int = Field(default=2, gt=0)
-    charge_heads: int = Field(default=8, gt=0)
-    charge_ffn_dim: int = Field(default=256, gt=0)
+    split_layer: int = Field(default=4, gt=0, lt=6)
+    xattn_layers: int = Field(default=3, gt=0)
     frag_dim: int = Field(default=256, gt=0)
-    frag_layers: int = Field(default=2, gt=0)
+    frag_layers: int = Field(default=3, gt=0)
     frag_heads: int = Field(default=8, gt=0)
-    frag_ffn_dim: int = Field(default=384, gt=0)
+    frag_ffn_dim: int = Field(default=512, gt=0)
     vocab_c_size: int = Field(default=TOP_C_FRAGS_DEFAULT + TOP_C_NLS_DEFAULT, gt=0)
     vocab_c_dim: int = Field(default=36, gt=0)
     dropout: float = Field(default=0.05, ge=0.0, lt=1.0)
@@ -175,22 +174,55 @@ def _specflux_graph_features(
 
 
 class SpecFluxBackbone(nn.Module):
-    def __init__(self, graph_cfg: GraphEncoderConfig, grad_checkpointing: bool = True):
+    def __init__(
+        self,
+        graph_cfg: GraphEncoderConfig,
+        split_layer: int = 4,
+        grad_checkpointing: bool = True,
+    ):
         super().__init__()
         self.encoder = GraphEncoder(graph_cfg)
+        self.split_layer = int(split_layer)
         dim = graph_cfg.dim
+        edge_dim = graph_cfg.edge_dim
+        n_upper = max(1, len(self.encoder.layers) - self.split_layer)
         self.atom_ext = nn.Embedding(NUM_ELEMENTS, dim)
         self.charge_emb = nn.Embedding(NUM_CHARGES, dim)
         nn.init.zeros_(self.charge_emb.weight)
+
+        cond_in = NUM_ADDUCTS + NUM_ACTIVATIONS + NUM_INSTRUMENTS
+        self.cond_proj = nn.Sequential(
+            nn.Linear(cond_in, 128),
+            nn.SiLU(),
+            nn.Linear(128, dim),
+            nn.SiLU(),
+        )
+        self.cond_node_mod = nn.ModuleList(
+            nn.Linear(dim, 2 * dim) for _ in range(n_upper)
+        )
+        self.cond_edge_mod = nn.ModuleList(
+            nn.Linear(dim, 2 * edge_dim) for _ in range(n_upper)
+        )
+        self.cond_glob_mod = nn.ModuleList(
+            nn.Linear(dim, 2 * dim) for _ in range(n_upper)
+        )
+        for mod_list in (self.cond_node_mod, self.cond_edge_mod, self.cond_glob_mod):
+            for mod in mod_list:
+                nn.init.zeros_(mod.weight)
+                nn.init.zeros_(mod.bias)
+        self.alpha_head = nn.Linear(dim, 1, bias=False)
+        self.global_proj = nn.Linear(3 * dim, dim)
         self.grad_checkpointing = grad_checkpointing
 
     @classmethod
     def from_pretrained(
-        cls, path: Path, grad_checkpointing: bool = True
+        cls, path: Path, split_layer: int = 4, grad_checkpointing: bool = True
     ) -> "SpecFluxBackbone":
         saved = torch.load(path, map_location="cpu", weights_only=True)
         cfg = GraphEncoderConfig.model_validate(saved["config"])
-        backbone = cls(cfg, grad_checkpointing=grad_checkpointing)
+        backbone = cls(
+            cfg, split_layer=split_layer, grad_checkpointing=grad_checkpointing
+        )
         backbone.encoder.load_state_dict(saved["state_dict"])
         with torch.no_grad():
             old_w = backbone.encoder.atom.weight
@@ -261,7 +293,59 @@ class SpecFluxBackbone(nn.Module):
         edges = (enc.bond(bonds) + enc.pair_in(pair_features)) * pairs
         globals_ = enc.global_in(global_features)
 
-        for layer in enc.layers:
+        for layer in enc.layers[: self.split_layer]:
+            if self.grad_checkpointing and self.training and torch.is_grad_enabled():
+                nodes, edges, globals_ = checkpoint(
+                    layer, nodes, edges, globals_, mask, use_reentrant=False
+                )
+            else:
+                nodes, edges, globals_ = layer(nodes, edges, globals_, mask)
+        return globals_, nodes, edges
+
+    def encode_conditioned(
+        self,
+        globals_lower: torch.Tensor,
+        nodes_lower: torch.Tensor,
+        edges_lower: torch.Tensor,
+        adduct_id: torch.Tensor,
+        activation_id: torch.Tensor,
+        instrument_id: torch.Tensor,
+        atom_mask: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        enc = self.encoder
+        mask = atom_mask
+        node_mask = mask.unsqueeze(-1)
+        pairs = (mask.unsqueeze(1) & mask.unsqueeze(2)).unsqueeze(-1)
+        cond_vec = torch.cat(
+            [
+                F.one_hot(adduct_id, NUM_ADDUCTS),
+                F.one_hot(activation_id, NUM_ACTIVATIONS),
+                F.one_hot(instrument_id, NUM_INSTRUMENTS),
+            ],
+            dim=-1,
+        ).to(nodes_lower.dtype)
+        cond = self.cond_proj(cond_vec)
+
+        nodes = nodes_lower * node_mask
+        edges = edges_lower * pairs
+        globals_ = globals_lower
+        for idx, layer in enumerate(enc.layers[self.split_layer :]):
+            n_sc, n_sh = self.cond_node_mod[idx](cond).unsqueeze(1).chunk(2, dim=-1)
+            e_sc, e_sh = self.cond_edge_mod[idx](cond)[:, None, None, :].chunk(
+                2, dim=-1
+            )
+            g_sc, g_sh = self.cond_glob_mod[idx](cond).chunk(2, dim=-1)
+            nodes = (nodes * (1.0 + n_sc) + n_sh) * node_mask
+            edges = (edges * (1.0 + e_sc) + e_sh) * pairs
+            globals_ = globals_ * (1.0 + g_sc) + g_sh
             if self.grad_checkpointing and self.training and torch.is_grad_enabled():
                 nodes, edges, globals_ = checkpoint(
                     layer, nodes, edges, globals_, mask, use_reentrant=False
@@ -271,122 +355,194 @@ class SpecFluxBackbone(nn.Module):
 
         node_sum = summarise(nodes.float(), node_mask).to(globals_.dtype)
         edge_sum = summarise(edges.float(), pairs).to(globals_.dtype)
-        molecule = enc.readout_norm(
+        mol_global = enc.readout_norm(
             enc.readout(torch.cat([globals_, node_sum, edge_sum], dim=-1))
         )
-        return molecule, nodes, edges
+        alpha_logits = self.alpha_head(nodes).squeeze(-1).float()
+        alpha_logits = alpha_logits.masked_fill(~mask, ATTN_MASK_VAL)
+        alpha = torch.softmax(alpha_logits, dim=-1) * mask.float()
+        h_charge = (nodes * alpha.unsqueeze(-1).to(nodes.dtype)).sum(dim=1)
+        g_cf = self.global_proj(torch.cat([mol_global, h_charge, cond], dim=-1))
+        return mol_global, nodes, edges, alpha, h_charge, g_cf, cond
 
 
-class ChargeFieldLayer(nn.Module):
+class FormulaEmbedder(nn.Module):
+    def __init__(self, frag_dim: int):
+        super().__init__()
+        self.register_buffer(
+            "scales",
+            torch.tensor(
+                [60.0, 40.0, 10.0, 20.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+        self.net = nn.Sequential(
+            nn.Linear(83, frag_dim),
+            nn.GELU(),
+            nn.Linear(frag_dim, frag_dim),
+        )
+
+    def _encode_counts(self, counts: torch.Tensor) -> torch.Tensor:
+        c = counts.float()
+        non_empty = (c.sum(dim=-1) > 0.0).float()
+        dbe = (
+            (
+                2.0 * c[..., 1]
+                + 2.0
+                + c[..., 2]
+                + c[..., 5]
+                - c[..., 0]
+                - c[..., 4]
+                - c[..., 7]
+                - c[..., 8]
+                - c[..., 9]
+            )
+            / 20.0
+            * non_empty
+        )
+        return torch.cat(
+            [
+                torch.log1p(c.clamp(min=0.0)),
+                c / self.scales,
+                (c == 0.0).float(),
+                torch.remainder(c.round(), 2.0),
+                dbe.unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+
+    def forward(
+        self,
+        frag_formula: torch.Tensor,
+        comp_formula: torch.Tensor,
+        frag_has_other: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = self.net[0].weight.dtype
+        feats = torch.cat(
+            [
+                self._encode_counts(frag_formula),
+                self._encode_counts(comp_formula),
+                frag_has_other.float().unsqueeze(-1),
+            ],
+            dim=-1,
+        ).to(dtype)
+        return self.net(feats)
+
+
+class FragInit(nn.Module):
+    def __init__(self, graph_dim: int, edge_dim: int, frag_dim: int):
+        super().__init__()
+        self.formula_embedder = FormulaEmbedder(frag_dim)
+        in_dim = 4 * graph_dim + 2 * edge_dim + FRAG_SCALARS_DIM + frag_dim
+        self.proj = nn.Sequential(
+            nn.Linear(in_dim, frag_dim),
+            nn.LayerNorm(frag_dim),
+        )
+
+    def forward(
+        self,
+        nodes: torch.Tensor,
+        alpha: torch.Tensor,
+        edges: torch.Tensor,
+        g_cf: torch.Tensor,
+        frag_members: torch.Tensor,
+        frag_cuts: torch.Tensor,
+        frag_scalars: torch.Tensor,
+        frag_formula: torch.Tensor,
+        comp_formula: torch.Tensor,
+        frag_has_other: torch.Tensor,
+        atom_mask: torch.Tensor,
+        frag_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = nodes.dtype
+        mem = frag_members.to(dtype)
+        n_s = mem.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        comp = (atom_mask.unsqueeze(1).to(dtype) - mem).clamp(min=0.0)
+        n_c = comp.sum(dim=-1, keepdim=True).clamp(min=1.0)
+
+        mean_s = torch.bmm(mem, nodes) / n_s
+        h_alpha = nodes * alpha.unsqueeze(-1).to(dtype)
+        charge_s = torch.bmm(mem, h_alpha)
+        mean_c = torch.bmm(comp, nodes) / n_c
+
+        b_idx = torch.arange(edges.shape[0], device=edges.device)[:, None, None]
+        cut_valid = (frag_cuts[..., 0] >= 0) & (frag_cuts[..., 1] >= 0)
+        c0 = frag_cuts[..., 0].clamp(min=0)
+        c1 = frag_cuts[..., 1].clamp(min=0)
+        cut_edges = edges[b_idx, c0, c1] * cut_valid.unsqueeze(-1).to(dtype)
+        e0, e1 = cut_edges.unbind(dim=2)
+        edge_feats = torch.cat([e0 + e1, (e0 - e1).abs()], dim=-1)
+
+        form_emb = self.formula_embedder(frag_formula, comp_formula, frag_has_other)
+        g_exp = g_cf.unsqueeze(1).expand(-1, frag_members.shape[1], -1)
+        combined = torch.cat(
+            [
+                mean_s,
+                charge_s,
+                mean_c,
+                edge_feats,
+                frag_scalars.to(dtype),
+                g_exp,
+                form_emb,
+            ],
+            dim=-1,
+        )
+        return self.proj(combined) * frag_mask.unsqueeze(-1)
+
+
+class DualMaskFragCrossAttnLayer(nn.Module):
     def __init__(
-        self, dim: int, edge_dim: int, heads: int, ffn_dim: int, dropout: float
+        self,
+        frag_dim: int,
+        graph_dim: int,
+        heads: int,
+        ffn_dim: int,
+        dropout: float,
     ):
         super().__init__()
         self.heads = heads
-        self.head_dim = dim // heads
-        self.norm1 = nn.LayerNorm(dim)
-        self.qkv = nn.Linear(dim, 3 * dim)
-        self.edge_bias = nn.Linear(edge_dim, heads)
-        self.out_proj = nn.Linear(dim, dim)
-        self.film = nn.Linear(dim, 2 * dim)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
-        self.norm2 = nn.LayerNorm(dim)
+        self.head_dim = frag_dim // heads
+        self.norm_q = nn.LayerNorm(frag_dim)
+        self.norm_kv = nn.LayerNorm(graph_dim)
+        self.q_proj = nn.Linear(frag_dim, frag_dim)
+        self.k_proj = nn.Linear(graph_dim, frag_dim)
+        self.v_proj = nn.Linear(graph_dim, frag_dim)
+        self.out_proj = nn.Linear(frag_dim, frag_dim)
+        self.norm2 = nn.LayerNorm(frag_dim)
         self.ffn = nn.Sequential(
-            nn.Linear(dim, ffn_dim),
+            nn.Linear(frag_dim, ffn_dim),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(ffn_dim, dim),
+            nn.Linear(ffn_dim, frag_dim),
         )
         self.dropout = nn.Dropout(dropout)
 
     def forward(
         self,
+        x: torch.Tensor,
         nodes: torch.Tensor,
-        edges: torch.Tensor,
-        cond: torch.Tensor,
-        mask: torch.Tensor,
+        dual_mask: torch.Tensor,
+        frag_mask: torch.Tensor,
     ) -> torch.Tensor:
-        b, n, d = nodes.shape
-        h_in = self.norm1(nodes)
-        q, k, v = (
-            self.qkv(h_in)
-            .view(b, n, 3, self.heads, self.head_dim)
-            .permute(2, 0, 3, 1, 4)
-            .unbind(dim=0)
-        )
-        key_valid = mask.unsqueeze(1).unsqueeze(2)
-        attn_bias = (
-            self.edge_bias(edges)
-            .permute(0, 3, 1, 2)
-            .to(q.dtype)
-            .masked_fill(~key_valid, ATTN_MASK_VAL)
-        )
-        attended = (
-            F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias, dropout_p=0.0)
+        b, f, d = x.shape
+        n = nodes.shape[1]
+        q = (
+            self.q_proj(self.norm_q(x))
+            .view(b, f, self.heads, self.head_dim)
             .transpose(1, 2)
-            .reshape(b, n, d)
         )
-        scale, shift = self.film(cond).unsqueeze(1).chunk(2, dim=-1)
-        nodes = nodes + self.dropout(self.out_proj(attended * (1.0 + scale) + shift))
-        nodes = nodes + self.dropout(self.ffn(self.norm2(nodes)))
-        return nodes * mask.unsqueeze(-1)
-
-
-class ChargeField(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        edge_dim: int,
-        layers: int,
-        heads: int,
-        ffn_dim: int,
-        dropout: float,
-        grad_checkpointing: bool = True,
-    ):
-        super().__init__()
-        cond_in = NUM_ADDUCTS + NUM_ACTIVATIONS + NUM_INSTRUMENTS
-        self.cond_proj = nn.Linear(cond_in, dim)
-        self.layers = nn.ModuleList(
-            ChargeFieldLayer(dim, edge_dim, heads, ffn_dim, dropout)
-            for _ in range(layers)
+        kv_in = self.norm_kv(nodes)
+        k = self.k_proj(kv_in).view(b, n, self.heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv_in).view(b, n, self.heads, self.head_dim).transpose(1, 2)
+        attended = (
+            F.scaled_dot_product_attention(q, k, v, attn_mask=dual_mask, dropout_p=0.0)
+            .transpose(1, 2)
+            .reshape(b, f, d)
         )
-        self.alpha_head = nn.Linear(dim, 1, bias=False)
-        self.global_proj = nn.Linear(3 * dim, dim)
-        self.grad_checkpointing = grad_checkpointing
-
-    def forward(
-        self,
-        nodes: torch.Tensor,
-        edges: torch.Tensor,
-        mol_global: torch.Tensor,
-        adduct_id: torch.Tensor,
-        activation_id: torch.Tensor,
-        instrument_id: torch.Tensor,
-        atom_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        cond_vec = torch.cat(
-            [
-                F.one_hot(adduct_id, NUM_ADDUCTS),
-                F.one_hot(activation_id, NUM_ACTIVATIONS),
-                F.one_hot(instrument_id, NUM_INSTRUMENTS),
-            ],
-            dim=-1,
-        ).to(nodes.dtype)
-        cond = self.cond_proj(cond_vec)
-        h = nodes
-        for layer in self.layers:
-            if self.grad_checkpointing and self.training and torch.is_grad_enabled():
-                h = checkpoint(layer, h, edges, cond, atom_mask, use_reentrant=False)
-            else:
-                h = layer(h, edges, cond, atom_mask)
-
-        alpha_logits = self.alpha_head(h).squeeze(-1).float()
-        alpha_logits = alpha_logits.masked_fill(~atom_mask, ATTN_MASK_VAL)
-        alpha = torch.softmax(alpha_logits, dim=-1) * atom_mask.float()
-        h_charge = (h * alpha.unsqueeze(-1).to(h.dtype)).sum(dim=1)
-        g_cf = self.global_proj(torch.cat([mol_global, h_charge, cond], dim=-1))
-        return h, alpha, h_charge, g_cf, cond
+        x = x + self.dropout(self.out_proj(attended))
+        x = x + self.dropout(self.ffn(self.norm2(x)))
+        return x * frag_mask.unsqueeze(-1)
 
 
 class FragSetTransformerLayer(nn.Module):
@@ -415,7 +571,9 @@ class FragSetTransformerLayer(nn.Module):
             .permute(2, 0, 3, 1, 4)
             .unbind(dim=0)
         )
-        attn_mask = mask.unsqueeze(1).unsqueeze(2)
+        attn_mask = torch.zeros(
+            (b, 1, 1, f), dtype=q.dtype, device=q.device
+        ).masked_fill(~mask.view(b, 1, 1, f), ATTN_MASK_VAL)
         attended = (
             F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
             .transpose(1, 2)
@@ -426,65 +584,25 @@ class FragSetTransformerLayer(nn.Module):
         return x * mask.unsqueeze(-1)
 
 
-class LinearSubgraphPool(nn.Module):
-    def __init__(self, graph_dim: int, edge_dim: int, frag_dim: int):
-        super().__init__()
-        in_dim = 3 * graph_dim + 2 * edge_dim + FRAG_SCALARS_DIM
-        self.proj = nn.Sequential(
-            nn.Linear(in_dim, frag_dim),
-            nn.LayerNorm(frag_dim),
-        )
-
-    def forward(
-        self,
-        h_cf: torch.Tensor,
-        alpha: torch.Tensor,
-        edges: torch.Tensor,
-        frag_members: torch.Tensor,
-        frag_cuts: torch.Tensor,
-        frag_scalars: torch.Tensor,
-        atom_mask: torch.Tensor,
-        frag_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        dtype = h_cf.dtype
-        mem = frag_members.to(dtype)
-        n_s = mem.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        comp = (atom_mask.unsqueeze(1).to(dtype) - mem).clamp(min=0.0)
-        n_c = comp.sum(dim=-1, keepdim=True).clamp(min=1.0)
-
-        mean_s = torch.bmm(mem, h_cf) / n_s
-        h_alpha = h_cf * alpha.unsqueeze(-1).to(dtype)
-        charge_s = torch.bmm(mem, h_alpha)
-        mean_c = torch.bmm(comp, h_cf) / n_c
-
-        b_idx = torch.arange(edges.shape[0], device=edges.device)[:, None, None]
-        cut_valid = (frag_cuts[..., 0] >= 0) & (frag_cuts[..., 1] >= 0)
-        c0 = frag_cuts[..., 0].clamp(min=0)
-        c1 = frag_cuts[..., 1].clamp(min=0)
-        cut_edges = edges[b_idx, c0, c1] * cut_valid.unsqueeze(-1).to(dtype)
-        e0, e1 = cut_edges.unbind(dim=2)
-        edge_feats = torch.cat([e0 + e1, (e0 - e1).abs()], dim=-1)
-
-        combined = torch.cat(
-            [mean_s, charge_s, mean_c, edge_feats, frag_scalars.to(dtype)], dim=-1
-        )
-        return self.proj(combined) * frag_mask.unsqueeze(-1)
-
-
 class ChannelABHead(nn.Module):
     def __init__(self, graph_dim: int, frag_dim: int):
         super().__init__()
         self.nl_emb = nn.Embedding(NUM_NL_SLOTS, frag_dim)
         self.cond_proj = nn.Linear(graph_dim, frag_dim)
+        self.nl_gate = nn.Linear(frag_dim, 1)
+        self.nl_comp_in = nn.Linear(2 * frag_dim, 128)
+        self.nl_comp_out = nn.Linear(128, frag_dim)
+        nn.init.normal_(self.nl_comp_out.weight, std=0.01)
+        nn.init.zeros_(self.nl_comp_out.bias)
         self.prec_head = nn.Sequential(
-            nn.Linear(frag_dim + graph_dim, 128),
+            nn.Linear(2 * frag_dim + graph_dim, 128),
             nn.GELU(),
             nn.Linear(128, 3),
         )
         self.frag_mlp = nn.Sequential(
-            nn.Linear(frag_dim, 192),
+            nn.Linear(frag_dim, 256),
             nn.GELU(),
-            nn.Linear(192, 5 + MAX_CARRIERS + NUM_DH),
+            nn.Linear(256, 5 + MAX_CARRIERS + NUM_DH),
         )
         with torch.no_grad():
             self.prec_head[-1].bias[0] = 1.0
@@ -497,15 +615,35 @@ class ChannelABHead(nn.Module):
         cond: torch.Tensor,
         active_frag_idx: torch.Tensor,
         active_nl_idx: torch.Tensor,
+        active_mask: torch.Tensor,
         ab_valid_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         b, k_act = active_frag_idx.shape
+        num_frags = frag_states.shape[1]
         gathered = frag_states.gather(
             1, active_frag_idx.unsqueeze(-1).expand(-1, -1, frag_states.shape[-1])
         )
         h = gathered + self.nl_emb(active_nl_idx) + self.cond_proj(cond).unsqueeze(1)
+        act_m = active_mask.unsqueeze(-1).to(h.dtype)
+        gate = torch.sigmoid(self.nl_gate(h)) * act_m
+        idx_exp = active_frag_idx.unsqueeze(-1).expand_as(h)
+        pool_num = torch.zeros(
+            (b, num_frags, h.shape[-1]), dtype=torch.float32, device=h.device
+        )
+        pool_den = torch.zeros((b, num_frags, 1), dtype=torch.float32, device=h.device)
+        pool_num.scatter_add_(1, idx_exp, (gate * h).float())
+        pool_den.scatter_add_(1, active_frag_idx.unsqueeze(-1), gate.float())
+        pool = (pool_num / pool_den.clamp(min=1e-6)).to(h.dtype)
+        ctx = pool.gather(1, idx_exp)
+        h = (
+            h
+            + self.nl_comp_out(F.gelu(self.nl_comp_in(torch.cat([h, ctx], dim=-1))))
+            * act_m
+        )
 
-        prec_raw = self.prec_head(torch.cat([frag_states[:, 0], g_cf], dim=-1)).float()
+        prec_raw = self.prec_head(
+            torch.cat([frag_states[:, 0], pool[:, 0], g_cf], dim=-1)
+        ).float()
         log_a0 = prec_raw[:, 0].clamp(-12.0, 6.0)
         u50_0 = 1.2 * torch.sigmoid(prec_raw[:, 1])
         beta0 = 2.0 + 18.0 * torch.sigmoid(prec_raw[:, 2])
@@ -649,7 +787,9 @@ class SpecFluxModel(nn.Module):
         self.config = config
         if pretrained and config.graph_weights.exists():
             self.backbone = SpecFluxBackbone.from_pretrained(
-                config.graph_weights, grad_checkpointing=config.grad_checkpointing
+                config.graph_weights,
+                split_layer=config.split_layer,
+                grad_checkpointing=config.grad_checkpointing,
             )
         else:
             if graph_config is not None:
@@ -670,22 +810,29 @@ class SpecFluxModel(nn.Module):
                     )
                 )
             self.backbone = SpecFluxBackbone(
-                g_cfg, grad_checkpointing=config.grad_checkpointing
+                g_cfg,
+                split_layer=config.split_layer,
+                grad_checkpointing=config.grad_checkpointing,
             )
             del self.backbone.encoder.atom
         g_dim = self.backbone.encoder.config.dim
         e_dim = self.backbone.encoder.config.edge_dim
 
-        self.charge_field = ChargeField(
-            dim=g_dim,
-            edge_dim=e_dim,
-            layers=config.charge_layers,
-            heads=config.charge_heads,
-            ffn_dim=config.charge_ffn_dim,
-            dropout=config.dropout,
-            grad_checkpointing=config.grad_checkpointing,
+        self.frag_init = FragInit(g_dim, e_dim, config.frag_dim)
+        self.cut_in_bias = nn.Parameter(torch.zeros(config.frag_heads))
+        self.cut_out_bias = nn.Parameter(
+            torch.zeros(config.frag_heads - config.frag_heads // 2)
         )
-        self.subgraph_pool = LinearSubgraphPool(g_dim, e_dim, config.frag_dim)
+        self.frag_xattn = nn.ModuleList(
+            DualMaskFragCrossAttnLayer(
+                config.frag_dim,
+                g_dim,
+                config.frag_heads,
+                config.frag_ffn_dim,
+                config.dropout,
+            )
+            for _ in range(config.xattn_layers)
+        )
         self.frag_transformer = nn.ModuleList(
             FragSetTransformerLayer(
                 config.frag_dim, config.frag_heads, config.frag_ffn_dim, config.dropout
@@ -708,33 +855,105 @@ class SpecFluxModel(nn.Module):
             atoms, charges, bonds, hydrogens, atom_exact_masses, atom_mask
         )
 
+    def _build_dual_mask(
+        self,
+        frag_members: torch.Tensor,
+        frag_cuts: torch.Tensor,
+        atom_mask: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        b_sz, f_sz, n_sz = frag_members.shape
+        atom_valid = atom_mask.unsqueeze(1)
+        mem_b = (frag_members > 0.5) & atom_valid
+        has_mem = mem_b.any(dim=-1, keepdim=True)
+        mask_s = torch.where(has_mem, mem_b, atom_valid.expand(-1, f_sz, -1))
+
+        c_atoms = frag_cuts.reshape(b_sz, f_sz, 4)
+        buf = torch.zeros(
+            (b_sz, f_sz, n_sz + 1), dtype=torch.bool, device=frag_members.device
+        )
+        idx = torch.where(c_atoms >= 0, c_atoms, n_sz)
+        buf.scatter_(2, idx, True)
+        cut_mask = buf[..., :n_sz] & atom_valid
+
+        comp_b = ((~mem_b) | cut_mask) & atom_valid
+        has_comp = comp_b.any(dim=-1, keepdim=True)
+        mask_c = torch.where(has_comp, comp_b, atom_valid.expand(-1, f_sz, -1))
+
+        h_s = self.config.frag_heads // 2
+        h_c = self.config.frag_heads - h_s
+        allow = torch.cat(
+            [
+                mask_s.unsqueeze(1).expand(-1, h_s, -1, -1),
+                mask_c.unsqueeze(1).expand(-1, h_c, -1, -1),
+            ],
+            dim=1,
+        )
+        cut_in_s = (cut_mask & mem_b).unsqueeze(1)
+        cut_out_c = (cut_mask & (~mem_b)).unsqueeze(1)
+        out_bias = torch.cat(
+            [
+                torch.zeros(h_s, dtype=dtype, device=frag_members.device),
+                self.cut_out_bias.to(dtype),
+            ],
+            dim=0,
+        )
+        bias = self.cut_in_bias.to(dtype).view(1, -1, 1, 1) * cut_in_s.to(
+            dtype
+        ) + out_bias.view(1, -1, 1, 1) * cut_out_c.to(dtype)
+        return bias.masked_fill(~allow, ATTN_MASK_VAL)
+
     def predict_condition_params(
         self,
-        mol_global: torch.Tensor,
-        nodes: torch.Tensor,
-        edges: torch.Tensor,
+        globals_lower: torch.Tensor,
+        nodes_lower: torch.Tensor,
+        edges_lower: torch.Tensor,
         batch: dict,
         freeze_channel_c: bool = False,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        h_cf, alpha, h_charge, g_cf, cond = self.charge_field(
-            nodes,
-            edges,
-            mol_global,
+        _, nodes, edges, alpha, h_charge, g_cf, cond = self.backbone.encode_conditioned(
+            globals_lower,
+            nodes_lower,
+            edges_lower,
             batch["adduct_id"],
             batch["activation_id"],
             batch["instrument_id"],
             batch["atom_mask"],
         )
-        frag_states = self.subgraph_pool(
-            h_cf,
+        frag_states = self.frag_init(
+            nodes,
             alpha,
             edges,
+            g_cf,
             batch["frag_members"],
             batch["frag_cuts"],
             batch["frag_scalars"],
+            batch["frag_formula"],
+            batch["comp_formula"],
+            batch["frag_has_other"],
             batch["atom_mask"],
             batch["frag_mask"],
         )
+        dual_mask = self._build_dual_mask(
+            batch["frag_members"], batch["frag_cuts"], batch["atom_mask"], g_cf.dtype
+        )
+        for layer in self.frag_xattn:
+            if (
+                self.config.grad_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+            ):
+                frag_states = checkpoint(
+                    layer,
+                    frag_states,
+                    nodes,
+                    dual_mask,
+                    batch["frag_mask"],
+                    use_reentrant=False,
+                )
+            else:
+                frag_states = layer(frag_states, nodes, dual_mask, batch["frag_mask"])
+
         for layer in self.frag_transformer:
             if (
                 self.config.grad_checkpointing
@@ -753,6 +972,7 @@ class SpecFluxModel(nn.Module):
             cond,
             batch["active_frag_idx"],
             batch["active_nl_idx"],
+            batch["active_mask"],
             batch["ab_valid_mask"],
         )
         if freeze_channel_c:

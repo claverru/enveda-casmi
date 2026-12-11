@@ -113,8 +113,8 @@ def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
             batch["frag_members"], (0, pad_n), value=0.0
         )
     f_cur = batch["frag_mask"].shape[1]
-    if f_cur < 385:
-        pad_f = 385 - f_cur
+    if f_cur < 392:
+        pad_f = 392 - f_cur
         batch["frag_members"] = torch.nn.functional.pad(
             batch["frag_members"], (0, 0, 0, pad_f), value=0.0
         )
@@ -123,6 +123,15 @@ def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
         )
         batch["frag_scalars"] = torch.nn.functional.pad(
             batch["frag_scalars"], (0, 0, 0, pad_f), value=0.0
+        )
+        batch["frag_formula"] = torch.nn.functional.pad(
+            batch["frag_formula"], (0, 0, 0, pad_f), value=0.0
+        )
+        batch["comp_formula"] = torch.nn.functional.pad(
+            batch["comp_formula"], (0, 0, 0, pad_f), value=0.0
+        )
+        batch["frag_has_other"] = torch.nn.functional.pad(
+            batch["frag_has_other"], (0, pad_f), value=0.0
         )
         batch["frag_mask"] = torch.nn.functional.pad(
             batch["frag_mask"], (0, pad_f), value=False
@@ -326,8 +335,8 @@ class PreflightSpecFluxCLI(CLISettings):
 
         submodules = (
             "backbone",
-            "charge_field",
-            "subgraph_pool",
+            "frag_init",
+            "frag_xattn",
             "frag_transformer",
             "channel_ab",
             "channel_c",
@@ -342,6 +351,38 @@ class PreflightSpecFluxCLI(CLISettings):
                     max_m = max(max_m, float(st["exp_avg"].abs().max()))
             assert max_m > 0.0, f"Zero Adam exp_avg moment on {sub}"
             moment_stats[sub] = round(max_m, 6)
+        lr_group_moments: dict[float, float] = {}
+        for pg in opt.param_groups:
+            lr_val = float(pg["lr"])
+            m_val = 0.0
+            for p in pg["params"]:
+                st = opt.state.get(p)
+                if st and "exp_avg" in st:
+                    m_val = max(m_val, float(st["exp_avg"].abs().max()))
+            lr_group_moments[lr_val] = max(lr_group_moments.get(lr_val, 0.0), m_val)
+        assert len(lr_group_moments) == 3 and all(
+            v > 0.0 for v in lr_group_moments.values()
+        ), f"Unexpected LR group moments: {lr_group_moments}"
+        named_p = dict(mod.model.named_parameters())
+        for vec_name in ("cut_in_bias", "cut_out_bias"):
+            st = opt.state.get(named_p[vec_name])
+            assert st and "exp_avg" in st and (st["exp_avg"].abs() > 0.0).all(), (
+                f"Zero element in exp_avg for {vec_name}"
+            )
+        for prefix in (
+            "backbone.cond_node_mod",
+            "backbone.cond_edge_mod",
+            "backbone.cond_glob_mod",
+            "channel_ab.nl_gate",
+            "channel_ab.nl_comp_in",
+            "channel_ab.nl_comp_out",
+        ):
+            m_val = max(
+                float(opt.state[p]["exp_avg"].abs().max())
+                for n, p in named_p.items()
+                if n.startswith(prefix) and p in opt.state and "exp_avg" in opt.state[p]
+            )
+            assert m_val > 0.0, f"Zero Adam exp_avg moment on {prefix}"
 
         del loader, it
         gc.collect()

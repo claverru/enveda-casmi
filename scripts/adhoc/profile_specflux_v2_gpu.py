@@ -72,7 +72,6 @@ def _profile_stage1_bucket(
         update={"grad_checkpointing": grad_checkpointing}
     )
     model.backbone.grad_checkpointing = grad_checkpointing
-    model.charge_field.grad_checkpointing = grad_checkpointing
 
     batch = _move_batch(batch_cpu, device)
     torch.cuda.synchronize()
@@ -84,8 +83,8 @@ def _profile_stage1_bucket(
         k: []
         for k in (
             "backbone",
-            "charge_field",
-            "subgraph_pool",
+            "cond_upper",
+            "frag_init_xattn",
             "frag_transformer",
             "heads_ab_c",
             "evaluate_energies",
@@ -124,7 +123,7 @@ def _profile_stage1_bucket(
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             e_bb0.record()
-            mol_global, nodes, edges = model.encode_candidates(
+            globals_l, nodes_l, edges_l = model.encode_candidates(
                 batch["atoms"],
                 batch["charges"],
                 batch["bonds"],
@@ -133,26 +132,52 @@ def _profile_stage1_bucket(
                 batch["atom_mask"],
             )
             e_cf0.record()
-            h_cf, alpha, h_charge, g_cf, cond = model.charge_field(
-                nodes,
-                edges,
-                mol_global,
-                batch["adduct_id"],
-                batch["activation_id"],
-                batch["instrument_id"],
-                batch["atom_mask"],
+            _, nodes, edges, alpha, h_charge, g_cf, cond = (
+                model.backbone.encode_conditioned(
+                    globals_l,
+                    nodes_l,
+                    edges_l,
+                    batch["adduct_id"],
+                    batch["activation_id"],
+                    batch["instrument_id"],
+                    batch["atom_mask"],
+                )
             )
             e_sp0.record()
-            frag_states = model.subgraph_pool(
-                h_cf,
+            frag_states = model.frag_init(
+                nodes,
                 alpha,
                 edges,
+                g_cf,
                 batch["frag_members"],
                 batch["frag_cuts"],
                 batch["frag_scalars"],
+                batch["frag_formula"],
+                batch["comp_formula"],
+                batch["frag_has_other"],
                 batch["atom_mask"],
                 batch["frag_mask"],
             )
+            dual_mask = model._build_dual_mask(
+                batch["frag_members"],
+                batch["frag_cuts"],
+                batch["atom_mask"],
+                g_cf.dtype,
+            )
+            for layer in model.frag_xattn:
+                if grad_checkpointing:
+                    frag_states = checkpoint(
+                        layer,
+                        frag_states,
+                        nodes,
+                        dual_mask,
+                        batch["frag_mask"],
+                        use_reentrant=False,
+                    )
+                else:
+                    frag_states = layer(
+                        frag_states, nodes, dual_mask, batch["frag_mask"]
+                    )
             e_ft0.record()
             for layer in model.frag_transformer:
                 if grad_checkpointing:
@@ -177,7 +202,6 @@ def _profile_stage1_bucket(
                 cond,
                 batch["c_vocab_idx"],
                 batch["c_valid_mask"],
-                freeze_channel_c=False,
             )
             e_ev0.record()
             preds = model.evaluate_energies(
@@ -195,8 +219,8 @@ def _profile_stage1_bucket(
 
         if it >= n_warm:
             timings["backbone"].append(_sync_ms(e_bb0, e_cf0))
-            timings["charge_field"].append(_sync_ms(e_cf0, e_sp0))
-            timings["subgraph_pool"].append(_sync_ms(e_sp0, e_ft0))
+            timings["cond_upper"].append(_sync_ms(e_cf0, e_sp0))
+            timings["frag_init_xattn"].append(_sync_ms(e_sp0, e_ft0))
             timings["frag_transformer"].append(_sync_ms(e_ft0, e_hd0))
             timings["heads_ab_c"].append(_sync_ms(e_hd0, e_ev0))
             timings["evaluate_energies"].append(_sync_ms(e_ev0, e_ls0))
@@ -224,7 +248,6 @@ def _profile_stage2_bucket(
     model.train()
     model.config = model.config.model_copy(update={"grad_checkpointing": True})
     model.backbone.grad_checkpointing = True
-    model.charge_field.grad_checkpointing = True
     tau = torch.tensor(0.15, device=device)
 
     batch = _move_batch(stage2_cpu, device)
@@ -370,7 +393,7 @@ def _profile_inference(
                 f"({dt * 1000 / max(len(graphs), 1):.2f} ms/mol) | "
                 f"vram={vram:.2f} GB | fused_edge_attn calls={fused_calls[0]}"
             )
-            assert fused_calls[0] >= 6, "Expected Triton fused_edge_attn under fp16"
+            assert fused_calls[0] >= 4, "Expected Triton fused_edge_attn under fp16"
 
         cache32 = pred_fp32.encode_unique_molecules(graphs[:64], batch_size=64)
         mg_diffs = [

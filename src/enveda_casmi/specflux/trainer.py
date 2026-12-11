@@ -25,6 +25,7 @@ class SpecFluxTrainSettings(BaseModel):
 
     model: SpecFluxConfig = Field(default_factory=SpecFluxConfig)
     backbone_lr: float = Field(default=5e-5, gt=0)
+    upper_backbone_lr: float = Field(default=1.5e-4, gt=0)
     head_lr: float = Field(default=3e-4, gt=0)
     weight_decay: float = Field(default=0.01, ge=0)
     warmup_steps: int = Field(default=1000, gt=0)
@@ -193,29 +194,56 @@ class SpecFluxLightningModule(ClippedModule):
                 checkpoint["sampler_epoch"] = int(bs.epoch)
 
     def configure_optimizers(self):
-        backbone_params = set(self.model.backbone.parameters())
+        bb = self.model.backbone
+        enc = bb.encoder
+        split = bb.split_layer
+        lower_modules = (
+            bb.atom_ext,
+            bb.charge_emb,
+            enc.hydrogen,
+            enc.node_in,
+            enc.bond,
+            enc.pair_in,
+            enc.global_in,
+            *enc.layers[:split],
+        )
+        upper_modules = (
+            *enc.layers[split:],
+            enc.readout,
+            enc.readout_norm,
+        )
+        lower_params = {p for m in lower_modules for p in m.parameters()}
+        upper_params = {p for m in upper_modules for p in m.parameters()}
         linear_weights = {
             m.weight for m in self.model.modules() if isinstance(m, nn.Linear)
         }
 
         groups = []
-        for is_bb, lr in (
-            (True, self.settings.backbone_lr),
-            (False, self.settings.head_lr),
+        role_map = {}
+        for p in self.parameters():
+            if not p.requires_grad:
+                continue
+            if p in lower_params:
+                role_map[p] = "lower"
+            elif p in upper_params:
+                role_map[p] = "upper"
+            else:
+                role_map[p] = "head"
+
+        for role, lr in (
+            ("lower", self.settings.backbone_lr),
+            ("upper", self.settings.upper_backbone_lr),
+            ("head", self.settings.head_lr),
         ):
             w_decay = [
                 p
                 for p in self.parameters()
-                if p.requires_grad
-                and ((p in backbone_params) == is_bb)
-                and (p in linear_weights)
+                if p.requires_grad and role_map[p] == role and (p in linear_weights)
             ]
             no_decay = [
                 p
                 for p in self.parameters()
-                if p.requires_grad
-                and ((p in backbone_params) == is_bb)
-                and (p not in linear_weights)
+                if p.requires_grad and role_map[p] == role and (p not in linear_weights)
             ]
             if w_decay:
                 groups.append(

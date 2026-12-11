@@ -578,7 +578,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
     model = SpecFluxModel(cfg, pretrained=True).eval()
     total_params = sum(p.numel() for p in model.parameters())
     print(f"E2E [1/6] SpecFluxModel total params: {total_params:,}")
-    assert 23_500_000 <= total_params <= 25_000_000, (
+    assert 25_000_000 <= total_params <= 30_000_000, (
         f"Unexpected param count {total_params}"
     )
 
@@ -610,12 +610,21 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         mg_ref, nd_ref, ed_ref = ref_enc(
             nb["atoms"], nb["bonds"], nb["hydrogens"], nb["atom_mask"]
         )
-        mg_sf, nd_sf, ed_sf = model.encode_candidates(
+        gl_low, nd_low, ed_low = model.encode_candidates(
             nb["atoms"],
             nb["charges"],
             nb["bonds"],
             nb["hydrogens"],
             nb["atom_exact_masses"],
+            nb["atom_mask"],
+        )
+        mg_sf, nd_sf, ed_sf, _, _, _, _ = model.backbone.encode_conditioned(
+            gl_low,
+            nd_low,
+            ed_low,
+            nb["adduct_id"],
+            nb["activation_id"],
+            nb["instrument_id"],
             nb["atom_mask"],
         )
     drift_g = float((mg_ref - mg_sf).abs().max())
