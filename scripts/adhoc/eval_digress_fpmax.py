@@ -5,17 +5,19 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import torch
+import yaml
 from pydantic import Field
 from pydantic_settings import CliApp
 from rdkit import RDLogger
 
 import enveda_casmi
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.crossencoder.queries import CHECKPOINT, joint_config
+from enveda_casmi.config import ExperimentConfig
+from enveda_casmi.crossencoder.queries import CHECKPOINT, CONFIG
 from enveda_casmi.evaluation.metrics import MAX_GUESSES
 from enveda_casmi.modeling.bits import TOP_BITS
 from enveda_casmi.modular.formulas import FormulaList
-from enveda_casmi.modular.joint import JointModel
+from enveda_casmi.modular.joint import JointModel, strip_removed_config
 from enveda_casmi.ranking.cleavage import cleavage_of
 from enveda_casmi.ranking.dataset import (
     VALIDATION_ROOT,
@@ -181,6 +183,7 @@ class EvalDigressFpMax(CLISettings):
         default=Path("outputs/kaggle/joint-definitive-fold0/dataset"),
         description="Fold-0 joint folder providing architecture and diffusion schedule",
     )
+    data_root: Path = Field(default=Path("data"), description="Repository data root")
     decoder: Path | None = Field(
         default=None,
         description="Optional trained decoder.pt overriding joint decoder weights",
@@ -220,7 +223,10 @@ class EvalDigressFpMax(CLISettings):
         excluded = {c["key"] for c in cohort} | {c["ik14"] for c in cohort}
         index = reference_index(self.reference, excluded, self.workers)
         device = torch.device("cuda")
-        config = joint_config(self.joint)
+        raw = strip_removed_config(yaml.safe_load((self.joint / CONFIG).read_text()))
+        raw["paths"]["data_root"] = str(self.data_root)
+        raw["trainer"]["num_workers"] = 0
+        config = ExperimentConfig.model_validate(raw)
         joint = (
             JointModel.load(self.joint / CHECKPOINT, config, False).to(device).eval()
         )
