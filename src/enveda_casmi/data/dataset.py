@@ -864,6 +864,17 @@ def fpmax_exclusions(
     return keys, hashes
 
 
+def scaffold_atoms(bonds: np.ndarray) -> np.ndarray:
+    linked = bonds > 0
+    kept = linked.any(axis=2)
+    while True:
+        leaves = kept & ((linked & kept[:, None, :]).sum(axis=2) <= 1)
+        if not leaves.any():
+            break
+        kept &= ~leaves
+    return kept | ((bonds == 2) & kept[:, None, :]).any(axis=2)
+
+
 class PredictedStructureDataset(Dataset):
     def __init__(
         self,
@@ -875,6 +886,7 @@ class PredictedStructureDataset(Dataset):
         benchmark_keys_path: Path,
         bits: int,
         static_mix: float = 0.0,
+        inpaint: bool = False,
         workers: int = 8,
     ):
         if fold not in FOLDS:
@@ -883,6 +895,7 @@ class PredictedStructureDataset(Dataset):
             raise ValueError(f"invalid static_mix {static_mix}")
         self.graphs = load_graphs(structures)
         self.bits = bits
+        self.inpaint = inpaint
         sizes = np.diff(self.graphs.atom_offsets)
         excluded_keys, excluded_graphs = fpmax_exclusions(
             structures, fold, roles_dir, team_dir, benchmark_keys_path, workers
@@ -981,6 +994,7 @@ class PredictedStructureDataset(Dataset):
         self.stats = {
             "fold": fold,
             "static_mix": static_mix,
+            "inpaint": inpaint,
             "molecules": len(self.rows),
             "excluded_keys": len(excluded_keys),
             "excluded_graphs": len(excluded_graphs),
@@ -1007,6 +1021,8 @@ class PredictedStructureDataset(Dataset):
         batch = graph_tensors(
             self.graphs, structures, *graph_arrays(self.graphs, structures), self.bits
         )
+        if self.inpaint:
+            batch["scaffold"] = torch.from_numpy(scaffold_atoms(batch["bonds"].numpy()))
         batch["probabilities"] = torch.from_numpy(
             np.stack(
                 [

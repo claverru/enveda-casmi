@@ -75,6 +75,10 @@ class TrainDigressFpMax(CLISettings):
         le=1.0,
         description="Optional logit blend weight on static_logits vs oof_refiner_logits",
     )
+    inpaint: bool = Field(
+        default=False,
+        description="Enable Murcko-scaffold inpainting and bond refinement during training",
+    )
     steps: int = Field(default=20_000, gt=0, description="Cooldown training steps")
     learning_rate: float = Field(default=2e-4, gt=0, description="Peak learning rate")
     workers: int = Field(default=8, le=16, description="DataLoader workers")
@@ -153,6 +157,7 @@ class TrainDigressFpMax(CLISettings):
             self.benchmark_keys,
             config.fingerprint.bits,
             static_mix=self.static_mix,
+            inpaint=self.inpaint,
             workers=self.hash_workers,
         )
         module.cooldown = (self.steps, self.learning_rate)
