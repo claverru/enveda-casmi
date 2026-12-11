@@ -711,11 +711,20 @@ def graph_tensors(
 
 
 class StructureDataset(Dataset):
-    def __init__(self, directory: Path, bits: int):
+    def __init__(
+        self,
+        directory: Path,
+        bits: int,
+        inpaint: bool = False,
+        sample_rows: Path | None = None,
+    ):
         manifest = json.loads((directory / MANIFEST).read_text())
         compact = manifest.get("format") == COMPACT
         self.graphs = (CompactGraphs if compact else OnBitGraphs)(directory, bits)
-        rows = directory / SAMPLE_ROWS
+        self.inpaint = inpaint
+        if sample_rows is not None and not sample_rows.exists():
+            raise FileNotFoundError(sample_rows)
+        rows = sample_rows or (directory / SAMPLE_ROWS)
         self.rows = np.load(rows) if rows.exists() else np.arange(len(self.graphs))
 
     def __len__(self) -> int:
@@ -731,7 +740,10 @@ class StructureDataset(Dataset):
         return np.ones(len(self))
 
     def collate(self, items: list[int]) -> dict:
-        return self.graphs.tensors(self.rows[np.array(items)].astype(np.int64))
+        batch = self.graphs.tensors(self.rows[np.array(items)].astype(np.int64))
+        if self.inpaint:
+            batch["scaffold"] = torch.from_numpy(scaffold_atoms(batch["bonds"].numpy()))
+        return batch
 
 
 def sigmoid(logits: np.ndarray) -> np.ndarray:

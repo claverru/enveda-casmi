@@ -1,8 +1,10 @@
+import hashlib
 import itertools
 import json
 import math
 import statistics
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psutil
@@ -17,7 +19,7 @@ import enveda_casmi
 from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import ExperimentConfig
 from enveda_casmi.crossencoder.queries import CHECKPOINT, CONFIG
-from enveda_casmi.data.dataset import StructureDataset
+from enveda_casmi.data.dataset import StructureDataset, load_bond_marginals
 from enveda_casmi.modeling.bits import TOP_BITS
 from enveda_casmi.modular.joint import strip_removed_config
 from enveda_casmi.training.pretraining import DECODER_PREFIXES, DecoderPretraining
@@ -159,20 +161,49 @@ class Smoke(Callback):
 
 class PretrainDecoderInpaint(CLISettings):
     model_config = describe(
-        "Adapt the fold-0 joint's graph decoder to 128 condition bits and encoder-like bit noise: "
-        "one pass over a natural-product cache at a constant rate after warmup. Starts from the joint's "
-        "decoder, or from --decoder"
+        "Adapt a fold joint's graph decoder to 128 condition bits and encoder-like bit noise: "
+        "one pass over a natural-product cache at a constant rate after warmup. Starts from the fold's "
+        "joint decoder, or from --decoder"
     )
-    run_id: str = Field(description="Run name under the output root")
-    joint: Path = Field(
-        default=Path("outputs/kaggle/joint-definitive-fold0/dataset"),
-        description="Joint folder whose config and decoder weights start the run",
+    fold: int = Field(
+        default=0,
+        ge=0,
+        le=4,
+        description="Hold-out fold whose joint starts the pass",
+    )
+    output: Path | None = Field(
+        default=None,
+        description="Run output directory",
+    )
+    run_id: str | None = Field(
+        default=None,
+        description="Run name under output_root when --output is omitted",
+    )
+    joint: Path | None = Field(
+        default=None,
+        description="Joint folder whose config and decoder weights start the run (defaults to joint-definitive-fold{fold}/dataset)",
     )
     cache: Path = Field(
         description="Compact structure cache of the natural-product pass"
     )
+    sample_rows: Path | None = Field(
+        default=None,
+        description="Optional filtered sample_rows.npy excluding all folds",
+    )
+    inpaint: bool = Field(
+        default=False,
+        description="Enable Murcko-scaffold inpainting and bond refinement",
+    )
+    data_root: Path = Field(
+        default=Path("data"),
+        description="Repository data root",
+    )
     decoder: Path | None = Field(
         default=None, description="decoder.pt loaded over the joint's decoder"
+    )
+    seed: int | None = Field(
+        default=None,
+        description="Random seed (defaults to config.seed + fold)",
     )
     learning_rate: float = Field(default=2e-4, gt=0, description="Learning rate")
     warmup_steps: int = Field(
@@ -187,7 +218,16 @@ class PretrainDecoderInpaint(CLISettings):
     resume: bool = Field(default=False, description="Continue from the last checkpoint")
 
     def cli_cmd(self) -> None:
-        raw = strip_removed_config(yaml.safe_load((self.joint / CONFIG).read_text()))
+        if TOP_BITS != 128:
+            raise ValueError(f"expected TOP_BITS=128, got {TOP_BITS}")
+        joint_dir = self.joint or Path(
+            f"outputs/kaggle/joint-definitive-fold{self.fold}/dataset"
+        )
+        raw = strip_removed_config(yaml.safe_load((joint_dir / CONFIG).read_text()))
+        cfg_fold = raw.get("validation", {}).get("fold")
+        if cfg_fold not in (None, self.fold):
+            raise ValueError(f"{joint_dir} config fold {cfg_fold} != {self.fold}")
+        raw["paths"]["data_root"] = str(self.data_root)
         raw["trainer"]["num_workers"] = self.workers
         raw["pretraining"] |= {
             "epochs": 1,
@@ -196,7 +236,12 @@ class PretrainDecoderInpaint(CLISettings):
             "pass_decay": 1.0,
         }
         config = ExperimentConfig.model_validate(raw)
-        run_dir = config.paths.output_root / self.run_id
+        if self.output is not None:
+            run_dir = self.output
+        elif self.run_id is not None:
+            run_dir = config.paths.output_root / self.run_id
+        else:
+            raise ValueError("either --output or --run-id must be set")
         last = run_dir / "checkpoints" / "last.ckpt"
         if self.resume:
             keep_metrics(run_dir)
@@ -206,25 +251,42 @@ class PretrainDecoderInpaint(CLISettings):
                 yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
             )
             (run_dir / "options.json").write_text(self.model_dump_json(indent=1) + "\n")
-        seed = config.seed
+        seed = (config.seed + self.fold) if self.seed is None else self.seed
         if self.resume:
             seed += resumed_step(last) + 1
         L.seed_everything(seed, workers=True)
         module = DecoderPretraining(config.model_dump(mode="json"))
-        marginals = module.model.diffusion.marginals.clone()
-        loaded = load_exact(module, joint_state(self.joint / CHECKPOINT), KEPT_PREFIXES)
-        if not torch.allclose(marginals, module.model.diffusion.marginals, atol=1e-6):
+        marginals_manifest = config.pretraining_dir / "manifest.json"
+        marginals = (
+            load_bond_marginals(config.pretraining_dir)
+            if marginals_manifest.exists()
+            else None
+        )
+        loaded = load_exact(module, joint_state(joint_dir / CHECKPOINT), KEPT_PREFIXES)
+        if marginals is not None and not torch.allclose(
+            marginals, module.model.diffusion.marginals, atol=1e-6
+        ):
             raise ValueError("the joint's bond marginals differ from the pool's")
+        if (
+            not torch.isfinite(module.model.diffusion.marginals).all()
+            or float(module.model.diffusion.marginals.sum()) <= 0
+        ):
+            raise ValueError("invalid diffusion bond marginals")
         print(
             f"code {enveda_casmi.__file__} top bits {TOP_BITS}: "
-            f"{loaded} decoder and diffusion tensors loaded from {self.joint}",
+            f"{loaded} decoder and diffusion tensors loaded from {joint_dir}",
             flush=True,
         )
         if self.decoder is not None:
             state = torch.load(self.decoder, map_location="cpu", weights_only=True)
             print(f"{load_exact(module, state, DECODER_PREFIXES)} from {self.decoder}")
         limits = {}
-        module.dataset = StructureDataset(self.cache, config.fingerprint.bits)
+        module.dataset = StructureDataset(
+            self.cache,
+            config.fingerprint.bits,
+            inpaint=self.inpaint,
+            sample_rows=self.sample_rows,
+        )
         print(f"{len(module.dataset)} sample rows", flush=True)
         callbacks = [
             ModelCheckpoint(
@@ -247,7 +309,27 @@ class PretrainDecoderInpaint(CLISettings):
         )
         trainer.fit(module, ckpt_path=last if self.resume else None)
         if self.smoke_steps is None:
-            torch.save(module.decoder_state(), run_dir / WEIGHTS)
+            weights_path = run_dir / WEIGHTS
+            torch.save(module.decoder_state(), weights_path)
+            sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+            manifest = {
+                "fold": self.fold,
+                "joint": str(joint_dir),
+                "cache": str(self.cache),
+                "sample_rows": None
+                if self.sample_rows is None
+                else str(self.sample_rows),
+                "inpaint": self.inpaint,
+                "seed": seed,
+                "top_bits": TOP_BITS,
+                "sample_row_count": len(module.dataset),
+                "decoder_sha256": sha256,
+                "finished": datetime.now(UTC).isoformat(),
+            }
+            (run_dir / "manifest.json").write_text(
+                json.dumps(manifest, indent=2) + "\n"
+            )
+            print(f"saved {weights_path} sha256={sha256}", flush=True)
 
 
 if __name__ == "__main__":
