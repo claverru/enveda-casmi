@@ -237,9 +237,11 @@ def _build_joint_groups(
     ss_by_mid: dict[str, list[dict]],
     e180_only: set[str],
     max_ss_per_group: int = 8,
-    min_sf_delta_for_crv2: float = 0.08,
-    min_db_rivals: int = 1,
+    min_sf_delta_for_crv2: float = 0.0,
+    min_db_rivals: int = 2,
     graft_sf_min: float = 0.20,
+    min_sf_raw: float = 0.50,
+    min_d_bern: float = -12.0,
 ) -> tuple[list[dict], float]:
     t0 = time.perf_counter()
     joint_groups: list[dict] = []
@@ -248,10 +250,38 @@ def _build_joint_groups(
             c
             for c in ss_by_mid.get(mid, [])
             if float(c.get("sf_delta", -999.0))
-            >= (max(min_sf_delta_for_crv2, graft_sf_min) if c.get("op") == "rgroup_graft" else min_sf_delta_for_crv2)
+            >= (
+                max(min_sf_delta_for_crv2, graft_sf_min)
+                if c.get("op") == "rgroup_graft"
+                else min_sf_delta_for_crv2
+            )
+            and float(c.get("sf_raw", -999.0)) >= min_sf_raw
+            and float(c.get("d_bern_max", 0.0)) >= min_d_bern
         ]
         if not passing:
             continue
+        passing.sort(
+            key=lambda c: (
+                1 if c.get("op") == "rgroup_graft" else 0,
+                -float(c.get("sf_delta", -999.0)),
+            )
+        )
+        cand_mfs: set[str] = set()
+        cand_parsed: list[tuple[dict, str, str, str, object]] = []
+        for cand in passing:
+            csmi = cand["smiles"]
+            mk, rk = metric_and_ik14(csmi)
+            if not rk or (mk and mk in e180_only) or rk in e180_only:
+                continue
+            mol = Chem.MolFromSmiles(csmi)
+            if mol is None:
+                continue
+            mf_str = rdMolDescriptors.CalcMolFormula(mol)
+            cand_mfs.add(mf_str)
+            cand_parsed.append((cand, mk, rk, mf_str, mol))
+        if not cand_parsed:
+            continue
+
         smis = base_lists.get(mid, [])
         existing_keys: set[str] = set()
         existing_raw: set[str] = set()
@@ -265,31 +295,23 @@ def _build_joint_groups(
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 continue
+            mf_str = rdMolDescriptors.CalcMolFormula(mol)
+            if mf_str not in cand_mfs:
+                continue
             cl = cleavage_of(smi)
             if cl is None:
                 continue
-            mf_str = rdMolDescriptors.CalcMolFormula(mol)
             sig = heavy_signature(cl.graph)
             db_by_f_sig.setdefault((mf_str, sig), []).append((pos, smi, cl))
 
         novel_by_f_sig: dict[tuple[str, tuple], list[tuple[dict, object]]] = {}
         seen_novel: set[str] = set()
-        for cand in passing:
-            csmi = cand["smiles"]
-            mk, rk = metric_and_ik14(csmi)
-            if not rk:
-                continue
+        for cand, mk, rk, mf_str, _ in cand_parsed:
             if (mk and mk in existing_keys) or rk in existing_raw or rk in seen_novel:
                 continue
-            if (mk and mk in e180_only) or rk in e180_only:
-                continue
-            mol = Chem.MolFromSmiles(csmi)
-            if mol is None:
-                continue
-            cl = cleavage_of(csmi)
+            cl = cleavage_of(cand["smiles"])
             if cl is None:
                 continue
-            mf_str = rdMolDescriptors.CalcMolFormula(mol)
             sig = heavy_signature(cl.graph)
             if len(db_by_f_sig.get((mf_str, sig), ())) < min_db_rivals:
                 continue
@@ -380,9 +402,12 @@ class Stage1BenchCLI(CLISettings):
     top_k_out: int = Field(default=5, ge=1, le=20)
     per_delta_cos: int = Field(default=2, ge=1, le=8)
     per_delta_bern: int = Field(default=2, ge=1, le=8)
-    crv2_sf_prefilter: float = Field(default=0.12)
+    crv2_sf_prefilter: float = Field(default=0.0)
+    min_sf_raw: float = Field(default=0.50)
+    min_d_bern: float = Field(default=-12.0)
+    min_db_rivals: int = Field(default=2)
     use_missing_token: bool = Field(default=True)
-    report_tag: str = Field(default="v5_final")
+    report_tag: str = Field(default="v7_3m")
 
     def cli_cmd(self) -> None:
         t_all = time.perf_counter()
@@ -586,6 +611,9 @@ class Stage1BenchCLI(CLISettings):
             min_sf1_delta=self.crv2_sf_prefilter,
             workers=self.workers,
             use_missing_token=self.use_missing_token,
+            min_sf1_raw=self.min_sf_raw,
+            min_d_bern=self.min_d_bern,
+            graft_sf1_min=self.graft_sf_min,
         )
 
         s98_meta = pl.read_parquet(self.bench_main_dir / "metadata.parquet").filter(
@@ -715,6 +743,7 @@ class Stage1BenchCLI(CLISettings):
                     "pred_fp": p_vec,
                     "queries": q_s98.get(mid, []),
                     "same_seeds": same_seeds,
+                    "base_bern_smis": sub_smis[:6],
                     "alt_same_seeds": alt_same_seeds_s98,
                     "delta_seeds": delta_seeds,
                     "alt_delta_seeds": alt_delta_seeds_s98,
@@ -750,14 +779,18 @@ class Stage1BenchCLI(CLISettings):
             use_missing_token=self.use_missing_token,
             rg_index=rg_unmasked,
         )
+        s98_open_specs = [ms for ms in s98_specs if lib_max_s98.get(ms["mid"], 0.0) < 0.90]
         s98_sf5_n, s98_sf5_cpu_s, s98_sf5_gpu_s = rescore_finalists_multifold(
-            s98_specs,
+            s98_open_specs,
             s98_ss,
             sf_pred,
             model_indices=[0, 1, 2, 3, 4],
             min_sf1_delta=self.crv2_sf_prefilter,
             workers=self.workers,
             use_missing_token=self.use_missing_token,
+            min_sf1_raw=self.min_sf_raw,
+            min_d_bern=self.min_d_bern,
+            graft_sf1_min=self.graft_sf_min,
         )
 
         del sf_pred
@@ -772,7 +805,10 @@ class Stage1BenchCLI(CLISettings):
             b133_ss,
             e180_only,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
+            min_db_rivals=self.min_db_rivals,
             graft_sf_min=self.graft_sf_min,
+            min_sf_raw=self.min_sf_raw,
+            min_d_bern=self.min_d_bern,
         )
         b133_cr_specs = _load_crv2_spectra(b133_spec_paths, {x["source"] for x in b133_items})
         b133_scores_f0, b133_cr_f0_s, b133_cr_inf_s = _score_groups_crv2(
@@ -787,20 +823,27 @@ class Stage1BenchCLI(CLISettings):
             b133_ss_tz5,
             e180_only,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
+            min_db_rivals=self.min_db_rivals,
             graft_sf_min=self.graft_sf_min,
+            min_sf_raw=self.min_sf_raw,
+            min_d_bern=self.min_d_bern,
         )
         b133_scores_tz5, _, _ = _score_groups_crv2(
             b133_tz5_groups, b133_cr_specs, self.crv2_dir, (0, 1, 2, 3, 4), device
         )
 
+        s98_open_mids = [m for m in s98_mids if lib_max_s98.get(m, 0.0) < 0.90]
         s98_groups, s98_grp_s = _build_joint_groups(
-            s98_mids,
+            s98_open_mids,
             s98_source_map,
             s98_sub_lists,
             s98_ss,
             e180_only,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
+            min_db_rivals=self.min_db_rivals,
             graft_sf_min=self.graft_sf_min,
+            min_sf_raw=self.min_sf_raw,
+            min_d_bern=self.min_d_bern,
         )
         s98_cr_specs = _load_crv2_spectra((self.bench_main_dir / "test.parquet",), s98_mid_set)
         s98_scores_5f, s98_cr_5f_s, s98_cr_inf_s = _score_groups_crv2(
@@ -967,8 +1010,8 @@ class Stage1BenchCLI(CLISettings):
             return pool[0]
 
         sweep_rows = []
-        for sf_min in (0.10, 0.12, 0.15, 0.20, 0.25):
-            for tau in (0.40, 0.50, 0.65, 0.75):
+        for sf_min in (0.0, 0.02, 0.06, 0.12, 0.20):
+            for tau in (0.15, 0.25, 0.40, 0.65):
                 b133_added = 0
                 b133_added_pf0 = 0
                 b133_added_by_bucket: dict[str, int] = {}

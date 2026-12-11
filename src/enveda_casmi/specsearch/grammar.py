@@ -2,7 +2,7 @@ from collections import Counter
 from contextlib import suppress
 
 from rdkit import Chem, RDLogger
-from rdkit.Chem import AllChem, rdMolDescriptors
+from rdkit.Chem import rdMolDescriptors
 
 from enveda_casmi.chemistry import canonical_tautomer, molecule_key
 from enveda_casmi.inference.plausibility import implausible
@@ -18,17 +18,6 @@ PEROXIDE_ALLENE_KETENE = tuple(
         "[#6]=[#6]=[#16]",
         "[#6]=[#6]=[#7]",
         "[#7]=[#7]=[#7]",
-    )
-)
-
-LACTAM_ISO_RXNS = tuple(
-    AllChem.ReactionFromSmarts(s)
-    for s in (
-        "[c:1]1[c:2][CH2:3][NX3H0:4][C:5](=[O:6])1>>[c:1]1[c:2][cH:3][n:4][c:5]([OH:6])1",
-        "[c:1]1[c:2][CH2:3][NX3H0:4][C:5](=[O:6])1>>[c:1]1[c:2][c:5]([OH:6])[n:4][cH:3]1",
-        "[c:1]1[c:2][CH2:3][NH1:4][C:5](=[O:6])1>>[c:1]1[c:2][cH:3][nH:4][c:5]([OH:6])1",
-        "[c:1]1[c:2][CH2:3][NH1:4][C:5](=[O:6])1>>[c:1]1[c:2][c:5]([OH:6])[nH:4][cH:3]1",
-        "[c:1]1[c:2][CH2:3][N:4][C:5](=[O:6])1>>[c:1]1[c:2][C:5](=[O:6])[N:4][CH2:3]1",
     )
 )
 
@@ -235,12 +224,6 @@ def op_bond_order_shifts(
             results[out[0]] = (subop, out[1])
             return len(results) >= max_edits
         return False
-
-    for rxn in LACTAM_ISO_RXNS:
-        for prod in rxn.RunReactants((arom_mol,)):
-            em = Chem.RWMol(prod[0])
-            if add_res(em, "bo_lactam_iso"):
-                return pack()
 
     for u, v in double_bonds:
         for a, b in ((u, v), (v, u)):

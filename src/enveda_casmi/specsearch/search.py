@@ -3,7 +3,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
 import numpy as np
-from rdkit import RDLogger
+from rdkit import Chem, RDLogger
 from scipy import sparse
 
 from enveda_casmi.specflux import inference as _sf_inf
@@ -286,6 +286,13 @@ def _expand_d1_one(task: dict) -> dict:
     pnorm = float(np.linalg.norm(pred_fp)) + 1e-8
     lo = bernoulli_log_odds(pred_fp)
     seed_set = {s for s, _ in same_seeds} | set(alt_same_seeds)
+    base_bern_smis = task.get("base_bern_smis") or [s for s, _ in same_seeds[:6]]
+    base_fp_bern = -1e9
+    for bs in base_bern_smis[:6]:
+        bm = Chem.MolFromSmiles(bs)
+        if bm is not None:
+            _, b_bern = score_mol_fp(bm, pred_fp, pnorm, lo)
+            base_fp_bern = max(base_fp_bern, b_bern)
 
     cands: dict[str, dict] = {}
     bo_map: dict[str, tuple[int, float]] = {}
@@ -330,11 +337,7 @@ def _expand_d1_one(task: dict) -> dict:
         ):
             val = score_and_record(es, pm, src, "bond_order", sub, smi)
             if val is not None:
-                pri = (
-                    2
-                    if sub == "bo_lactam_iso"
-                    else (1 if sub in ("bo_allyl", "bo_vinylogous") else 0)
-                )
+                pri = 1 if sub in ("bo_allyl", "bo_vinylogous") else 0
                 prev = bo_map.get(es)
                 if prev is None or (pri, val) > prev:
                     bo_map[es] = (pri, val)
@@ -433,6 +436,7 @@ def _expand_d1_one(task: dict) -> dict:
                 "n_seeds": len(meta["parents"]),
                 "fp_cos": meta["fp_cos"],
                 "fp_bern": meta["fp_bern"],
+                "d_bern_max": float(meta["fp_bern"] - base_fp_bern) if base_fp_bern > -1e8 else 0.0,
                 "depth": 1,
             }
         )
@@ -693,6 +697,7 @@ def run_specsearch_batch(
             "pf0": ms.get("pf0"),
             "pred_fp": ms["pred_fp"],
             "same_seeds": ms["same_seeds"],
+            "base_bern_smis": ms.get("base_bern_smis"),
             "alt_same_seeds": ms.get("alt_same_seeds", []),
             "delta_seeds": ms["delta_seeds"],
             "alt_delta_seeds": ms.get("alt_delta_seeds", []),
@@ -768,7 +773,13 @@ def run_specsearch_batch(
             rec["sf_raw"] = float(c_raw[idx])
             rec["sf_delta"] = float(c_raw[idx] - ref_base)
             scored_items.append(rec)
-        scored_items.sort(key=lambda r: (-r["sf_raw"], -r["n_seeds"]))
+        scored_items.sort(
+            key=lambda r: (
+                0 if float(r.get("d_bern_max", 0.0)) >= -14.0 else 1,
+                -r["sf_raw"],
+                -r["n_seeds"],
+            )
+        )
         classic_top = [r for r in scored_items if r["op"] != "rgroup_graft"][:top_k_out]
         graft_top = [r for r in scored_items if r["op"] == "rgroup_graft"][: min(3, top_k_out)]
         merged = classic_top + graft_top
@@ -797,13 +808,26 @@ def rescore_finalists_multifold(
     workers: int = 4,
     sf_batch_size: int = 128,
     use_missing_token: bool = True,
+    min_sf1_raw: float = -1e9,
+    min_d_bern: float = -1e9,
+    graft_sf1_min: float = -1e9,
 ) -> tuple[int, float, float]:
     mol_cands: list[tuple[str, list[str], list[dict]]] = []
     meta_map: dict[str, tuple[int, int, list[dict]]] = {}
     for ms in mol_specs:
         mid = ms["mid"]
         cands = final_by_mid.get(mid, [])
-        if not cands or max(c["sf_delta"] for c in cands) < min_sf1_delta:
+        if not cands:
+            continue
+        qual = [
+            c
+            for c in cands
+            if float(c["sf_delta"])
+            >= (max(min_sf1_delta, graft_sf1_min) if c["op"] == "rgroup_graft" else min_sf1_delta)
+            and float(c["sf_raw"]) >= min_sf1_raw
+            and float(c.get("d_bern_max", 0.0)) >= min_d_bern
+        ]
+        if not qual:
             continue
         seed_smis = [s for s, _ in ms["same_seeds"][:6]]
         alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:5] if s not in set(seed_smis)]
