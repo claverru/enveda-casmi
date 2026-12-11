@@ -28,11 +28,7 @@ from enveda_casmi.specflux.data import (
 from enveda_casmi.specflux.inference import SpecFluxPredictor
 from enveda_casmi.specflux.losses import stage1_loss, stage2_loss
 from enveda_casmi.specflux.model import SpecFluxConfig, SpecFluxModel
-from enveda_casmi.specflux.scoring import (
-    fit_energy_depth_classifier,
-    resolve_batch_energies,
-    score_candidate_bundle,
-)
+from enveda_casmi.specflux.scoring import resolve_batch_energies, score_candidate_bundle
 from enveda_casmi.training.runs import configure_process
 
 
@@ -62,7 +58,6 @@ def _profile_stage1_bucket(
     model: SpecFluxModel,
     opt: torch.optim.Optimizer,
     batch_cpu: dict,
-    energy_clf,
     width: int,
     grad_checkpointing: bool,
     device: torch.device,
@@ -111,14 +106,7 @@ def _profile_stage1_bucket(
         ce_vals, ce_weights = resolve_batch_energies(
             batch["ce_vals"],
             batch["ce_mask"],
-            batch["instrument_id"],
             batch["activation_id"],
-            batch["obs_mz"],
-            batch["obs_prob"],
-            batch["obs_mask"],
-            batch["precursor_mz"],
-            batch["prec_surv"],
-            energy_clf=energy_clf,
             has_missing_ce=batch.get("has_missing_ce"),
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -194,7 +182,6 @@ def _profile_stage1_bucket(
                 batch["active_frag_idx"],
                 batch["active_nl_idx"],
                 batch["active_mask"],
-                batch["ab_valid_mask"],
             )
             c_params = model.channel_c(
                 g_cf,
@@ -242,7 +229,6 @@ def _profile_stage2_bucket(
     model: SpecFluxModel,
     opt: torch.optim.Optimizer,
     stage2_cpu: dict,
-    energy_clf,
     device: torch.device,
 ) -> dict:
     model.train()
@@ -277,14 +263,7 @@ def _profile_stage2_bucket(
             resolved_ce, resolved_w = resolve_batch_energies(
                 ce_vals_b,
                 ce_mask_b,
-                gb["instrument_id"],
                 gb["activation_id"],
-                obs_mz_b,
-                obs_prob_b,
-                obs_mask_b,
-                precursor_mz_b,
-                prec_surv_b,
-                energy_clf=energy_clf,
                 has_missing_ce=batch.get("has_missing_ce"),
             )
             preds = model(gb, resolved_ce, resolved_w, freeze_channel_c=False)
@@ -315,10 +294,10 @@ def _profile_stage2_bucket(
             truth_gb = {
                 "bin_mz": gb["bin_mz"][truth_mask],
                 "bin_valid": gb["bin_valid"][truth_mask],
-                "c_valid_mask": gb["c_valid_mask"][truth_mask],
                 "obs_mz": batch["obs_mz"],
                 "obs_prob": batch["obs_prob"],
                 "obs_mask": batch["obs_mask"],
+                "precursor_mz": batch["precursor_mz"],
                 "tau_m": batch["tau_m"],
                 "spec_mask": batch["spec_mask"],
                 "prec_surv": batch["prec_surv"],
@@ -349,7 +328,6 @@ def _profile_stage2_bucket(
 
 def _profile_inference(
     model: SpecFluxModel,
-    energy_clf,
     vocab_c: ChannelCVocab,
     bundles: list[dict],
     store,
@@ -360,12 +338,8 @@ def _profile_inference(
     mol_bundles = (small_large + mid)[:512]
     smis = [b["smiles"] for b in mol_bundles]
 
-    pred_fp16 = SpecFluxPredictor(
-        [model], [energy_clf], [vocab_c], device=device, use_fp16=True
-    )
-    pred_fp32 = SpecFluxPredictor(
-        [model], [energy_clf], [vocab_c], device=device, use_fp16=False
-    )
+    pred_fp16 = SpecFluxPredictor([model], [vocab_c], device=device, use_fp16=True)
+    pred_fp32 = SpecFluxPredictor([model], [vocab_c], device=device, use_fp16=False)
 
     orig_fused = modeling_graph.fused_edge_attn
     fused_calls = [0]
@@ -500,10 +474,6 @@ class ProfileSpecFluxGPUCLI(CLISettings):
             outputs_root=self.outputs_root,
             banned=banned,
         )
-        energy_clf = fit_energy_depth_classifier(
-            store, max_samples=2000, epochs=5, seed=42
-        ).to(device)
-
         cfg = SpecFluxConfig(
             graph_weights=self.graph_weights,
             vocab_c_size=max(1, vocab_c.total_vocab),
@@ -521,7 +491,7 @@ class ProfileSpecFluxGPUCLI(CLISettings):
                 for b in picked
             ]
             b_cpu = collate_stage1(items)
-            res = _profile_stage1_bucket(model, opt, b_cpu, energy_clf, w, True, device)
+            res = _profile_stage1_bucket(model, opt, b_cpu, w, True, device)
             print(f"S1 N={w} ckpt=True : {res}")
 
         if not self.skip_no_ckpt:
@@ -537,9 +507,7 @@ class ProfileSpecFluxGPUCLI(CLISettings):
                 ]
                 b_cpu = collate_stage1(items)
                 try:
-                    res = _profile_stage1_bucket(
-                        model, opt, b_cpu, energy_clf, w, False, device
-                    )
+                    res = _profile_stage1_bucket(model, opt, b_cpu, w, False, device)
                     print(f"S1 N={w} ckpt=False: {res}")
                 except torch.OutOfMemoryError:
                     torch.cuda.empty_cache()
@@ -578,7 +546,7 @@ class ProfileSpecFluxGPUCLI(CLISettings):
                     }
                 )
             s2_cpu = collate_stage2(s2_items)
-            res = _profile_stage2_bucket(model, opt, s2_cpu, energy_clf, device)
+            res = _profile_stage2_bucket(model, opt, s2_cpu, device)
             print(f"S2 N={w}: {res}")
 
         if not self.skip_dataloader:
@@ -615,7 +583,7 @@ class ProfileSpecFluxGPUCLI(CLISettings):
                 )
 
         print("\n=== Inference GPU Profile ===")
-        _profile_inference(model, energy_clf, vocab_c, store.bundles, store, device)
+        _profile_inference(model, vocab_c, store.bundles, store, device)
 
 
 if __name__ == "__main__":

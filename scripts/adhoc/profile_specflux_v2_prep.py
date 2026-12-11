@@ -51,7 +51,6 @@ from enveda_casmi.specflux.model import (
     SpecFluxModel,
 )
 from enveda_casmi.specflux.scoring import (
-    fit_energy_depth_classifier,
     resolve_batch_energies,
     score_spectrum_pair,
 )
@@ -439,7 +438,6 @@ def _check_p0_p1_regressions(
                     mode="json"
                 ),
                 "state_dict": m_curve_test.state_dict(),
-                "energy_clf": None,
                 "vocab_c": {
                     "frag_formulas": torch.from_numpy(vocab_c.frag_formulas),
                     "nl_formulas": torch.from_numpy(vocab_c.nl_formulas),
@@ -461,7 +459,6 @@ def _check_p0_p1_regressions(
                     mode="json"
                 ),
                 "state_dict": m_curve_test.state_dict(),
-                "energy_clf": None,
                 "vocab_c": None,
             },
             bad_ckpt,
@@ -538,14 +535,8 @@ def _check_p0_p1_regressions(
         torch.full((1, 1, 1), -1.0),
         torch.ones((1, 1, 1), dtype=torch.bool),
         torch.tensor([1]),
-        torch.tensor([1]),
-        torch.tensor([[[100.0]]]),
-        torch.tensor([[[1.0]]]),
-        torch.tensor([[[True]]]),
-        torch.tensor([300.0]),
-        torch.tensor([[0.1]]),
     )
-    assert torch.allclose(ce_res[0, 0, :5], torch.tensor(MISSING_CE_GRID_EAD))
+    assert torch.allclose(ce_res[0, 0, :3], torch.tensor(MISSING_CE_GRID_EAD))
 
     m_16 = SpecFluxLightningModule(
         SpecFluxTrainSettings(stage=1, precision="16-mixed"), pretrained=False
@@ -563,10 +554,6 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
     assert not (
         {b["mk14"] for b in train_store.bundles}
         & {b["mk14"] for b in val_store.bundles}
-    )
-
-    energy_clf = fit_energy_depth_classifier(
-        train_store, max_samples=2000, epochs=5, seed=42
     )
 
     ref_enc = load_graph_encoder(graph_weights, device="cpu").eval()
@@ -651,7 +638,6 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
     s1_mod = SpecFluxLightningModule(
         SpecFluxTrainSettings(model=cfg, stage=1, precision="32-true"),
         pretrained=True,
-        energy_clf=energy_clf,
     ).train()
 
     def _check_grads(
@@ -661,7 +647,9 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         for n, p in mod.named_parameters():
             if not p.requires_grad:
                 continue
-            if freeze_c and n.startswith("model.channel_c."):
+            if freeze_c and n.startswith(
+                ("model.channel_c.", "model.energy_enc.c_weights.")
+            ):
                 assert p.grad is None, f"Frozen Channel C grad not None on {n}"
                 continue
             assert p.grad is not None and torch.isfinite(p.grad).all(), (
@@ -707,7 +695,6 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
     rand_mod = SpecFluxLightningModule(
         SpecFluxTrainSettings(model=cfg, stage=1, precision="32-true"),
         pretrained=False,
-        energy_clf=energy_clf,
     ).train()
     rand_mod.zero_grad(set_to_none=True)
     loss_rand, _ = rand_mod.stage1_step(b8, freeze_c=False)
@@ -740,7 +727,6 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
     s2_mod = SpecFluxLightningModule(
         SpecFluxTrainSettings(model=cfg, stage=2, precision="32-true"),
         pretrained=False,
-        energy_clf=energy_clf,
     ).train()
     s2_mod.model.load_state_dict(s1_mod.model.state_dict(), strict=True)
     s2_mod.zero_grad(set_to_none=True)
@@ -759,14 +745,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
         ce_f, cw_f = resolve_batch_energies(
             b_full["ce_vals"],
             b_full["ce_mask"],
-            b_full["instrument_id"],
             b_full["activation_id"],
-            b_full["obs_mz"],
-            b_full["obs_prob"],
-            b_full["obs_mask"],
-            b_full["precursor_mz"],
-            b_full["prec_surv"],
-            energy_clf=energy_clf,
             has_missing_ce=b_full["has_missing_ce"],
         )
         out_b4 = s1_mod.model(b_full, ce_f, cw_f, freeze_channel_c=False)
@@ -778,14 +757,7 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
                 ce_s, cw_s = resolve_batch_energies(
                     sub_b["ce_vals"],
                     sub_b["ce_mask"],
-                    sub_b["instrument_id"],
                     sub_b["activation_id"],
-                    sub_b["obs_mz"],
-                    sub_b["obs_prob"],
-                    sub_b["obs_mask"],
-                    sub_b["precursor_mz"],
-                    sub_b["prec_surv"],
-                    energy_clf=energy_clf,
                     has_missing_ce=sub_b["has_missing_ce"],
                 )
                 out_s = s1_mod.model(sub_b, ce_s, cw_s, freeze_channel_c=False)
@@ -819,7 +791,6 @@ def _run_e2e_cpu_checks(store, vocab_c, data_root: Path, graph_weights: Path) ->
                     mode="json"
                 ),
                 "state_dict": s2_mod.model.state_dict(),
-                "energy_clf": energy_clf.state_dict(),
                 "vocab_c": {
                     "frag_formulas": torch.from_numpy(vocab_c.frag_formulas),
                     "nl_formulas": torch.from_numpy(vocab_c.nl_formulas),

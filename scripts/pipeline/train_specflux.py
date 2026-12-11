@@ -33,8 +33,7 @@ from enveda_casmi.specflux.data import (
     split_val_bundles,
 )
 from enveda_casmi.specflux.inference import SpecFluxPredictor, _decode_vocab
-from enveda_casmi.specflux.model import EnergyDepthClassifier, SpecFluxConfig
-from enveda_casmi.specflux.scoring import fit_energy_depth_classifier
+from enveda_casmi.specflux.model import SpecFluxConfig
 from enveda_casmi.specflux.trainer import (
     SpecFluxLightningModule,
     SpecFluxTrainSettings,
@@ -68,14 +67,6 @@ def _vocab_to_tensors(vocab_c: ChannelCVocab) -> dict[str, torch.Tensor]:
         ),
         "nl_masses": torch.from_numpy(np.asarray(vocab_c.nl_masses, dtype=np.float64)),
     }
-
-
-def _load_energy_clf(path: Path) -> EnergyDepthClassifier | None:
-    if not path.exists():
-        return None
-    clf = EnergyDepthClassifier()
-    clf.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-    return clf
 
 
 def _default_precision() -> str:
@@ -124,7 +115,7 @@ class SpecFluxOODCallback(L.Callback):
             for line in self.history_path.read_text().splitlines():
                 if line.strip():
                     prev = json.loads(line)
-                    val = prev.get("gl_ent_sqrt/ood/strict/glacier_score")
+                    val = prev.get("ood/strict/glacier_score")
                     if val is not None:
                         self.best_strict_ood = max(self.best_strict_ood, float(val))
 
@@ -143,7 +134,6 @@ class SpecFluxOODCallback(L.Callback):
             pl_module.model.eval()
             predictor = SpecFluxPredictor(
                 [pl_module.model],
-                [pl_module.energy_clf],
                 [self.vocab_c],
                 device=pl_module.device,
                 use_fp16=False,
@@ -209,20 +199,13 @@ class SpecFluxOODCallback(L.Callback):
         with self.history_path.open("a") as f:
             f.write(json.dumps(entry) + "\n")
 
+        strict_nat = float(report.get("ood/strict/glacier_score", 0.0))
         strict_gl = float(report.get("gl_ent_sqrt/ood/strict/glacier_score", 0.0))
-        if strict_gl > self.best_strict_ood:
-            self.best_strict_ood = strict_gl
+        if strict_nat > self.best_strict_ood:
+            self.best_strict_ood = strict_nat
             state_cpu = {
                 k: v.detach().cpu() for k, v in pl_module.model.state_dict().items()
             }
-            e_clf = (
-                None
-                if pl_module.energy_clf is None
-                else {
-                    k: v.detach().cpu()
-                    for k, v in pl_module.energy_clf.state_dict().items()
-                }
-            )
             torch.save(
                 {
                     "config": pl_module.model.config.model_dump(mode="json"),
@@ -230,21 +213,20 @@ class SpecFluxOODCallback(L.Callback):
                         mode="json"
                     ),
                     "state_dict": state_cpu,
-                    "energy_clf": e_clf,
                     "vocab_c": _vocab_to_tensors(self.vocab_c),
                 },
                 self.best_ckpt_path,
             )
 
-        b_ood = report.get("blend/gl_ent_sqrt/best_ood")
-        b_strict = report.get("blend/gl_ent_sqrt/best_strict_ood")
-        b_w = report.get("blend/gl_ent_sqrt/best_w")
+        b_ood = report.get("blend/native/best_ood")
+        b_strict = report.get("blend/native/best_strict_ood")
+        b_w = report.get("blend/native/best_w")
         b_str = (
             f" | blend(w={b_w})={b_ood:.4f}/{b_strict:.4f}" if b_ood is not None else ""
         )
         print(
             f"[OOD ep={epoch} step={trainer.global_step} {entry['eval_s']:.1f}s] "
-            f"nat={report['ood/glacier_score']:.4f}/{report['ood/strict/glacier_score']:.4f} | "
+            f"nat={report['ood/glacier_score']:.4f}/{strict_nat:.4f} | "
             f"gl_sqrt={report['gl_ent_sqrt/ood/glacier_score']:.4f}/{strict_gl:.4f} | "
             f"ead={report.get('ead/ead_mrr', 0.0):.4f}/{report.get('ead/strict/ead_mrr', 0.0):.4f}"
             f"{b_str} | top100_cov={report['telemetry/top100_cov']:.3f} "
@@ -258,7 +240,7 @@ class SpecFluxOODCallback(L.Callback):
 
 class Prepare(BaseModel):
     model_config = describe(
-        "Mine fold-k Channel C subformula vocabulary, fit query-only energy-depth classifier, and verify zero-leak fold bundles"
+        "Mine fold-k Channel C subformula vocabulary and verify zero-leak fold bundles"
     )
 
     fold: int = Field(default=0, ge=0, le=4, description="Validation fold")
@@ -296,8 +278,6 @@ class Prepare(BaseModel):
             banned=banned,
         )
         train_store, val_store = split_val_bundles(store)
-        clf = fit_energy_depth_classifier(train_store, seed=self.seed)
-        torch.save(clf.state_dict(), out_dir / "energy_clf.pt")
 
         e180_share = float(
             train_store.weights[
@@ -388,7 +368,6 @@ class TrainStage1(BaseModel):
         run_dir.mkdir(parents=True, exist_ok=True)
 
         vocab_c = load_channel_c_vocab(prep_dir / "vocab_c.npz")
-        energy_clf = _load_energy_clf(prep_dir / "energy_clf.pt")
         store = load_fold_training_bundles(
             self.fold, self.data_root, outputs_root=self.outputs_root
         )
@@ -430,9 +409,7 @@ class TrainStage1(BaseModel):
             freeze_c_steps=max(1, steps_per_epoch // 2),
             precision=precision,
         )
-        module = SpecFluxLightningModule(
-            train_cfg, pretrained=True, energy_clf=energy_clf
-        )
+        module = SpecFluxLightningModule(train_cfg, pretrained=True)
         if self.resume is not None and self.resume.exists():
             saved_ckpt = torch.load(self.resume, map_location="cpu", weights_only=False)
             if saved_ckpt.get("sampler_epoch") is not None:
@@ -519,7 +496,6 @@ class TrainStage1(BaseModel):
                 mode="json"
             ),
             "state_dict": module.model.state_dict(),
-            "energy_clf": None if energy_clf is None else energy_clf.state_dict(),
             "vocab_c": _vocab_to_tensors(vocab_c),
         }
         torch.save(final_payload, run_dir / "final.pt")
@@ -542,9 +518,6 @@ class TrainStage1(BaseModel):
                         mode="json"
                     ),
                     "state_dict": module.model.state_dict(),
-                    "energy_clf": None
-                    if energy_clf is None
-                    else energy_clf.state_dict(),
                     "vocab_c": _vocab_to_tensors(vocab_c),
                 },
                 run_dir / "stage1.pt",
@@ -620,7 +593,7 @@ class TrainStage2(BaseModel):
     )
     prep_dir: Path | None = Field(
         default=None,
-        description="Fallback prep dir if stage1_bundle lacks vocab_c/energy_clf",
+        description="Fallback prep dir if stage1_bundle lacks vocab_c",
     )
     epochs: int = Field(default=1, gt=0, description="Stage-2 epochs")
     batch_size: int = Field(
@@ -654,12 +627,6 @@ class TrainStage2(BaseModel):
         vocab_c = _decode_vocab(payload.get("vocab_c"))
         if vocab_c is None:
             vocab_c = load_channel_c_vocab(prep_dir / "vocab_c.npz")
-
-        if payload.get("energy_clf") is not None:
-            energy_clf = EnergyDepthClassifier()
-            energy_clf.load_state_dict(payload["energy_clf"], strict=True)
-        else:
-            energy_clf = _load_energy_clf(prep_dir / "energy_clf.pt")
 
         store = load_fold_training_bundles(
             self.fold, self.data_root, outputs_root=self.outputs_root
@@ -724,7 +691,7 @@ class TrainStage2(BaseModel):
             else None
         )
         module = SpecFluxLightningModule(
-            train_cfg, pretrained=False, energy_clf=energy_clf, graph_config=g_cfg
+            train_cfg, pretrained=False, graph_config=g_cfg
         )
         module.model.load_state_dict(payload["state_dict"], strict=True)
         if self.resume is not None and self.resume.exists():
@@ -777,7 +744,6 @@ class TrainStage2(BaseModel):
                     mode="json"
                 ),
                 "state_dict": module.model.state_dict(),
-                "energy_clf": None if energy_clf is None else energy_clf.state_dict(),
                 "vocab_c": _vocab_to_tensors(vocab_c),
                 "tau_learn": float(module.current_tau().item()),
             },

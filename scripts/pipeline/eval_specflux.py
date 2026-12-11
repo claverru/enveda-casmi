@@ -27,7 +27,7 @@ from enveda_casmi.specflux.data import find_prepared_dir
 from enveda_casmi.specflux.inference import SpecFluxPredictor
 from enveda_casmi.specflux.scoring import standardize_query_scores
 
-BLEND_WEIGHTS = (0.2, 0.3, 0.4, 0.5, 0.7, 1.0)
+BLEND_WEIGHTS = (0.0, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0)
 
 
 def _truth_precursor_mz(truth_smiles: str, adduct: str) -> float:

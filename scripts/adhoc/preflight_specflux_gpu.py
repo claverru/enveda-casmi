@@ -22,8 +22,7 @@ from enveda_casmi.specflux.data import (
     width_scaled_batch_size,
 )
 from enveda_casmi.specflux.inference import SpecFluxPredictor
-from enveda_casmi.specflux.model import EnergyDepthClassifier, SpecFluxConfig
-from enveda_casmi.specflux.scoring import fit_energy_depth_classifier
+from enveda_casmi.specflux.model import SpecFluxConfig
 from enveda_casmi.specflux.trainer import (
     SpecFluxLightningModule,
     SpecFluxTrainSettings,
@@ -186,6 +185,15 @@ def _worst_width96_batch(store, vocab_c, bs: int) -> dict:
         )
         batch["tau_m"] = torch.nn.functional.pad(batch["tau_m"], (0, pad_s), value=1.0)
         assert b_sz == bs and e_cur >= 1 and o_cur >= 1
+    e_cur = batch["ce_vals"].shape[2]
+    if e_cur < 5:
+        pad_e = 5 - e_cur
+        batch["ce_vals"] = torch.nn.functional.pad(
+            batch["ce_vals"], (0, pad_e), value=40.0
+        )
+        batch["ce_mask"] = torch.nn.functional.pad(
+            batch["ce_mask"], (0, pad_e), value=True
+        )
     return batch
 
 
@@ -217,20 +225,10 @@ class PreflightSpecFluxCLI(CLISettings):
         pid = os.getpid()
 
         vocab_c = load_channel_c_vocab(self.prep_dir / "vocab_c.npz")
-        ec_path = self.prep_dir / "energy_clf.pt"
         store = load_fold_training_bundles(
             self.fold, self.data_root, outputs_root=self.outputs_root
         )
         train_store, _ = split_val_bundles(store)
-        if ec_path.exists():
-            energy_clf = EnergyDepthClassifier()
-            energy_clf.load_state_dict(
-                torch.load(ec_path, map_location="cpu", weights_only=True), strict=True
-            )
-        else:
-            energy_clf = fit_energy_depth_classifier(
-                train_store, max_samples=1000, epochs=3, seed=42
-            )
 
         model_cfg = SpecFluxConfig(
             graph_weights=self.graph_weights,
@@ -245,11 +243,7 @@ class PreflightSpecFluxCLI(CLISettings):
             freeze_c_steps=20,
             precision="bf16-mixed",
         )
-        mod = (
-            SpecFluxLightningModule(train_cfg, pretrained=True, energy_clf=energy_clf)
-            .to(device)
-            .train()
-        )
+        mod = SpecFluxLightningModule(train_cfg, pretrained=True).to(device).train()
         opt = mod.configure_optimizers()["optimizer"]
 
         bs_96 = width_scaled_batch_size(96, self.batch_size)
@@ -270,7 +264,8 @@ class PreflightSpecFluxCLI(CLISettings):
         vram_96 = torch.cuda.max_memory_allocated(device) / (1024.0**3)
         print(
             f"[Preflight width=96] bs={bs_96} F={w96_cpu['frag_mask'].shape[1]} "
-            f"K={w96_cpu['active_mask'].shape[1]} S={w96_cpu['spec_mask'].shape[1]} | "
+            f"K={w96_cpu['active_mask'].shape[1]} S={w96_cpu['spec_mask'].shape[1]} "
+            f"E={w96_cpu['ce_vals'].shape[2]} | "
             f"3 steps in {time.perf_counter() - t_w96:.2f}s | peak_vram={vram_96:.2f} GiB"
         )
         assert vram_96 <= 20.0, f"width=96 peak VRAM {vram_96:.2f} > 20.0 GiB"
@@ -340,6 +335,7 @@ class PreflightSpecFluxCLI(CLISettings):
             "frag_transformer",
             "channel_ab",
             "channel_c",
+            "energy_enc",
         )
         moment_stats = {}
         for sub in submodules:
@@ -376,6 +372,13 @@ class PreflightSpecFluxCLI(CLISettings):
             "channel_ab.nl_gate",
             "channel_ab.nl_comp_in",
             "channel_ab.nl_comp_out",
+            "channel_ab.basis_proj",
+            "channel_c.vocab_basis",
+            "energy_enc.delta_inst",
+            "energy_enc.ab_weights",
+            "energy_enc.ab_film",
+            "energy_enc.ab_head",
+            "energy_enc.c_weights",
         ):
             m_val = max(
                 float(opt.state[p]["exp_avg"].abs().max())
@@ -390,7 +393,7 @@ class PreflightSpecFluxCLI(CLISettings):
 
         mod.eval()
         predictor = SpecFluxPredictor(
-            [mod.model], [mod.energy_clf], [vocab_c], device=device, use_fp16=False
+            [mod.model], [vocab_c], device=device, use_fp16=False
         )
         suites, ead_suites = load_eval_suites(
             self.data_root,

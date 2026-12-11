@@ -49,7 +49,7 @@ class ExportSpecFluxCLI(CLISettings):
     )
     prep_dirs: list[Path] = Field(
         default_factory=list,
-        description="Optional prep dirs per fold (if vocab_c/energy_clf not embedded)",
+        description="Optional prep dirs per fold (if vocab_c not embedded)",
     )
     output_dir: Path = Field(description="Destination export bundle directory")
     dataset_slug: str = Field(
@@ -82,7 +82,6 @@ class ExportSpecFluxCLI(CLISettings):
                     for k, v in state.items()
                 }
             vocab_c = payload.get("vocab_c")
-            energy_clf = payload.get("energy_clf")
             if self.prep_dirs and fold_idx < len(self.prep_dirs):
                 pdir = self.prep_dirs[fold_idx]
                 if vocab_c is None and (pdir / "vocab_c.npz").exists():
@@ -93,10 +92,6 @@ class ExportSpecFluxCLI(CLISettings):
                         "frag_masses": vocab_c.frag_masses,
                         "nl_masses": vocab_c.nl_masses,
                     }
-                if energy_clf is None and (pdir / "energy_clf.pt").exists():
-                    energy_clf = torch.load(
-                        pdir / "energy_clf.pt", map_location="cpu", weights_only=True
-                    )
             if vocab_c is None:
                 raise ValueError(
                     f"Missing vocab_c for fold {fold_idx} in {ckpt_path} and prep_dirs"
@@ -108,7 +103,6 @@ class ExportSpecFluxCLI(CLISettings):
                     "config": cfg.model_dump(mode="json"),
                     "graph_config": graph_cfg,
                     "state_dict": state,
-                    "energy_clf": energy_clf,
                     "vocab_c": _vocab_to_tensors(vocab_c),
                     "tau_learn": payload.get("tau_learn"),
                 },

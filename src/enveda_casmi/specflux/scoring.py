@@ -3,7 +3,6 @@ import torch
 import torch.nn.functional as F
 
 from enveda_casmi.specflux.losses import (
-    EPS,
     SQRT_EPS,
     SQRT_SHIFT,
     gaussian_route_2neighbor,
@@ -12,36 +11,13 @@ from enveda_casmi.specflux.losses import (
 from enveda_casmi.specflux.model import (
     MISSING_CE_GRID_CID,
     MISSING_CE_GRID_EAD,
-    EnergyDepthClassifier,
 )
-
-
-def query_ce_features(
-    obs_mz: torch.Tensor,
-    obs_prob: torch.Tensor,
-    obs_mask: torch.Tensor,
-    precursor_mz: torch.Tensor,
-    prec_share: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    p = obs_prob.float() * obs_mask.float()
-    p_sum = p.sum(dim=-1).clamp(min=EPS)
-    weighted_mz = (obs_mz.float() * p).sum(dim=-1) / p_sum
-    mz_ratio = (weighted_mz / precursor_mz.clamp(min=50.0)).clamp(0.0, 2.0)
-    log_peaks = torch.log1p(obs_mask.float().sum(dim=-1))
-    return mz_ratio, log_peaks
 
 
 def resolve_batch_energies(
     ce_vals: torch.Tensor,
     ce_mask: torch.Tensor,
-    instrument_id: torch.Tensor,
     activation_id: torch.Tensor,
-    obs_mz: torch.Tensor,
-    obs_prob: torch.Tensor,
-    obs_mask: torch.Tensor,
-    precursor_mz: torch.Tensor,
-    prec_share: torch.Tensor,
-    energy_clf: EnergyDepthClassifier | None = None,
     has_missing_ce: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     b, s, e_steps = ce_vals.shape
@@ -75,28 +51,7 @@ def resolve_batch_energies(
     ).view(1, 1, n_grid)
     is_ead = (activation_id == 1).view(b, 1, 1)
     grid_vals = torch.where(is_ead, grid_ead, grid_cid).expand(b, s, n_grid)
-
-    if energy_clf is not None:
-        mz_ratio, log_peaks = query_ce_features(
-            obs_mz,
-            obs_prob,
-            obs_mask,
-            precursor_mz.unsqueeze(-1).expand(b, s),
-            prec_share,
-        )
-        inst_exp = instrument_id.unsqueeze(-1).expand(b, s).reshape(-1)
-        act_exp = activation_id.unsqueeze(-1).expand(b, s).reshape(-1)
-        probs = energy_clf(
-            inst_exp,
-            act_exp,
-            prec_share.reshape(-1),
-            mz_ratio.reshape(-1),
-            log_peaks.reshape(-1),
-        ).view(b, s, n_grid)
-    else:
-        probs = torch.full(
-            (b, s, n_grid), 1.0 / n_grid, dtype=torch.float32, device=device
-        )
+    probs = torch.full((b, s, n_grid), 1.0 / n_grid, dtype=torch.float32, device=device)
 
     if out_steps > n_grid:
         grid_vals = F.pad(grid_vals, (0, out_steps - n_grid), value=0.0)
@@ -267,82 +222,3 @@ def standardize_query_scores(
     out[mask] = z_vals
     out[~mask] = float(z_vals.min()) - 1.0
     return out
-
-
-def fit_energy_depth_classifier(
-    store,
-    max_samples: int = 40_000,
-    epochs: int = 15,
-    seed: int = 42,
-) -> EnergyDepthClassifier:
-    from enveda_casmi.specflux.data import _filter_peaks_arr
-
-    rng = np.random.default_rng(seed)
-    grid_cid = np.array(MISSING_CE_GRID_CID, dtype=np.float64)
-    grid_ead = np.array(MISSING_CE_GRID_EAD, dtype=np.float64)
-
-    feats_inst = []
-    feats_act = []
-    feats_ps = []
-    feats_mzr = []
-    feats_lp = []
-    targets = []
-
-    indices = np.arange(len(store.bundles))
-    rng.shuffle(indices)
-    for idx in indices:
-        b = store.bundles[int(idx)]
-        act_id = int(b["activation_id"])
-        grid = grid_ead if act_id == 1 else grid_cid
-        for sp in b["spectra"]:
-            ce = float(np.mean([c for c in sp["ce_steps"] if c >= 0] or [-1.0]))
-            if ce < 0:
-                continue
-            raw_m, raw_i = store.get_spectrum_peaks(
-                sp["source"], sp["row"], sp.get("peak_shift", 0.0)
-            )
-            fm, fp, ps, _ = _filter_peaks_arr(raw_m, raw_i, sp["precursor_mz"])
-            if len(fm) == 0:
-                continue
-            wmz = float(
-                (fm.astype(np.float64) * fp.astype(np.float64)).sum()
-                / max(float(fp.sum()), 1e-8)
-            )
-            mzr = float(np.clip(wmz / max(sp["precursor_mz"], 50.0), 0.0, 2.0))
-            lp = float(np.log1p(len(fm)))
-            tgt = int(np.abs(grid - ce).argmin())
-            feats_inst.append(b["instrument_id"])
-            feats_act.append(act_id)
-            feats_ps.append(ps)
-            feats_mzr.append(mzr)
-            feats_lp.append(lp)
-            targets.append(tgt)
-            if len(targets) >= max_samples:
-                break
-        if len(targets) >= max_samples:
-            break
-
-    clf = EnergyDepthClassifier()
-    if not targets:
-        return clf
-
-    inst_t = torch.tensor(feats_inst, dtype=torch.long)
-    act_t = torch.tensor(feats_act, dtype=torch.long)
-    ps_t = torch.tensor(feats_ps, dtype=torch.float32)
-    mzr_t = torch.tensor(feats_mzr, dtype=torch.float32)
-    lp_t = torch.tensor(feats_lp, dtype=torch.float32)
-    y_t = torch.tensor(targets, dtype=torch.long)
-
-    opt = torch.optim.AdamW(clf.parameters(), lr=5e-3, weight_decay=1e-4)
-    clf.train()
-    for _ in range(epochs):
-        perm = torch.randperm(len(y_t))
-        for s in range(0, len(y_t), 1024):
-            sl = perm[s : s + 1024]
-            probs = clf(inst_t[sl], act_t[sl], ps_t[sl], mzr_t[sl], lp_t[sl])
-            loss = F.nll_loss(torch.log(probs.clamp(min=1e-7)), y_t[sl])
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
-    clf.eval()
-    return clf

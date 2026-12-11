@@ -110,6 +110,106 @@ def ramp_loss(
     return loss_abs + loss_delta
 
 
+def frag_delta_loss(
+    p_sqrt: torch.Tensor,
+    bin_mz: torch.Tensor,
+    bin_valid: torch.Tensor,
+    obs_mz: torch.Tensor,
+    obs_sqrt: torch.Tensor,
+    obs_mask: torch.Tensor,
+    precursor_mz: torch.Tensor,
+    ce_vals: torch.Tensor,
+    ce_mask: torch.Tensor,
+    spec_mask: torch.Tensor,
+) -> torch.Tensor:
+    b, s, p_pred = p_sqrt.shape
+    if s < 2:
+        return p_sqrt.new_zeros(())
+
+    ce_clean = torch.where(ce_mask & (ce_vals >= 0), ce_vals, 0.0)
+    ce_cnt = (ce_mask & (ce_vals >= 0)).float().sum(dim=-1).clamp(min=1.0)
+    mean_ce = ce_clean.sum(dim=-1) / ce_cnt
+    has_ce = (ce_mask & (ce_vals >= 0)).any(dim=-1)
+    pair_valid = (
+        spec_mask[:, 1:]
+        & spec_mask[:, :-1]
+        & has_ce[:, 1:]
+        & has_ce[:, :-1]
+        & (mean_ce[:, 1:] > mean_ce[:, :-1] + 1.0)
+    )
+
+    p_obs = obs_mz.shape[-1]
+    n_pair = b * (s - 1)
+    p_u = 2 * p_obs
+    device = p_sqrt.device
+
+    frag_obs_mask = obs_mask & ((obs_mz - precursor_mz.view(b, 1, 1)).abs() > 0.015)
+    obs_sq = obs_sqrt.view(b, s, p_obs)
+    mz_0 = obs_mz[:, :-1].reshape(n_pair, p_obs)
+    mz_1 = obs_mz[:, 1:].reshape(n_pair, p_obs)
+    m_0 = frag_obs_mask[:, :-1].reshape(n_pair, p_obs)
+    m_1 = frag_obs_mask[:, 1:].reshape(n_pair, p_obs)
+    y_0 = obs_sq[:, :-1].reshape(n_pair, p_obs) * m_0.float()
+    y_1 = obs_sq[:, 1:].reshape(n_pair, p_obs) * m_1.float()
+
+    raw_mz = torch.cat([mz_0, mz_1], dim=-1).float()
+    raw_valid = torch.cat([m_0, m_1], dim=-1)
+    raw_y0 = torch.cat([y_0, torch.zeros_like(y_1)], dim=-1).float()
+    raw_y1 = torch.cat([torch.zeros_like(y_0), y_1], dim=-1).float()
+
+    raw_mz_safe = torch.where(raw_valid, raw_mz, torch.full_like(raw_mz, 1e9))
+    order = raw_mz_safe.argsort(dim=-1)
+    s_mz = raw_mz_safe.gather(-1, order)
+    s_val = raw_valid.gather(-1, order)
+    s_y0 = raw_y0.gather(-1, order)
+    s_y1 = raw_y1.gather(-1, order)
+
+    new_grp = torch.cat(
+        [s_val[:, :1], s_val[:, 1:] & ((s_mz[:, 1:] - s_mz[:, :-1]) > 0.020)],
+        dim=-1,
+    )
+    grp_id = torch.where(s_val, new_grp.long().cumsum(dim=-1) - 1, p_u)
+    u_w = torch.where(s_val, s_y0 + s_y1 + 1e-4, 0.0)
+    mz_src = torch.where(s_val, s_mz, 0.0) * u_w
+
+    u_mz_num = torch.zeros(
+        (n_pair, p_u + 1), dtype=torch.float32, device=device
+    ).scatter_add_(-1, grp_id, mz_src)[:, :p_u]
+    u_mz_den = torch.zeros(
+        (n_pair, p_u + 1), dtype=torch.float32, device=device
+    ).scatter_add_(-1, grp_id, u_w)[:, :p_u]
+    u_y0 = torch.zeros(
+        (n_pair, p_u + 1), dtype=torch.float32, device=device
+    ).scatter_add_(-1, grp_id, s_y0)[:, :p_u]
+    u_y1 = torch.zeros(
+        (n_pair, p_u + 1), dtype=torch.float32, device=device
+    ).scatter_add_(-1, grp_id, s_y1)[:, :p_u]
+
+    u_mask = u_mz_den > 0.0
+    u_mz = torch.where(u_mask, u_mz_num / u_mz_den.clamp(min=1e-6), 0.0)
+
+    pmz_pair = bin_mz.unsqueeze(1).expand(b, s - 1, p_pred).reshape(n_pair, p_pred)
+    pval_pair = bin_valid.unsqueeze(1).expand(b, s - 1, p_pred).reshape(n_pair, p_pred)
+    idx_l, idx_r, w_l, w_r, _ = gaussian_route_2neighbor(
+        pmz_pair, pval_pair, u_mz, u_mask
+    )
+    p0 = p_sqrt[:, :-1].reshape(n_pair, p_pred).float() * pval_pair.float()
+    p1 = p_sqrt[:, 1:].reshape(n_pair, p_pred).float() * pval_pair.float()
+    q0 = torch.zeros_like(u_y0)
+    q0.scatter_add_(-1, idx_l, w_l * p0)
+    q0.scatter_add_(-1, idx_r, w_r * p0)
+    q1 = torch.zeros_like(u_y1)
+    q1.scatter_add_(-1, idx_l, w_l * p1)
+    q1.scatter_add_(-1, idx_r, w_r * p1)
+
+    err = (
+        F.smooth_l1_loss(q1 - q0, u_y1 - u_y0, beta=0.05, reduction="none")
+        * u_mask.float()
+    ).sum(dim=-1).view(b, s - 1) * pair_valid.float()
+    loss_per_bundle = err.sum(dim=-1) / pair_valid.float().sum(dim=-1).clamp(min=1.0)
+    return loss_per_bundle.mean()
+
+
 def stage1_loss(
     preds: dict[str, torch.Tensor],
     batch: dict,
@@ -192,6 +292,18 @@ def stage1_loss(
         batch["ce_mask"],
         spec_mask,
     ).mean()
+    m_frag_delta = frag_delta_loss(
+        p_sqrt,
+        batch["bin_mz"],
+        batch["bin_valid"],
+        batch["obs_mz"],
+        obs_sqrt,
+        batch["obs_mask"],
+        batch["precursor_mz"],
+        batch["ce_vals"],
+        batch["ce_mask"],
+        spec_mask,
+    )
 
     spec_w_2d = spec_mask.float()
     m_c_sqrt = (preds["c_sqrt_mass"].float() * spec_w_2d).sum() / denom
@@ -213,6 +325,7 @@ def stage1_loss(
         + 0.5 * m_js_lin
         + 0.5 * m_smooth
         + 0.2 * m_ramp
+        + 0.15 * m_frag_delta
         + c_mass_weight * m_c_sqrt
     )
     metrics = {
@@ -221,6 +334,7 @@ def stage1_loss(
         "js_lin": m_js_lin.detach(),
         "smooth_l1": m_smooth.detach(),
         "ramp": m_ramp.detach(),
+        "frag_delta": m_frag_delta.detach(),
         "c_sqrt_mass": m_c_sqrt.detach(),
         "c_lin_mass": m_c_lin.detach(),
         "p_sqrt_top100_mass": m_top100.detach(),

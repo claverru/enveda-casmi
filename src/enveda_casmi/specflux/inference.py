@@ -28,11 +28,7 @@ from enveda_casmi.specflux.data import (
     collate_candidate_graphs,
     width_scaled_batch_size,
 )
-from enveda_casmi.specflux.model import (
-    EnergyDepthClassifier,
-    SpecFluxConfig,
-    SpecFluxModel,
-)
+from enveda_casmi.specflux.model import SpecFluxConfig, SpecFluxModel
 from enveda_casmi.specflux.scoring import (
     resolve_batch_energies,
     score_candidate_bundle,
@@ -74,7 +70,6 @@ class SpecFluxPredictor:
     def __init__(
         self,
         models: list[SpecFluxModel],
-        energy_clfs: list[EnergyDepthClassifier | None],
         vocabs: list[ChannelCVocab | None],
         device: torch.device,
         use_fp16: bool = True,
@@ -86,12 +81,6 @@ class SpecFluxPredictor:
             m.eval()
             m.to(device=device, dtype=torch.float32)
             self.models.append(m)
-        self.energy_clfs: list[EnergyDepthClassifier | None] = []
-        for clf in energy_clfs:
-            if clf is not None:
-                clf.eval()
-                clf.to(device=device, dtype=torch.float32)
-            self.energy_clfs.append(clf)
         self.vocabs = vocabs
 
     @classmethod
@@ -120,7 +109,6 @@ class SpecFluxPredictor:
                 resolved_paths.append(path)
 
         models: list[SpecFluxModel] = []
-        clfs: list[EnergyDepthClassifier | None] = []
         vocabs: list[ChannelCVocab | None] = []
         for ckpt_path in resolved_paths:
             payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -134,20 +122,13 @@ class SpecFluxPredictor:
             model.load_state_dict(payload["state_dict"], strict=True)
             models.append(model)
 
-            if "energy_clf" in payload and payload["energy_clf"] is not None:
-                clf = EnergyDepthClassifier()
-                clf.load_state_dict(payload["energy_clf"], strict=True)
-                clfs.append(clf)
-            else:
-                clfs.append(None)
-
             vocab = _decode_vocab(payload.get("vocab_c"))
             if cfg.vocab_c_size > 0 and vocab is None:
                 raise ValueError(
                     f"Checkpoint {ckpt_path} has vocab_c_size={cfg.vocab_c_size} but missing vocab_c"
                 )
             vocabs.append(vocab)
-        return cls(models, clfs, vocabs, dev, use_fp16=use_fp16)
+        return cls(models, vocabs, dev, use_fp16=use_fp16)
 
     def _autocast_ctx(self):
         if self.use_fp16:
@@ -246,37 +227,16 @@ class SpecFluxPredictor:
         collated: dict,
         ce_vals: torch.Tensor,
         ce_mask: torch.Tensor,
-        obs_mz: torch.Tensor,
-        obs_prob: torch.Tensor,
-        obs_mask: torch.Tensor,
-        precursor_mz: torch.Tensor,
-        prec_surv: torch.Tensor,
         model_idx: int = 0,
         cached_backbone: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         has_missing_ce: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         batch = self._to_device(collated)
         model = self.models[model_idx]
-        clf = self.energy_clfs[model_idx]
-        ce_vals_d = ce_vals.to(self.device)
-        ce_mask_d = ce_mask.to(self.device)
-        obs_mz_d = obs_mz.to(self.device)
-        obs_prob_d = obs_prob.to(self.device)
-        obs_mask_d = obs_mask.to(self.device)
-        prec_mz_d = precursor_mz.to(self.device)
-        prec_surv_d = prec_surv.to(self.device)
-
         resolved_ce, resolved_w = resolve_batch_energies(
-            ce_vals_d,
-            ce_mask_d,
-            batch["instrument_id"],
+            ce_vals.to(self.device),
+            ce_mask.to(self.device),
             batch["activation_id"],
-            obs_mz_d,
-            obs_prob_d,
-            obs_mask_d,
-            prec_mz_d,
-            prec_surv_d,
-            energy_clf=clf,
             has_missing_ce=has_missing_ce,
         )
         with self._autocast_ctx():
@@ -307,11 +267,6 @@ class SpecFluxPredictor:
         items: list[dict],
         ce_vals: torch.Tensor,
         ce_mask: torch.Tensor,
-        obs_mz: torch.Tensor,
-        obs_prob: torch.Tensor,
-        obs_mask: torch.Tensor,
-        precursor_mz: torch.Tensor,
-        prec_surv: torch.Tensor,
         model_idx: int = 0,
         cached_backbone: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         has_missing_ce: bool | None = None,
@@ -320,11 +275,6 @@ class SpecFluxPredictor:
             collate_candidate_graphs(items),
             ce_vals,
             ce_mask,
-            obs_mz,
-            obs_prob,
-            obs_mask,
-            precursor_mz,
-            prec_surv,
             model_idx=model_idx,
             cached_backbone=cached_backbone,
             has_missing_ce=has_missing_ce,
@@ -594,11 +544,6 @@ class SpecFluxPredictor:
                             collated,
                             ce_vals_t,
                             ce_mask_t,
-                            obs_mz_t,
-                            obs_prob_t,
-                            obs_mask_t,
-                            prec_mz_t,
-                            prec_surv_t,
                             model_idx=m_idx,
                             cached_backbone=(mg_b, nd_b, ed_b),
                             has_missing_ce=has_missing_ce,
@@ -910,11 +855,6 @@ class SpecFluxPredictor:
                     collated,
                     ce_vals_b,
                     ce_mask_b,
-                    obs_mz_b,
-                    obs_prob_b,
-                    obs_mask_b,
-                    prec_mz_b,
-                    prec_surv_b,
                     model_idx=model_idx,
                     cached_backbone=(mg_b, nd_b, ed_b),
                     has_missing_ce=spec_fields["has_missing_ce"],

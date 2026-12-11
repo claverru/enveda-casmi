@@ -97,7 +97,19 @@ Even under identical `match_statistics` scoring (`gl_ent_sqrt`), `SpecFlux v2 S1
 - **Falsifiable fold-0 predictions (over Wave 2):**
   - `OOD`: **`+0.012` to `+0.022`** (strongest gains on multi-energy `e180_timstof` and `reframe_timstof` via `delta_inst` + CE-dynamic `p_dh`/`p_car`, plus `other_pos` adduct dissociation), `strict OOD`: **`+0.012` to `+0.020`**, `EAD`: **`+0.010` to `+0.020`**, `top100` coverage: **`+0.015` to `+0.025`**, `GLACIER` strict blend: **`+0.004` to `+0.007`** (reaching `>= 0.610`).
 - **Pre-flight profiling risks:**
-  - Check CE extrapolation stability (`u ∈ [0, 1.2]`) so `log_amp(u)` does not blow up at `80 eV` (clamp logits to `[-12, 6]` and verify smooth `p_0(u)` monotonicity); test `fixed [20, 40, 60]` eV vs `EnergyDepthClassifier` 5-grid vs `e_missing` on `reframe_timstof` (all missing CE) to ensure `e180`'s discrete `20/40/60` CE distribution does not bias `QTOF` energy routing.
+  - Verify `EnergyDepthClassifier` removal + uniform `(20, 40, 60)` / `(12, 16, 24)` missing-CE grids do not hurt multi-adduct/EAD scoring; verify `0.15 * frag_delta_loss` (merged `0.020 Da` union peak centroids) improves multi-CE intensity slopes without slowing step time.
+
+---
+
+## 5. Wave-2 Post-Mortem (`864f8b1`, `KEEP`) & Wave-3 Refinements (`2026-12-11`)
+
+- **Wave-2 verified outcome (`10` epochs, `val/loss 0.8767 -> 0.7815`, `12.69 GiB` peak VRAM):**
+  - Ep 10 `final.pt` reached **standalone native `0.6133 OOD / 0.5924 strict OOD`**, surpassing `GLACIER fold0-fixed` (`0.6035 / 0.5882`) on `ext_np` (`0.6377 / 0.6545`), `e180` (`0.5999`), `negative` (`0.6087 / 0.5992`), `other_pos` (`0.4259`), `EAD` (`0.5254 / 0.5107`), `strict_cage` (`0.5124` vs `0.4993`), and `strict_sulfonamide` (`0.5546` `ent_sqrt` vs `0.4527`), pushing `blend/native w=1.0` to **`0.6237 OOD`** (`best_ood.pt` Ep 8 reached `0.6223 / 0.6025 strict` with `gl_ent_sqrt w=1.0`).
+- **Diagnostic findings feeding Wave 3 & Wave 4 (`task-1488` CPU audit):**
+  1. **`strict reframe_timstof` miss (`0.5408` Ep10 vs GLACIER `0.5523`):** `[M+H]+`-only (`73/84`) already beat GLACIER (`0.5400` vs `0.5367`), while the entire deficit concentrated in `11/84` `[M+H]+ + [M+Na]+` entries (`0.4857` vs `0.6561`) plus `EnergyDepthClassifier` over-routing sparse `reframe` to `65 eV` (`E[CE]=42.2 eV`). Uniform `(20,40,60)` counterfactual gained `+0.0166` (`+0.0628` on `[M+Na]+`); masking precursor (`native_noprec`) reached `0.5609`.
+  2. **`native` vs `gl_ent_sqrt` divergence (`+0.0293 strict OOD` at Ep10):** Top-100 truncation (`gl_ent_sqrt`) plus `match_statistics.weighted()` linear-obs vs sqrt-pred scale mismatch hurt CID `[M+H]+` (`gl_allbins` +`0.0259` on `strict_reframe`, `native` won `+0.0239` via `+0.5*ent_lin`). Conversely, `ent_sqrt` alone beat `native` on precursor/tail-heavy `EAD` (`+0.0354`, top-100 pruned Channel C tail `+0.0351`) and `strict_neg` (`+0.0166`).
+  3. **Structural coverage gaps saved for Wave 4:** `top100_cov` (`0.7845` vs GLACIER's 300-peak `0.8126` merge) showed genuine support deficits on `polycyclic/cage` (`SF_AB 0.6764` vs `0.8146`, missing 3-cuts), `sulfonamide`/`halogen` (missing `SO2/HF/HCl/HBr` NLs), and `e180` (`SF_AB 0.7873`).
+  4. **Wave-3 design fixes applied before GPU training:** fixed `MISSING_CE_GRID_EAD = (12.0, 16.0, 24.0)` (all 8,055 MultiMS2 EAD spectra sit at `12/16/24` eV); capped Fourier `freqs = [0.5, 1, 2, 4, 6, 8]` (eliminating Nyquist aliasing on `16 vs 18 eV`); anchored CID-only `delta_inst` (`Orbitrap = 0.0`, `0.15 * tanh`, `u_eff ∈ [-0.15, 1.40]`); replaced `obs -> bin_mz` projection in `frag_delta_loss` (which split `31%` mass onto C-only bins) with `pred -> 0.020 Da union_obs` per-bundle normalization (`weight=0.15`); and replaced per-step `einsum` with contiguous `bmm` (`2.47x` faster basis mix).
 
 ### Wave 4 (H3): 3-Cut Cage/Bridge Cleavages + Heterocycle/Halogen NLs + 2-Stage Top-256 Atom-Cross-Attended Channel C (+ Clean Stage-2 Contrastive Polish)
 

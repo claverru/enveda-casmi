@@ -38,8 +38,8 @@ from enveda_casmi.specflux.chemistry import (
 
 TOP_C_FRAGS_DEFAULT = 2048
 TOP_C_NLS_DEFAULT = 1024
-MISSING_CE_GRID_CID = (15.0, 25.0, 35.0, 50.0, 65.0)
-MISSING_CE_GRID_EAD = (12.0, 16.0, 20.0, 24.0, 30.0)
+MISSING_CE_GRID_CID = (20.0, 40.0, 60.0)
+MISSING_CE_GRID_EAD = (12.0, 16.0, 24.0)
 ATTN_MASK_VAL = -1e4
 
 
@@ -58,6 +58,9 @@ class SpecFluxConfig(BaseModel):
     frag_layers: int = Field(default=3, gt=0)
     frag_heads: int = Field(default=8, gt=0)
     frag_ffn_dim: int = Field(default=512, gt=0)
+    ce_dim: int = Field(default=128, gt=0)
+    ce_basis_rank: int = Field(default=6, gt=0)
+    ce_frag_dim: int = Field(default=64, gt=0)
     vocab_c_size: int = Field(default=TOP_C_FRAGS_DEFAULT + TOP_C_NLS_DEFAULT, gt=0)
     vocab_c_dim: int = Field(default=36, gt=0)
     dropout: float = Field(default=0.05, ge=0.0, lt=1.0)
@@ -585,8 +588,16 @@ class FragSetTransformerLayer(nn.Module):
 
 
 class ChannelABHead(nn.Module):
-    def __init__(self, graph_dim: int, frag_dim: int):
+    def __init__(
+        self,
+        graph_dim: int,
+        frag_dim: int,
+        ce_basis_rank: int = 6,
+        ce_frag_dim: int = 64,
+    ):
         super().__init__()
+        self.ce_basis_rank = int(ce_basis_rank)
+        self.ce_frag_dim = int(ce_frag_dim)
         self.nl_emb = nn.Embedding(NUM_NL_SLOTS, frag_dim)
         self.cond_proj = nn.Linear(graph_dim, frag_dim)
         self.nl_gate = nn.Linear(frag_dim, 1)
@@ -599,14 +610,15 @@ class ChannelABHead(nn.Module):
             nn.GELU(),
             nn.Linear(128, 3),
         )
-        self.frag_mlp = nn.Sequential(
+        self.base_mlp = nn.Sequential(
             nn.Linear(frag_dim, 256),
             nn.GELU(),
-            nn.Linear(256, 5 + MAX_CARRIERS + NUM_DH),
+            nn.Linear(256, 1 + MAX_CARRIERS + NUM_DH),
         )
+        self.basis_proj = nn.Linear(frag_dim, self.ce_basis_rank * self.ce_frag_dim)
         with torch.no_grad():
             self.prec_head[-1].bias[0] = 1.0
-            self.frag_mlp[-1].bias[0] = 0.0
+            self.base_mlp[-1].bias[0] = 0.0
 
     def forward(
         self,
@@ -616,7 +628,6 @@ class ChannelABHead(nn.Module):
         active_frag_idx: torch.Tensor,
         active_nl_idx: torch.Tensor,
         active_mask: torch.Tensor,
-        ab_valid_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         b, k_act = active_frag_idx.shape
         num_frags = frag_states.shape[1]
@@ -648,41 +659,29 @@ class ChannelABHead(nn.Module):
         u50_0 = 1.2 * torch.sigmoid(prec_raw[:, 1])
         beta0 = 2.0 + 18.0 * torch.sigmoid(prec_raw[:, 2])
 
-        out = self.frag_mlp(h).float()
-        curve_raw = out[..., :5]
-        car_logits = out[..., 5 : 5 + MAX_CARRIERS]
-        dh_logits = out[..., 5 + MAX_CARRIERS :]
-
-        log_amp = curve_raw[..., 0].clamp(-12.0, 6.0)
-        u_on = 1.2 * torch.sigmoid(curve_raw[..., 1])
-        d_u = 0.05 + 1.0 * torch.sigmoid(curve_raw[..., 2])
-        beta_on = 2.0 + 18.0 * torch.sigmoid(curve_raw[..., 3])
-        beta_dec = 1.0 + 14.0 * torch.sigmoid(curve_raw[..., 4])
-
-        car_valid = ab_valid_mask.any(dim=-1)
-        car_logits = car_logits.masked_fill(~car_valid, ATTN_MASK_VAL)
-        log_p_car = F.log_softmax(car_logits, dim=-1)
-
-        dh_logits = dh_logits.unsqueeze(2).expand(b, k_act, MAX_CARRIERS, NUM_DH)
-        dh_logits = dh_logits.masked_fill(~ab_valid_mask, ATTN_MASK_VAL)
-        log_p_dh = F.log_softmax(dh_logits, dim=-1)
-
+        base_out = self.base_mlp(h).float()
+        h_basis = self.basis_proj(h).view(
+            b, k_act, self.ce_basis_rank, self.ce_frag_dim
+        )
         return {
             "log_a0": log_a0,
             "u50_0": u50_0,
             "beta0": beta0,
-            "log_amp": log_amp,
-            "u_on": u_on,
-            "d_u": d_u,
-            "beta_on": beta_on,
-            "beta_dec": beta_dec,
-            "log_p_car": log_p_car,
-            "log_p_dh": log_p_dh,
+            "log_amp_base": base_out[..., 0],
+            "car_base": base_out[..., 1 : 1 + MAX_CARRIERS],
+            "dh_base": base_out[..., 1 + MAX_CARRIERS :],
+            "h_basis": h_basis,
         }
 
 
 class ChannelCHead(nn.Module):
-    def __init__(self, graph_dim: int, vocab_size: int, vocab_dim: int):
+    def __init__(
+        self,
+        graph_dim: int,
+        vocab_size: int,
+        vocab_dim: int,
+        ce_basis_rank: int = 6,
+    ):
         super().__init__()
         self.query_proj = nn.Sequential(
             nn.Linear(3 * graph_dim, vocab_dim * 2),
@@ -690,12 +689,14 @@ class ChannelCHead(nn.Module):
             nn.Linear(vocab_dim * 2, vocab_dim),
         )
         self.vocab_emb = nn.Embedding(vocab_size, vocab_dim)
-        self.vocab_curve_bias = nn.Embedding(vocab_size, 5)
+        self.vocab_amp_bias = nn.Embedding(vocab_size, 1)
+        self.vocab_basis = nn.Embedding(vocab_size, ce_basis_rank)
+        self.basis_scale = nn.Linear(vocab_dim, ce_basis_rank)
         nn.init.normal_(self.vocab_emb.weight, std=0.02)
-        nn.init.zeros_(self.vocab_curve_bias.weight)
-        with torch.no_grad():
-            self.vocab_curve_bias.weight[:, 0] = -3.5
-        self.curve_scale = nn.Linear(vocab_dim, 5)
+        nn.init.constant_(self.vocab_amp_bias.weight, -3.5)
+        nn.init.normal_(self.vocab_basis.weight, std=0.02)
+        nn.init.normal_(self.basis_scale.weight, std=0.01)
+        nn.init.zeros_(self.basis_scale.bias)
 
     def forward(
         self,
@@ -707,64 +708,99 @@ class ChannelCHead(nn.Module):
     ) -> dict[str, torch.Tensor]:
         q = self.query_proj(torch.cat([g_cf, h_charge, cond], dim=-1))
         v_emb = self.vocab_emb(c_vocab_idx)
-        v_bias = self.vocab_curve_bias(c_vocab_idx)
+        v_bias = self.vocab_amp_bias(c_vocab_idx).squeeze(-1)
         amp_dot = (q.unsqueeze(1) * v_emb).sum(dim=-1)
-        curve_mod = self.curve_scale(q).unsqueeze(1)
-        raw = (v_bias + curve_mod).float()
-        log_amp = (
-            (amp_dot.float() + raw[..., 0])
-            .clamp(-12.0, 6.0)
-            .masked_fill(~c_valid_mask, -60.0)
+        log_amp_base = (amp_dot.float() + v_bias.float()).masked_fill(
+            ~c_valid_mask, -60.0
         )
+        c_basis = (
+            self.vocab_basis(c_vocab_idx) + self.basis_scale(q).unsqueeze(1)
+        ) * c_valid_mask.unsqueeze(-1).to(q.dtype)
         return {
-            "log_amp": log_amp,
-            "u_on": 1.2 * torch.sigmoid(raw[..., 1]),
-            "d_u": 0.05 + 1.0 * torch.sigmoid(raw[..., 2]),
-            "beta_on": 2.0 + 18.0 * torch.sigmoid(raw[..., 3]),
-            "beta_dec": 1.0 + 14.0 * torch.sigmoid(raw[..., 4]),
+            "log_amp_base": log_amp_base,
+            "c_basis": c_basis,
         }
 
 
-class EnergyDepthClassifier(nn.Module):
+class EnergyEncoder(nn.Module):
     def __init__(
         self,
-        grid_cid: tuple[float, ...] = MISSING_CE_GRID_CID,
-        grid_ead: tuple[float, ...] = MISSING_CE_GRID_EAD,
+        ce_dim: int = 128,
+        ce_basis_rank: int = 6,
+        ce_frag_dim: int = 64,
     ):
         super().__init__()
+        self.delta_inst = nn.Parameter(torch.zeros(NUM_INSTRUMENTS - 1))
         self.register_buffer(
-            "ce_grid_cid", torch.tensor(grid_cid, dtype=torch.float32), persistent=True
+            "freqs",
+            torch.tensor([0.5, 1.0, 2.0, 4.0, 6.0, 8.0], dtype=torch.float32),
+            persistent=False,
         )
-        self.register_buffer(
-            "ce_grid_ead", torch.tensor(grid_ead, dtype=torch.float32), persistent=True
+        in_dim = 14 + NUM_ACTIVATIONS + NUM_INSTRUMENTS
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, ce_dim),
+            nn.SiLU(),
+            nn.Linear(ce_dim, ce_dim),
+            nn.SiLU(),
         )
-        self.net = nn.Sequential(
-            nn.Linear(NUM_INSTRUMENTS + NUM_ACTIVATIONS + 3, 16),
-            nn.GELU(),
-            nn.Linear(16, len(grid_cid)),
-        )
+        self.ab_weights = nn.Linear(ce_dim, ce_basis_rank)
+        self.ab_film = nn.Linear(ce_dim, 2 * ce_frag_dim)
+        self.ab_head = nn.Linear(ce_frag_dim, 1 + MAX_CARRIERS + NUM_DH)
+        self.c_weights = nn.Linear(ce_dim, ce_basis_rank)
+        nn.init.zeros_(self.ab_film.weight)
+        nn.init.zeros_(self.ab_film.bias)
+        nn.init.normal_(self.ab_head.weight, std=0.01)
+        nn.init.zeros_(self.ab_head.bias)
+        nn.init.normal_(self.c_weights.weight, std=0.02)
+        nn.init.zeros_(self.c_weights.bias)
 
     def forward(
         self,
-        instrument_id: torch.Tensor,
+        ce_vals: torch.Tensor,
         activation_id: torch.Tensor,
-        prec_share: torch.Tensor,
-        weighted_mz_over_prec: torch.Tensor,
-        log1p_peaks: torch.Tensor,
-    ) -> torch.Tensor:
-        inst_oh = F.one_hot(instrument_id.long(), NUM_INSTRUMENTS).float()
-        act_oh = F.one_hot(activation_id.long(), NUM_ACTIVATIONS).float()
+        instrument_id: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        b, s, e_steps = ce_vals.shape
+        u_base = normalize_collision_energy(ce_vals.float(), activation_id)
+        d_table = torch.cat(
+            [
+                self.delta_inst.new_zeros((1,), dtype=torch.float32),
+                0.15 * torch.tanh(self.delta_inst.float()),
+            ],
+            dim=0,
+        )
+        is_cid = (activation_id == 0).float()
+        d_inst = (d_table[instrument_id.long()] * is_cid).view(b, 1, 1)
+        u_eff = (u_base + d_inst).clamp(-0.15, 1.40)
+        phases = u_eff.unsqueeze(-1) * self.freqs
+        act_oh = (
+            F.one_hot(activation_id.long(), NUM_ACTIVATIONS)
+            .float()
+            .view(b, 1, 1, NUM_ACTIVATIONS)
+            .expand(b, s, e_steps, NUM_ACTIVATIONS)
+        )
+        inst_oh = (
+            F.one_hot(instrument_id.long(), NUM_INSTRUMENTS)
+            .float()
+            .view(b, 1, 1, NUM_INSTRUMENTS)
+            .expand(b, s, e_steps, NUM_INSTRUMENTS)
+        )
         feats = torch.cat(
             [
-                inst_oh,
+                torch.sin(phases),
+                torch.cos(phases),
+                u_eff.unsqueeze(-1),
+                (u_eff * u_eff).unsqueeze(-1),
                 act_oh,
-                torch.stack(
-                    [prec_share, weighted_mz_over_prec, log1p_peaks], dim=-1
-                ).float(),
+                inst_oh,
             ],
             dim=-1,
-        )
-        return torch.softmax(self.net(feats), dim=-1)
+        ).to(self.mlp[0].weight.dtype)
+        z = self.mlp(feats)
+        w_ab = self.ab_weights(z)
+        gamma_ab, beta_ab = self.ab_film(z).chunk(2, dim=-1)
+        w_c = self.c_weights(z)
+        return u_eff, w_ab, gamma_ab, beta_ab, w_c
 
 
 def normalize_collision_energy(
@@ -839,8 +875,15 @@ class SpecFluxModel(nn.Module):
             )
             for _ in range(config.frag_layers)
         )
-        self.channel_ab = ChannelABHead(g_dim, config.frag_dim)
-        self.channel_c = ChannelCHead(g_dim, config.vocab_c_size, config.vocab_c_dim)
+        self.channel_ab = ChannelABHead(
+            g_dim, config.frag_dim, config.ce_basis_rank, config.ce_frag_dim
+        )
+        self.channel_c = ChannelCHead(
+            g_dim, config.vocab_c_size, config.vocab_c_dim, config.ce_basis_rank
+        )
+        self.energy_enc = EnergyEncoder(
+            config.ce_dim, config.ce_basis_rank, config.ce_frag_dim
+        )
 
     def encode_candidates(
         self,
@@ -973,20 +1016,18 @@ class SpecFluxModel(nn.Module):
             batch["active_frag_idx"],
             batch["active_nl_idx"],
             batch["active_mask"],
-            batch["ab_valid_mask"],
         )
         if freeze_channel_c:
-            z = torch.zeros(
-                batch["c_vocab_idx"].shape,
-                dtype=torch.float32,
-                device=frag_states.device,
-            )
+            c_idx = batch["c_vocab_idx"]
             c_params = {
-                "log_amp": torch.full_like(z, -60.0),
-                "u_on": z,
-                "d_u": torch.ones_like(z),
-                "beta_on": torch.full_like(z, 2.0),
-                "beta_dec": torch.ones_like(z),
+                "log_amp_base": torch.full(
+                    c_idx.shape, -60.0, dtype=torch.float32, device=frag_states.device
+                ),
+                "c_basis": torch.zeros(
+                    (*c_idx.shape, self.config.ce_basis_rank),
+                    dtype=frag_states.dtype,
+                    device=frag_states.device,
+                ),
             }
         else:
             c_params = self.channel_c(
@@ -1008,74 +1049,81 @@ class SpecFluxModel(nn.Module):
         use_channel_c: bool = True,
     ) -> dict[str, torch.Tensor]:
         b, s, e_steps = ce_vals.shape
+        k_act = ab_params["log_amp_base"].shape[1]
         max_p = int(batch["max_p"])
         device = ce_vals.device
-        u = normalize_collision_energy(ce_vals.float(), batch["activation_id"])
+        u_eff, w_ab, gamma_ab, beta_ab, w_c = self.energy_enc(
+            ce_vals, batch["activation_id"], batch["instrument_id"]
+        )
         w_all = ce_weights.float()
 
         active_mask = batch["active_mask"]
         ab_valid_mask = batch["ab_valid_mask"]
         ab_valid_exp = ab_valid_mask.unsqueeze(1)
+        car_valid_exp = ab_valid_mask.any(dim=-1).unsqueeze(1)
         idx_ab = batch["ab_scatter_idx"].reshape(b, 1, -1).expand(b, s, -1)
 
-        log_p_ion = (
-            (ab_params["log_p_car"].unsqueeze(-1) + ab_params["log_p_dh"])
-            .masked_fill(~ab_valid_mask, -60.0)
-            .float()
-        )
-        log_s_peak_ab = (
-            F.logsigmoid(0.5 * ab_params["beta_on"] * ab_params["d_u"])
-            + F.logsigmoid(0.5 * ab_params["beta_dec"] * ab_params["d_u"])
-        ).clamp(min=-3.0)
-
-        u_exp = u.unsqueeze(-1)
         log_g0 = 2.0 * ab_params["log_a0"].view(b, 1, 1) + F.logsigmoid(
-            -ab_params["beta0"].view(b, 1, 1) * (u - ab_params["u50_0"].view(b, 1, 1))
+            -ab_params["beta0"].view(b, 1, 1)
+            * (u_eff - ab_params["u50_0"].view(b, 1, 1))
         )
-        log_g_ab = (
-            2.0 * ab_params["log_amp"].view(b, 1, 1, -1)
-            + F.logsigmoid(
-                ab_params["beta_on"].view(b, 1, 1, -1)
-                * (u_exp - ab_params["u_on"].view(b, 1, 1, -1))
-            )
-            + F.logsigmoid(
-                -ab_params["beta_dec"].view(b, 1, 1, -1)
-                * (u_exp - (ab_params["u_on"] + ab_params["d_u"]).view(b, 1, 1, -1))
-            )
-            - log_s_peak_ab.view(b, 1, 1, -1)
-        ).masked_fill(~active_mask.view(b, 1, 1, -1), -60.0)
-        log_g_ab = torch.cat([log_g0.unsqueeze(-1), log_g_ab[..., 1:]], dim=-1)
+
+        h_basis = ab_params["h_basis"]
+        r_ce = self.config.ce_basis_rank
+        d_ce = self.config.ce_frag_dim
+        h_basis_t = h_basis.permute(0, 2, 1, 3).contiguous().view(b, r_ce, k_act * d_ce)
+        log_amp_base = ab_params["log_amp_base"]
+        car_base = ab_params["car_base"]
+        dh_base = ab_params["dh_base"]
 
         if use_channel_c:
             c_valid = batch["c_valid_mask"]
             idx_c = batch["c_scatter_idx"].view(b, 1, -1).expand(b, s, -1)
-            log_s_peak_c = (
-                F.logsigmoid(0.5 * c_params["beta_on"] * c_params["d_u"])
-                + F.logsigmoid(0.5 * c_params["beta_dec"] * c_params["d_u"])
-            ).clamp(min=-3.0)
-            log_g_c = (
-                2.0 * c_params["log_amp"].view(b, 1, 1, -1)
-                + F.logsigmoid(
-                    c_params["beta_on"].view(b, 1, 1, -1)
-                    * (u_exp - c_params["u_on"].view(b, 1, 1, -1))
-                )
-                + F.logsigmoid(
-                    -c_params["beta_dec"].view(b, 1, 1, -1)
-                    * (u_exp - (c_params["u_on"] + c_params["d_u"]).view(b, 1, 1, -1))
-                )
-                - log_s_peak_c.view(b, 1, 1, -1)
-            ).masked_fill(~c_valid.view(b, 1, 1, -1), -60.0)
+            c_log_base = c_params["log_amp_base"]
+            c_basis_t = c_params["c_basis"].transpose(1, 2).contiguous()
 
         p_lin = torch.zeros((b, s, max_p), dtype=torch.float32, device=device)
         p_lin_c = torch.zeros((b, s, max_p), dtype=torch.float32, device=device)
         for e_idx in range(e_steps):
+            w_ab_e = w_ab[:, :, e_idx].to(h_basis_t.dtype)
+            gamma_e = gamma_ab[:, :, e_idx].to(h_basis_t.dtype).unsqueeze(2)
+            beta_e = beta_ab[:, :, e_idx].to(h_basis_t.dtype).unsqueeze(2)
+            h_e = torch.bmm(w_ab_e, h_basis_t).view(b, s, k_act, d_ce)
+            h_e = F.silu(h_e * (1.0 + gamma_e) + beta_e)
+            ce_out = self.energy_enc.ab_head(h_e).float()
+
+            log_amp_e = (log_amp_base.unsqueeze(1) + ce_out[..., 0]).clamp(-12.0, 6.0)
+            log_g_ab_e = (2.0 * log_amp_e).masked_fill(~active_mask.unsqueeze(1), -60.0)
+            log_g_ab_e = torch.cat(
+                [log_g0[:, :, e_idx : e_idx + 1], log_g_ab_e[..., 1:]], dim=-1
+            )
+
+            car_logits_e = (
+                car_base.unsqueeze(1) + ce_out[..., 1 : 1 + MAX_CARRIERS]
+            ).masked_fill(~car_valid_exp, ATTN_MASK_VAL)
+            log_p_car_e = F.log_softmax(car_logits_e, dim=-1)
+
+            dh_logits_e = (
+                (dh_base.unsqueeze(1) + ce_out[..., 1 + MAX_CARRIERS :])
+                .unsqueeze(3)
+                .expand(b, s, k_act, MAX_CARRIERS, NUM_DH)
+                .masked_fill(~ab_valid_exp, ATTN_MASK_VAL)
+            )
+            log_p_dh_e = F.log_softmax(dh_logits_e, dim=-1)
+
             log_ion_e = (
-                log_g_ab[:, :, e_idx, :, None, None] + log_p_ion.unsqueeze(1)
+                log_g_ab_e[:, :, :, None, None] + log_p_car_e.unsqueeze(-1) + log_p_dh_e
             ).masked_fill(~ab_valid_exp, -60.0)
             max_log_e = log_ion_e.reshape(b, s, -1).amax(dim=-1, keepdim=True)
             if use_channel_c:
+                w_c_e = w_c[:, :, e_idx].to(c_basis_t.dtype)
+                c_delta_e = torch.bmm(w_c_e, c_basis_t).float()
+                log_amp_c_e = (c_log_base.unsqueeze(1) + c_delta_e).clamp(-12.0, 6.0)
+                log_g_c_e = (2.0 * log_amp_c_e).masked_fill(
+                    ~c_valid.unsqueeze(1), -60.0
+                )
                 max_log_e = torch.maximum(
-                    max_log_e, log_g_c[:, :, e_idx].amax(dim=-1, keepdim=True)
+                    max_log_e, log_g_c_e.amax(dim=-1, keepdim=True)
                 )
             max_log_e = max_log_e.detach().clamp(min=-30.0)
 
@@ -1093,9 +1141,7 @@ class SpecFluxModel(nn.Module):
             w_e = w_all[:, :, e_idx]
             if use_channel_c:
                 flux_c_e = (
-                    torch.exp(
-                        (log_g_c[:, :, e_idx] - max_log_e).clamp(min=-40.0, max=0.0)
-                    )
+                    torch.exp((log_g_c_e - max_log_e).clamp(min=-40.0, max=0.0))
                     * c_valid.unsqueeze(1).float()
                 )
                 buf_c = torch.zeros(

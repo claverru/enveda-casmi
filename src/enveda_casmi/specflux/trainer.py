@@ -8,11 +8,7 @@ from torch import nn
 
 from enveda_casmi.modeling.graph_encoder import GraphEncoderConfig
 from enveda_casmi.specflux.losses import stage1_loss, stage2_loss
-from enveda_casmi.specflux.model import (
-    EnergyDepthClassifier,
-    SpecFluxConfig,
-    SpecFluxModel,
-)
+from enveda_casmi.specflux.model import SpecFluxConfig, SpecFluxModel
 from enveda_casmi.specflux.scoring import (
     resolve_batch_energies,
     score_candidate_bundle,
@@ -44,7 +40,6 @@ class SpecFluxLightningModule(ClippedModule):
         self,
         settings: SpecFluxTrainSettings,
         pretrained: bool = True,
-        energy_clf: EnergyDepthClassifier | None = None,
         graph_config: GraphEncoderConfig | None = None,
     ):
         super().__init__()
@@ -52,11 +47,6 @@ class SpecFluxLightningModule(ClippedModule):
         self.model = SpecFluxModel(
             settings.model, pretrained=pretrained, graph_config=graph_config
         )
-        self.energy_clf = energy_clf
-        if self.energy_clf is not None:
-            for p in self.energy_clf.parameters():
-                p.requires_grad_(False)
-            self.energy_clf.eval()
         if settings.stage == 2:
             init_val = math.log(math.expm1(max(settings.tau_init - 0.03, 1e-3)))
             self.raw_tau = nn.Parameter(torch.tensor(init_val, dtype=torch.float32))
@@ -71,14 +61,7 @@ class SpecFluxLightningModule(ClippedModule):
         ce_vals, ce_weights = resolve_batch_energies(
             batch["ce_vals"],
             batch["ce_mask"],
-            batch["instrument_id"],
             batch["activation_id"],
-            batch["obs_mz"],
-            batch["obs_prob"],
-            batch["obs_mask"],
-            batch["precursor_mz"],
-            batch["prec_surv"],
-            energy_clf=self.energy_clf,
             has_missing_ce=batch.get("has_missing_ce"),
         )
         preds = self.model(batch, ce_vals, ce_weights, freeze_channel_c=freeze_c)
@@ -102,14 +85,7 @@ class SpecFluxLightningModule(ClippedModule):
         resolved_ce, resolved_w = resolve_batch_energies(
             ce_vals_b,
             ce_mask_b,
-            gb["instrument_id"],
             gb["activation_id"],
-            obs_mz_b,
-            obs_prob_b,
-            obs_mask_b,
-            precursor_mz_b,
-            prec_surv_b,
-            energy_clf=self.energy_clf,
             has_missing_ce=batch.get("has_missing_ce"),
         )
         preds = self.model(gb, resolved_ce, resolved_w, freeze_channel_c=False)
@@ -145,6 +121,7 @@ class SpecFluxLightningModule(ClippedModule):
             "obs_mz": batch["obs_mz"],
             "obs_prob": batch["obs_prob"],
             "obs_mask": batch["obs_mask"],
+            "precursor_mz": batch["precursor_mz"],
             "tau_m": batch["tau_m"],
             "spec_mask": batch["spec_mask"],
             "prec_surv": batch["prec_surv"],
