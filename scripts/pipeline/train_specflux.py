@@ -1,5 +1,6 @@
 import gc
 import json
+import resource
 import time
 from pathlib import Path
 
@@ -44,6 +45,13 @@ from scripts.pipeline.eval_specflux import (
     load_eval_suites,
     load_glacier_ref,
 )
+
+
+def _raise_nofile_limit(target: int = 65536) -> None:
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = min(target, hard) if hard != resource.RLIM_INFINITY else target
+    if soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
 
 
 def _default_prep_dir(fold: int) -> Path:
@@ -360,6 +368,7 @@ class TrainStage1(BaseModel):
     seed: int = Field(default=42, description="Random seed")
 
     def cli_cmd(self) -> None:
+        _raise_nofile_limit()
         configure_process(4)
         if torch.cuda.is_available():
             torch.cuda.set_per_process_memory_fraction(0.88, 0)
@@ -613,6 +622,7 @@ class TrainStage2(BaseModel):
     seed: int = Field(default=42, description="Random seed")
 
     def cli_cmd(self) -> None:
+        _raise_nofile_limit()
         configure_process(4)
         if torch.cuda.is_available():
             torch.cuda.set_per_process_memory_fraction(0.88, 0)
