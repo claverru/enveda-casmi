@@ -1,0 +1,1052 @@
+import csv
+import gc
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import shutil
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import torch
+from pydantic import Field
+from pydantic_settings import CliApp
+from rdkit import Chem, RDLogger
+from rdkit.Chem import rdMolDescriptors
+
+from enveda_casmi.chemistry import ELEMENTS, formula_counts
+from enveda_casmi.cli import CLISettings, describe
+from enveda_casmi.ranking.cleavage import cleavage_of
+from enveda_casmi.ranking.dataset import (
+    NO_RANK,
+    assemble,
+    collate,
+    heavy_signature,
+    molecule_spectra,
+)
+from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
+from enveda_casmi.specsearch.grammar import metric_and_ik14
+
+ALLOWED_SYMBOLS = frozenset(ELEMENTS)
+CRV2_BATCH = 1
+SEED_BASE = 4308
+HASH_CHUNK = 8 * 1024 * 1024
+
+
+def row_seed(seed: int, fold: int, mid: str, kind: str, index: int) -> int:
+    return int(
+        hashlib.sha256(f"{seed}:{fold}:{mid}:{kind}:{index}".encode()).hexdigest()[:7],
+        16,
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(HASH_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_text(text: str, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, dst)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _check_deadline(deadline: float | None, stage: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.time()
+    if remaining <= 5.0:
+        raise TimeoutError(f"phase4_specsearch: deadline reached before {stage} ({remaining:.1f}s left)")
+    return remaining
+
+
+def _ensure_specflux_import(specflux_dir: Path) -> None:
+    if importlib.util.find_spec("enveda_casmi.specflux") is not None:
+        return
+    import enveda_casmi
+
+    candidates = [
+        specflux_dir / "code" / "enveda_casmi",
+        specflux_dir.parent / "code" / "enveda_casmi",
+    ]
+    for cand in candidates:
+        if (cand / "specflux").is_dir():
+            cand_s = str(cand.resolve())
+            if cand_s not in enveda_casmi.__path__:
+                enveda_casmi.__path__.append(cand_s)
+            os.environ["ENVEDA_SPECFLUX_PKG"] = cand_s
+            return
+    raise ModuleNotFoundError(
+        f"phase4_specsearch: enveda_casmi.specflux not found in sys.path or {specflux_dir}/code/enveda_casmi"
+    )
+
+
+def _heavy_formula_key(mol: Chem.Mol) -> tuple[tuple[int, int], ...]:
+    cnt = Counter(a.GetAtomicNum() for a in mol.GetAtoms() if a.GetAtomicNum() > 1)
+    return tuple(sorted(cnt.items()))
+
+
+def _formula_str_from_vec(vec: np.ndarray) -> str:
+    elems = ("H", "C", "N", "O", "F", "P", "S", "Cl", "Br", "I")
+    m = {e: int(v) for e, v in zip(elems, vec, strict=True) if int(v) > 0}
+    if "C" in m:
+        order = ("C", "H", "Br", "Cl", "F", "I", "N", "O", "P", "S")
+    else:
+        order = ("Br", "Cl", "F", "H", "I", "N", "O", "P", "S")
+    return "".join(f"{e}{m[e] if m[e] > 1 else ''}" for e in order if e in m)
+
+
+def _safe_formula_counts(mol: Chem.Mol) -> tuple[int, ...] | None:
+    if any(a.GetSymbol() not in ALLOWED_SYMBOLS for a in mol.GetAtoms()):
+        return None
+    try:
+        return tuple(int(v) for v in formula_counts(mol).tolist())
+    except KeyError:
+        return None
+
+
+def _load_specflux_queries(test_parquet: Path, wanted: set[str]) -> dict[str, list[dict]]:
+    sc = pl.scan_parquet(test_parquet)
+    names = set(sc.collect_schema().names())
+    cols = [
+        c
+        for c in (
+            "molecule_id",
+            "adduct",
+            "precursor_mz",
+            "instrument_type",
+            "collision_energy_ev",
+            "collision_energy_orig",
+            "ms2_mzs",
+            "ms2_normalized_intensities",
+        )
+        if c in names
+    ]
+    spec_df = (
+        sc.select(cols)
+        .with_columns(pl.col("molecule_id").cast(pl.String))
+        .filter(pl.col("molecule_id").is_in(sorted(wanted)))
+        .collect()
+    )
+    q_by_mid: dict[str, list[dict]] = {}
+    for row in spec_df.iter_rows(named=True):
+        mid = str(row["molecule_id"])
+        add = row.get("adduct") or "[M+H]+"
+        raw_pmz = row.get("precursor_mz")
+        if raw_pmz is None:
+            continue
+        pmz = float(raw_pmz)
+        if not math.isfinite(pmz) or pmz <= 0.0:
+            continue
+        raw_mzs = row.get("ms2_mzs")
+        raw_ints = row.get("ms2_normalized_intensities")
+        if raw_mzs is None or raw_ints is None:
+            continue
+        mzs = np.asarray(raw_mzs, dtype=np.float32)
+        ints = np.asarray(raw_ints, dtype=np.float32)
+        if mzs.ndim != 1 or ints.ndim != 1 or len(mzs) == 0 or len(mzs) != len(ints):
+            continue
+        fin = np.isfinite(mzs) & np.isfinite(ints)
+        if not bool(fin.any()):
+            continue
+        mzs = mzs[fin]
+        ints = ints[fin]
+        inst = str(row.get("instrument_type") or "")
+        ce_ev = row.get("collision_energy_ev") or []
+        ce_orig = str(row.get("collision_energy_orig") or "")
+        act = "EAD" if ("EAD" in ce_orig.upper() or "EAD" in inst.upper()) else "CID"
+        q_by_mid.setdefault(mid, []).append(
+            {
+                "adduct": add,
+                "activation": act,
+                "instrument": inst,
+                "timstof": "tims" in inst.lower(),
+                "precursor_mz": pmz,
+                "mzs": mzs,
+                "intensities": ints,
+                "ce_steps": list(ce_ev),
+            }
+        )
+    return q_by_mid
+
+
+def _load_crv2_fold(checkpoint: Path, experiment: Path, device: torch.device) -> CleavageRanker:
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    cfg = dict(saved["settings"])
+    cfg["experiment"] = str(experiment)
+    with tempfile.NamedTemporaryFile(suffix=".pt") as tmp:
+        torch.save({"config": saved["graph_config"]}, tmp.name)
+        cfg["graph_weights"] = tmp.name
+        options = RankerSettings.model_validate(cfg)
+        model = CleavageRanker(options, pretrained=False)
+    model.load_state_dict(saved["state_dict"], strict=True)
+    return model.to(device).eval()
+
+
+def _score_groups_crv2(
+    groups: list[dict],
+    spec_map: dict,
+    crv2_dir: Path,
+    folds: tuple[int, ...],
+    device: torch.device,
+) -> tuple[dict[tuple[str, int], list[float]], int, float, float]:
+    t0 = time.perf_counter()
+    items = []
+    valid_groups = []
+    for g in groups:
+        mid = g["mid"]
+        if mid not in spec_map:
+            continue
+        cleavages = g["cleavages"]
+        if any(c is None for c in cleavages):
+            continue
+        if len({heavy_signature(c.graph) for c in cleavages}) != 1:
+            continue
+        items.append(
+            assemble(
+                cleavages,
+                spec_map[mid],
+                0,
+                False,
+                np.full(len(cleavages), NO_RANK, np.int32),
+            )
+        )
+        valid_groups.append(g)
+
+    if not items:
+        return {}, 0, 0.0, 0.0
+
+    experiment = crv2_dir / "config" / "baseline.yaml"
+    acc = [np.zeros(len(g["smiles"]), dtype=np.float64) for g in valid_groups]
+    nonfinite = 0
+    infer_s = 0.0
+
+    for fold in folds:
+        model = _load_crv2_fold(
+            crv2_dir / f"fold{fold}" / "cleavage-ranker.pt", experiment, device
+        )
+        t_inf = time.perf_counter()
+        with torch.inference_mode():
+            for start in range(0, len(items), CRV2_BATCH):
+                chunk = items[start : start + CRV2_BATCH]
+                batch = {
+                    k: (v.to(device) if torch.is_tensor(v) else v)
+                    for k, v in collate(chunk).items()
+                }
+                vals, _ = model(batch)
+                for offset in range(len(chunk)):
+                    g_idx = start + offset
+                    k_len = len(valid_groups[g_idx]["smiles"])
+                    arr = vals[offset, :k_len].float().cpu().numpy()
+                    if not np.all(np.isfinite(arr)):
+                        nonfinite += int((~np.isfinite(arr)).sum())
+                    acc[g_idx] += arr / float(len(folds))
+        infer_s += time.perf_counter() - t_inf
+        del model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    scores = {
+        (g["mid"], g["group_id"]): acc[idx].tolist()
+        for idx, g in enumerate(valid_groups)
+    }
+    return scores, nonfinite, round(time.perf_counter() - t0, 2), round(infer_s, 2)
+
+
+def _build_joint_groups(
+    mids: list[str],
+    base_lists: dict[str, list[str]],
+    ss_by_mid: dict[str, list[dict]],
+    e180_only: frozenset[str],
+    min_sf_delta: float,
+    min_sf_raw: float,
+    min_d_bern: float,
+    min_db_rivals: int,
+    max_ss_per_group: int = 5,
+) -> tuple[list[dict], int, float]:
+    t0 = time.perf_counter()
+    joint_groups: list[dict] = []
+    nonfinite_sf = 0
+    key_cache: dict[str, tuple[str | None, str | None]] = {}
+
+    def cached_keys(smi: str) -> tuple[str | None, str | None]:
+        got = key_cache.get(smi)
+        if got is None:
+            got = metric_and_ik14(smi)
+            key_cache[smi] = got
+        return got
+
+    for mid in mids:
+        passing: list[dict] = []
+        for c in ss_by_mid.get(mid, ()):
+            sf_d = float(c.get("sf_delta", float("nan")))
+            sf_r = float(c.get("sf_raw", float("nan")))
+            d_b = float(c.get("d_bern_max", float("nan")))
+            if not (math.isfinite(sf_d) and math.isfinite(sf_r) and math.isfinite(d_b)):
+                nonfinite_sf += 1
+                continue
+            if sf_d >= min_sf_delta and sf_r >= min_sf_raw and d_b >= min_d_bern:
+                passing.append(c)
+        if not passing:
+            continue
+        passing.sort(
+            key=lambda c: (
+                -float(c["sf_delta"]),
+                -float(c["sf_raw"]),
+                -float(c["d_bern_max"]),
+                str(c["smiles"]),
+            )
+        )
+        cand_mfs: set[str] = set()
+        cand_heavy_mfs: set[tuple[tuple[int, int], ...]] = set()
+        cand_parsed: list[tuple[dict, str | None, str, str]] = []
+        for cand in passing:
+            csmi = str(cand["smiles"])
+            mk, rk = cached_keys(csmi)
+            if not rk or (mk and mk in e180_only) or rk in e180_only:
+                continue
+            mol = Chem.MolFromSmiles(csmi)
+            if mol is None:
+                continue
+            mf_str = rdMolDescriptors.CalcMolFormula(mol)
+            cand_mfs.add(mf_str)
+            cand_heavy_mfs.add(_heavy_formula_key(mol))
+            cand_parsed.append((cand, mk, rk, mf_str))
+        if not cand_parsed:
+            continue
+
+        smis = base_lists.get(mid, [])
+        existing_keys: set[str] = set()
+        existing_raw: set[str] = set()
+        db_by_f_sig: dict[tuple[str, tuple], list[tuple[int, str, object]]] = {}
+        for pos, smi in enumerate(smis):
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                continue
+            try:
+                rk_fast = Chem.MolToInchiKey(mol)[:14]
+            except (ValueError, RuntimeError, TypeError):
+                rk_fast = None
+            if rk_fast:
+                existing_raw.add(rk_fast)
+            hkey = _heavy_formula_key(mol)
+            if hkey in cand_heavy_mfs:
+                mk, rk = cached_keys(smi)
+                if mk:
+                    existing_keys.add(mk)
+                if rk:
+                    existing_raw.add(rk)
+            mf_str = rdMolDescriptors.CalcMolFormula(mol)
+            if mf_str not in cand_mfs:
+                continue
+            cl = cleavage_of(smi)
+            if cl is None:
+                continue
+            sig = heavy_signature(cl.graph)
+            db_by_f_sig.setdefault((mf_str, sig), []).append((pos, smi, cl))
+
+        novel_by_f_sig: dict[tuple[str, tuple], list[tuple[dict, object]]] = {}
+        seen_novel: set[str] = set()
+        seen_novel_mk: set[str] = set()
+        for cand, mk, rk, mf_str in cand_parsed:
+            if (mk and mk in existing_keys) or rk in existing_raw:
+                continue
+            if rk in seen_novel or (mk and mk in seen_novel_mk):
+                continue
+            cl = cleavage_of(str(cand["smiles"]))
+            if cl is None:
+                continue
+            sig = heavy_signature(cl.graph)
+            if len(db_by_f_sig.get((mf_str, sig), ())) < min_db_rivals:
+                continue
+            seen_novel.add(rk)
+            if mk:
+                seen_novel_mk.add(mk)
+            lst = novel_by_f_sig.setdefault((mf_str, sig), [])
+            if len(lst) < max_ss_per_group:
+                rec = dict(cand)
+                rec["key"] = mk or rk
+                rec["raw_ik14"] = rk
+                lst.append((rec, cl))
+
+        for gid, ((mf_str, sig), ss_pairs) in enumerate(sorted(novel_by_f_sig.items())):
+            db_rows = db_by_f_sig[(mf_str, sig)]
+            db_cap = max(min_db_rivals, 25 - len(ss_pairs))
+            db_slice = db_rows[:db_cap]
+            if len(db_slice) < min_db_rivals:
+                continue
+            joint_groups.append(
+                {
+                    "mid": mid,
+                    "group_id": gid,
+                    "mf": mf_str,
+                    "n_db": len(db_slice),
+                    "smiles": [s for _, s, _ in db_slice] + [p[0]["smiles"] for p in ss_pairs],
+                    "cleavages": [cl for _, _, cl in db_slice] + [p[1] for p in ss_pairs],
+                    "ss_meta": [p[0] for p in ss_pairs],
+                }
+            )
+    return joint_groups, nonfinite_sf, round(time.perf_counter() - t0, 2)
+
+
+def _pick_best_candidate(
+    rows: list[dict],
+    sf_min: float,
+    sf_raw_min: float,
+    d_bern_min: float,
+    cr_rel_tau: float,
+    min_db_rivals: int,
+) -> dict | None:
+    pool = [
+        c
+        for c in rows
+        if c.get("op") != "rgroup_graft"
+        and int(c.get("n_db", 0)) >= min_db_rivals
+        and float(c["sf_delta"]) >= sf_min
+        and float(c["sf_raw"]) >= sf_raw_min
+        and float(c["d_bern_max"]) >= d_bern_min
+        and float(c["rel_margin"]) >= cr_rel_tau
+    ]
+    if not pool:
+        return None
+    pool.sort(
+        key=lambda r: (
+            -(
+                float(r["rel_margin"])
+                + 6.0 * float(r["sf_delta"])
+                + 0.1 * float(r["d_bern_max"])
+            ),
+            -float(r["sf_raw"]),
+            -int(r.get("n_seeds", 0)),
+            str(r["smiles"]),
+        )
+    )
+    return pool[0]
+
+
+def _read_submission(path: Path) -> tuple[list[str], dict[str, list[str]]]:
+    order: list[str] = []
+    lists: dict[str, list[str]] = {}
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f, strict=True):
+            mid = str(row["molecule_id"])
+            smis = [s for s in row["smiles"].split(";") if s]
+            if not smis:
+                raise ValueError(f"phase4_specsearch: empty submission list for {mid}")
+            order.append(mid)
+            lists[mid] = smis
+    return order, lists
+
+
+def _write_submission(order: list[str], lists: dict[str, list[str]], dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["molecule_id", "smiles"])
+        for mid in order:
+            w.writerow([mid, ";".join(lists[mid])])
+    os.replace(tmp, dst)
+
+
+class Phase4SpecSearchCLI(CLISettings):
+    model_config = describe(
+        "Standalone Phase-4 SpecSearch runner with 3-modality guard, parent-first arbitration, and OFF parity"
+    )
+
+    test: Path = Field(description="Path to test.parquet")
+    submission_in: Path = Field(description="Input submission CSV (post-E-288)")
+    submission_out: Path = Field(description="Output submission CSV")
+    audit_in: Path = Field(description="Input common25_audit.csv with library_max")
+    fpmax_npz: Path = Field(description="Input E-288 safe_inputs.npz with 5-fold FP-Max probs and formulas")
+    e180_keys: Path = Field(description="JSON list of Enveda-180-only keys")
+    ref_dir: Path = Field(description="Path to class3-index-v1 directory")
+    specflux_dir: Path = Field(description="Path to specflux-w4-5fold dataset directory")
+    crv2_dir: Path = Field(description="Path to cleavage-ranker-v2-5fold dataset directory")
+    out: Path = Field(description="Output directory for audit CSV and status JSON")
+    parent_audit_in: Path | None = Field(default=None, description="Optional E-288 phase4_safe_audit.csv for parent-first arbitration")
+    enabled: bool = Field(default=True, description="Disable with --no-enabled for exact byte-for-byte parity")
+    deadline: float | None = Field(default=None, description="Optional Unix timestamp deadline")
+    lib_tau: float = Field(default=0.825, description="C1 library lock threshold")
+    smoke_max_mols: int = Field(default=50, ge=0, description="Run GPU smoke on all active mols when <= this")
+    folds: tuple[int, ...] = Field(default=(0, 1, 2, 3, 4), min_length=1, description="SpecFlux and CRv2 folds")
+    workers: int = Field(default=4, ge=1, le=8, description="CPU worker processes")
+    threads: int = Field(default=4, ge=1, description="Torch CPU threads")
+    seed: int = Field(default=SEED_BASE, description="Deterministic base seed")
+    d1_budget: int = Field(default=42, ge=8, le=120, description="Max depth-1 candidates scored by SpecFlux per molecule")
+    bo_quota: int = Field(default=8, ge=0, le=32, description="Max bond-order candidates in depth-1 budget")
+    alt_quota: int = Field(default=5, ge=0, le=16, description="Max alt-formula candidates in depth-1 budget")
+    top_k_out: int = Field(default=5, ge=1, le=12, description="Finalists kept after fold-0 SpecFlux")
+    pf1_min_prob: float = Field(default=0.05, ge=0.0, le=1.0, description="Minimum FP-Max formula probability for alt seeds")
+    sf_min: float = Field(default=0.0, description="Minimum 5-fold SpecFlux delta vs base seeds")
+    sf_raw_min: float = Field(default=0.50, description="Minimum 5-fold SpecFlux raw score")
+    d_bern_min: float = Field(default=-12.0, description="Minimum FP-Max Bernoulli log-odds delta vs base seeds")
+    cr_rel_tau: float = Field(default=0.15, description="Minimum 5-fold CRv2 margin vs best same-formula DB rival")
+    min_db_rivals: int = Field(default=2, ge=1, description="Minimum same-formula same-signature DB rivals")
+    r2_tau: float | None = Field(default=None, description="Optional CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
+
+    def cli_cmd(self) -> None:
+        status = run_phase4_specsearch(self)
+        print(json.dumps(status, indent=2), flush=True)
+
+
+def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
+    t_start = time.perf_counter()
+    RDLogger.DisableLog("rdApp.*")
+    torch.set_num_threads(cfg.threads)
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+
+    cfg.out.mkdir(parents=True, exist_ok=True)
+    if not cfg.submission_in.is_file():
+        raise FileNotFoundError(f"phase4_specsearch: missing submission_in: {cfg.submission_in}")
+
+    if not cfg.enabled:
+        _atomic_copy(cfg.submission_in, cfg.submission_out)
+        sha_in = _sha256_file(cfg.submission_in)
+        sha_out = _sha256_file(cfg.submission_out)
+        if sha_in != sha_out:
+            raise RuntimeError("phase4_specsearch: OFF parity copy SHA-256 mismatch")
+        status = {
+            "ok": True,
+            "enabled": False,
+            "parity_sha256": sha_out,
+            "live_inserted": 0,
+            "seconds": round(time.perf_counter() - t_start, 2),
+        }
+        _atomic_write_text(
+            json.dumps(status, indent=2) + "\n", cfg.out / "phase4_specsearch_status.json"
+        )
+        return status
+
+    for p in (
+        cfg.test,
+        cfg.audit_in,
+        cfg.fpmax_npz,
+        cfg.e180_keys,
+        cfg.ref_dir / "reference.parquet",
+        cfg.ref_dir / "formulas.npy",
+        cfg.ref_dir / "bits.npy",
+        cfg.ref_dir / "offsets.npy",
+        cfg.crv2_dir / "config" / "baseline.yaml",
+    ):
+        if not p.is_file():
+            raise FileNotFoundError(f"phase4_specsearch: missing required input: {p}")
+
+    _ensure_specflux_import(cfg.specflux_dir)
+    from enveda_casmi.specflux.inference import SpecFluxPredictor
+    from enveda_casmi.specsearch.search import (
+        CORE_DELTAS,
+        FastRefIndex,
+        rescore_finalists_multifold,
+        run_specsearch_batch,
+    )
+
+    e180_raw = json.loads(cfg.e180_keys.read_text(encoding="utf-8"))
+    e180_only = frozenset(str(x) for x in e180_raw)
+    if len(e180_only) < 100_000:
+        raise RuntimeError(f"phase4_specsearch: suspiciously small e180_only set ({len(e180_only)})")
+
+    sub_order, sub_lists = _read_submission(cfg.submission_in)
+
+    lib_max: dict[str, float] = {}
+    with cfg.audit_in.open(newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f, strict=True):
+            mid = str(row["molecule_id"])
+            try:
+                lib_max[mid] = float(row["library_max"])
+            except (ValueError, TypeError):
+                lib_max[mid] = float("nan")
+
+    parent_fired: set[str] = set()
+    if cfg.parent_audit_in is not None:
+        if not cfg.parent_audit_in.is_file():
+            raise FileNotFoundError(f"phase4_specsearch: missing parent_audit_in: {cfg.parent_audit_in}")
+        with cfg.parent_audit_in.open(newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f, strict=True):
+                mid = str(row["molecule_id"])
+                wi = int(row.get("would_insert") or 0)
+                al = int(row.get("applied_live") or 0)
+                if wi > 0 or al > 0:
+                    parent_fired.add(mid)
+
+    active_order = [m for m in sub_order if m in lib_max]
+    open_ids = [
+        m
+        for m in active_order
+        if not (math.isfinite(lib_max[m]) and lib_max[m] >= cfg.lib_tau)
+    ]
+    open_set = set(open_ids)
+    is_smoke = len(active_order) <= cfg.smoke_max_mols
+    eligible_ids = [m for m in open_ids if m not in parent_fired]
+    run_ids = list(active_order) if is_smoke else list(eligible_ids)
+
+    if not run_ids:
+        _atomic_copy(cfg.submission_in, cfg.submission_out)
+        status = {
+            "ok": True,
+            "enabled": True,
+            "is_smoke": is_smoke,
+            "molecules": len(sub_order),
+            "open_mols": len(open_ids),
+            "parent_skipped": len(open_set & parent_fired),
+            "run_mols": 0,
+            "live_inserted": 0,
+            "smoke_would_insert": 0,
+            "r12_changed": 0,
+            "r1_changed": 0,
+            "c1_changed": 0,
+            "parent_changed": 0,
+            "dup_viol": 0,
+            "e180_viol": 0,
+            "nonfinite_fp": 0,
+            "nonfinite_sf": 0,
+            "nonfinite_crv2": 0,
+            "seconds": round(time.perf_counter() - t_start, 2),
+            "stages": {},
+        }
+        _atomic_write_text(
+            json.dumps(status, indent=2) + "\n", cfg.out / "phase4_specsearch_status.json"
+        )
+        return status
+
+    stages: dict[str, dict | float] = {}
+    _check_deadline(cfg.deadline, "load_inputs")
+    t_load = time.perf_counter()
+
+    inp = np.load(cfg.fpmax_npz, allow_pickle=True)
+    inp_mids = [str(x) for x in inp["molecule_ids"]]
+    inp_pos = {m: i for i, m in enumerate(inp_mids)}
+    raw_probs = inp["refiner_probs"].astype(np.float32)
+    fp_5f = raw_probs.mean(axis=0) if raw_probs.ndim == 3 else raw_probs
+    f_arr = inp["formulas"]
+    f_probs = inp["formula_probs"]
+
+    ref = pl.read_parquet(cfg.ref_dir / "reference.parquet")
+    ref_f = np.load(cfg.ref_dir / "formulas.npy")
+    ref_bits = np.load(cfg.ref_dir / "bits.npy")
+    ref_off = np.load(cfg.ref_dir / "offsets.npy")
+    ref_idx = FastRefIndex(
+        ref_f,
+        ref_bits,
+        ref_off,
+        ref["smiles"].to_list(),
+        ref["ik14"].to_list(),
+        ref["metric_key"].to_list(),
+        set(),
+    )
+    q_sf = _load_specflux_queries(cfg.test, set(run_ids))
+    stages["load_inputs_s"] = round(time.perf_counter() - t_load, 2)
+
+    _check_deadline(cfg.deadline, "prepare_specs")
+    if not cfg.folds:
+        raise ValueError("phase4_specsearch: folds must be non-empty")
+
+    t_prep = time.perf_counter()
+    run_seed = row_seed(cfg.seed, 0, f"{len(run_ids)}:{run_ids[0]}", "specsearch", 0)
+    torch.manual_seed(run_seed)
+    np.random.seed(run_seed)
+    specs: list[dict] = []
+    mol_seeds: dict[str, int] = {}
+    nonfinite_fp = 0
+    for idx_m, mid in enumerate(run_ids):
+        mol_seeds[mid] = row_seed(cfg.seed, 0, mid, "specsearch", idx_m)
+        pos = inp_pos.get(mid)
+        if pos is None:
+            continue
+        p_vec = fp_5f[pos]
+        if not np.all(np.isfinite(p_vec)):
+            nonfinite_fp += 1
+            continue
+        s98_list = sub_lists.get(mid, [])
+        if not s98_list:
+            continue
+        pf0_t: tuple[int, ...] | None = None
+        target_mf = ""
+        m0 = Chem.MolFromSmiles(s98_list[0])
+        if m0 is not None:
+            pf0_t = _safe_formula_counts(m0)
+            if pf0_t is not None:
+                target_mf = rdMolDescriptors.CalcMolFormula(m0)
+        if pf0_t is None:
+            pf0_vec = f_arr[pos][0]
+            pf0_t = tuple(int(v) for v in pf0_vec.tolist())
+            target_mf = _formula_str_from_vec(pf0_vec)
+        if not target_mf or sum(pf0_t) <= 0:
+            continue
+
+        excl_smis: list[str] = []
+        same_seeds: list[tuple[str, str]] = []
+        seen_s: set[str] = set()
+        for s in s98_list:
+            cm = Chem.MolFromSmiles(s)
+            if cm is None:
+                continue
+            Chem.RemoveStereochemistry(cm)
+            cs = Chem.MolToSmiles(cm, isomericSmiles=False)
+            excl_smis.append(cs)
+            if (
+                len(same_seeds) < 6
+                and rdMolDescriptors.CalcMolFormula(cm) == target_mf
+                and cs not in seen_s
+            ):
+                same_seeds.append((cs, "s98_list"))
+                seen_s.add(cs)
+        for s in ref_idx.top_same(p_vec, pf0_t, 4):
+            if s not in seen_s:
+                same_seeds.append((s, "db_same"))
+                seen_s.add(s)
+
+        delta_seeds = ref_idx.select_per_delta(
+            p_vec, pf0_t, per_delta_cos=2, per_delta_bern=2
+        )
+        alt_same_seeds: list[str] = []
+        for s in s98_list[:4]:
+            cm = Chem.MolFromSmiles(s)
+            if cm is None:
+                continue
+            Chem.RemoveStereochemistry(cm)
+            cs = Chem.MolToSmiles(cm, isomericSmiles=False)
+            if cs not in seen_s and cs not in alt_same_seeds:
+                alt_same_seeds.append(cs)
+        alt_delta_seeds: list[tuple[str, str, str]] = []
+        alt_seen_t: set[tuple[int, ...]] = {pf0_t}
+        for k_alt in range(min(3, len(f_arr[pos]))):
+            if float(f_probs[pos][k_alt]) < cfg.pf1_min_prob:
+                continue
+            cand_t = tuple(int(v) for v in f_arr[pos][k_alt].tolist())
+            if cand_t in alt_seen_t or sum(cand_t) == 0:
+                continue
+            alt_seen_t.add(cand_t)
+            cand_mf = _formula_str_from_vec(f_arr[pos][k_alt])
+            if len(alt_seen_t) <= 3:
+                for s_alt in ref_idx.top_same(p_vec, cand_t, 4):
+                    if s_alt not in seen_s and s_alt not in alt_same_seeds:
+                        alt_same_seeds.append(s_alt)
+                for dsmi, dname in ref_idx.select_per_delta(
+                    p_vec,
+                    cand_t,
+                    per_delta_cos=2,
+                    per_delta_bern=2,
+                    sec_cos=0,
+                    sec_bern=0,
+                    deltas=CORE_DELTAS,
+                ):
+                    alt_delta_seeds.append((dsmi, dname, cand_mf))
+
+        specs.append(
+            {
+                "mid": mid,
+                "target_mf": target_mf,
+                "pf0": pf0_t,
+                "pred_fp": p_vec,
+                "queries": q_sf.get(mid, []),
+                "same_seeds": same_seeds,
+                "excl_smis": excl_smis,
+                "base_bern_smis": s98_list[:6],
+                "alt_same_seeds": alt_same_seeds,
+                "delta_seeds": delta_seeds,
+                "alt_delta_seeds": alt_delta_seeds,
+            }
+        )
+    stages["prepare_specs_s"] = round(time.perf_counter() - t_prep, 2)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    folds_list = list(cfg.folds)
+    sf_paths = [cfg.specflux_dir / f"fold-{k}.pt" for k in folds_list]
+    for p in sf_paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"phase4_specsearch: missing SpecFlux weight: {p}")
+
+    _check_deadline(cfg.deadline, "specsearch_d1_sf")
+    sf_pred = SpecFluxPredictor.load(sf_paths, device=device, use_fp16=True)
+    ss_out, ss_stats = run_specsearch_batch(
+        specs,
+        sf_pred,
+        workers=cfg.workers,
+        d1_budget=cfg.d1_budget,
+        bo_quota=cfg.bo_quota,
+        alt_quota=cfg.alt_quota,
+        graft_quota=0,
+        top_k_out=cfg.top_k_out,
+        use_missing_token=True,
+        rg_index=None,
+    )
+    stages["specsearch_d1"] = ss_stats
+
+    _check_deadline(cfg.deadline, "specflux_5fold")
+    sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
+        specs,
+        ss_out,
+        sf_pred,
+        model_indices=list(range(len(folds_list))),
+        min_sf1_delta=min(cfg.sf_min - 0.05, -0.05),
+        workers=cfg.workers,
+        use_missing_token=True,
+        min_sf1_raw=max(0.0, cfg.sf_raw_min - 0.05),
+        min_d_bern=cfg.d_bern_min,
+        graft_sf1_min=min(cfg.sf_min - 0.05, -0.05),
+    )
+    stages["specflux_multifold"] = {
+        "mols": sf5_n,
+        "cpu_s": round(sf5_cpu_s, 2),
+        "gpu_s": round(sf5_gpu_s, 2),
+    }
+
+    del sf_pred
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    _check_deadline(cfg.deadline, "build_joint_groups")
+    joint_groups, nonfinite_sf, grp_s = _build_joint_groups(
+        run_ids,
+        sub_lists,
+        ss_out,
+        e180_only,
+        min_sf_delta=cfg.sf_min,
+        min_sf_raw=cfg.sf_raw_min,
+        min_d_bern=cfg.d_bern_min,
+        min_db_rivals=cfg.min_db_rivals,
+        max_ss_per_group=cfg.top_k_out,
+    )
+    stages["prepare_joint_crv2"] = {
+        "wall_s": grp_s,
+        "joint_groups": len(joint_groups),
+        "nonfinite_sf": nonfinite_sf,
+    }
+
+    _check_deadline(cfg.deadline, "crv2_5fold")
+    cr_scores: dict[tuple[str, int], list[float]] = {}
+    nonfinite_crv2 = 0
+    cr_wall_s = 0.0
+    cr_inf_s = 0.0
+    if joint_groups:
+        needed_mids = sorted({g["mid"] for g in joint_groups})
+        spec_map = molecule_spectra(cfg.test, molecules=needed_mids)
+        cr_scores, nonfinite_crv2, cr_wall_s, cr_inf_s = _score_groups_crv2(
+            joint_groups, spec_map, cfg.crv2_dir, cfg.folds, device
+        )
+    if nonfinite_crv2 != 0:
+        raise RuntimeError(f"phase4_specsearch: non-finite logits in CRv2 ({nonfinite_crv2})")
+    stages["crv2_multifold"] = {
+        "wall_s": cr_wall_s,
+        "infer_s": cr_inf_s,
+        "groups_scored": len(cr_scores),
+        "nonfinite": nonfinite_crv2,
+    }
+
+    by_mid: dict[str, list[dict]] = {}
+    for g in joint_groups:
+        sc = cr_scores.get((g["mid"], g["group_id"]))
+        if sc is None:
+            continue
+        n_db = int(g["n_db"])
+        db_best = float(max(sc[:n_db]))
+        for off, meta in enumerate(g["ss_meta"]):
+            cr_val = float(sc[n_db + off])
+            rec = dict(meta)
+            rec["n_db"] = n_db
+            rec["cr_val"] = cr_val
+            rec["db_best_cr"] = db_best
+            rec["rel_margin"] = cr_val - db_best
+            by_mid.setdefault(g["mid"], []).append(rec)
+
+    out_lists = {m: list(sub_lists[m]) for m in sub_order}
+    inserted_smiles: dict[str, str] = {}
+    inserted_pos: dict[str, int] = {}
+    audit_rows: list[dict] = []
+    live_inserted = 0
+    smoke_would_insert = 0
+
+    for mid in run_ids:
+        rows_m = by_mid.get(mid, [])
+        pick = _pick_best_candidate(
+            rows_m,
+            sf_min=cfg.sf_min,
+            sf_raw_min=cfg.sf_raw_min,
+            d_bern_min=cfg.d_bern_min,
+            cr_rel_tau=cfg.cr_rel_tau,
+            min_db_rivals=cfg.min_db_rivals,
+        )
+        best_any = (
+            max(rows_m, key=lambda r: float(r["rel_margin"])) if rows_m else None
+        )
+        is_open = mid in open_set
+        is_parent_fired = mid in parent_fired
+        would_insert = pick is not None and not is_parent_fired
+        applied_live = False
+        seat = 0
+        if would_insert:
+            smoke_would_insert += 1
+            if is_open:
+                seat = (
+                    2
+                    if (cfg.r2_tau is not None and float(pick["rel_margin"]) >= cfg.r2_tau)
+                    else 3
+                )
+                old = out_lists[mid]
+                ins_idx = min(seat - 1, len(old))
+                out_lists[mid] = (old[:ins_idx] + [pick["smiles"]] + old[ins_idx:])[:25]
+                inserted_smiles[mid] = str(pick["smiles"])
+                inserted_pos[mid] = ins_idx
+                applied_live = True
+                live_inserted += 1
+
+        show = pick if pick is not None else best_any
+        audit_rows.append(
+            {
+                "molecule_id": mid,
+                "row_seed": mol_seeds.get(mid, 0),
+                "is_open": int(is_open),
+                "parent_fired": int(is_parent_fired),
+                "library_max": ""
+                if not math.isfinite(lib_max.get(mid, float("nan")))
+                else round(lib_max[mid], 5),
+                "n_scored": len(rows_m),
+                "best_key": show["key"] if show else "",
+                "best_raw_ik14": show["raw_ik14"] if show else "",
+                "best_smiles": show["smiles"] if show else "",
+                "best_op": show["op"] if show else "",
+                "best_src": show["src"] if show else "",
+                "best_n_db": int(show["n_db"]) if show else 0,
+                "best_sf_raw": round(float(show["sf_raw"]), 4) if show else "",
+                "best_sf_delta": round(float(show["sf_delta"]), 4) if show else "",
+                "best_d_bern_max": round(float(show["d_bern_max"]), 3) if show else "",
+                "best_cr5": round(float(show["cr_val"]), 4) if show else "",
+                "db_best_cr5": round(float(show["db_best_cr"]), 4) if show else "",
+                "best_rel_margin": round(float(show["rel_margin"]), 4) if show else "",
+                "would_insert": int(would_insert),
+                "applied_live": int(applied_live),
+                "insert_seat": seat,
+            }
+        )
+
+    r12_changed = 0
+    r1_changed = 0
+    c1_changed = 0
+    parent_changed = 0
+    dup_viol = 0
+    e180_viol = 0
+    for mid in sub_order:
+        old = sub_lists[mid]
+        new = out_lists[mid]
+        ins_smi = inserted_smiles.get(mid)
+        expected_len = min(25, len(old) + (1 if ins_smi else 0))
+        if len(new) != expected_len:
+            raise RuntimeError(
+                f"phase4_specsearch: list length mismatch for {mid}: {len(old)} -> {len(new)} (expected {expected_len})"
+            )
+        if new[:1] != old[:1]:
+            r1_changed += 1
+        if cfg.r2_tau is None and new[: min(2, len(old))] != old[: min(2, len(old))]:
+            r12_changed += 1
+        if mid not in open_set and new != old:
+            c1_changed += 1
+        if mid in parent_fired and new != old:
+            parent_changed += 1
+        if ins_smi is not None:
+            ins_mol = Chem.MolFromSmiles(ins_smi)
+            ins_mk, ins_rk = metric_and_ik14(ins_smi)
+            if ins_mol is None or not ins_rk:
+                raise RuntimeError(f"phase4_specsearch: invalid inserted smiles for {mid}")
+            if (ins_mk and ins_mk in e180_only) or ins_rk in e180_only:
+                e180_viol += 1
+            ins_hkey = _heavy_formula_key(ins_mol)
+            ins_pos = inserted_pos[mid]
+            for j_pos, s in enumerate(new):
+                if j_pos == ins_pos:
+                    continue
+                om = Chem.MolFromSmiles(s)
+                if om is None:
+                    continue
+                try:
+                    ork = Chem.MolToInchiKey(om)[:14]
+                except (ValueError, RuntimeError, TypeError):
+                    ork = None
+                if ork and ork == ins_rk:
+                    dup_viol += 1
+                    break
+                if _heavy_formula_key(om) == ins_hkey:
+                    omk, ork2 = metric_and_ik14(s)
+                    if (ins_mk and omk == ins_mk) or (ork2 and ork2 == ins_rk):
+                        dup_viol += 1
+                        break
+
+    if r1_changed or r12_changed or c1_changed or parent_changed or dup_viol or e180_viol:
+        raise RuntimeError(
+            f"phase4_specsearch invariant violation: r1={r1_changed} r12={r12_changed} "
+            f"c1={c1_changed} parent={parent_changed} dup={dup_viol} e180={e180_viol}"
+        )
+
+    _write_submission(sub_order, out_lists, cfg.submission_out)
+
+    audit_path = cfg.out / "phase4_specsearch_audit.csv"
+    tmp_aud = audit_path.with_name(f".{audit_path.name}.tmp")
+    with tmp_aud.open("w", newline="", encoding="utf-8") as f:
+        cols = list(audit_rows[0].keys())
+        w = csv.DictWriter(f, fieldnames=cols, lineterminator="\n")
+        w.writeheader()
+        w.writerows(audit_rows)
+    os.replace(tmp_aud, audit_path)
+
+    status = {
+        "ok": True,
+        "enabled": True,
+        "is_smoke": is_smoke,
+        "molecules": len(sub_order),
+        "open_mols": len(open_ids),
+        "parent_skipped": len(open_set & parent_fired),
+        "run_mols": len(run_ids),
+        "live_inserted": live_inserted,
+        "smoke_would_insert": smoke_would_insert,
+        "r1_changed": r1_changed,
+        "r12_changed": r12_changed,
+        "c1_changed": c1_changed,
+        "parent_changed": parent_changed,
+        "dup_viol": dup_viol,
+        "e180_viol": e180_viol,
+        "nonfinite_fp": nonfinite_fp,
+        "nonfinite_sf": nonfinite_sf,
+        "nonfinite_crv2": nonfinite_crv2,
+        "config": {
+            "lib_tau": cfg.lib_tau,
+            "d1_budget": cfg.d1_budget,
+            "bo_quota": cfg.bo_quota,
+            "alt_quota": cfg.alt_quota,
+            "top_k_out": cfg.top_k_out,
+            "sf_min": cfg.sf_min,
+            "sf_raw_min": cfg.sf_raw_min,
+            "d_bern_min": cfg.d_bern_min,
+            "cr_rel_tau": cfg.cr_rel_tau,
+            "min_db_rivals": cfg.min_db_rivals,
+            "r2_tau": cfg.r2_tau,
+        },
+        "seconds": round(time.perf_counter() - t_start, 2),
+        "stages": stages,
+    }
+    _atomic_write_text(
+        json.dumps(status, indent=2) + "\n", cfg.out / "phase4_specsearch_status.json"
+    )
+    return status
+
+
+if __name__ == "__main__":
+    CliApp.run(Phase4SpecSearchCLI)

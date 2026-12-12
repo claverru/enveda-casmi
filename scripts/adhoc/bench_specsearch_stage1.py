@@ -287,17 +287,17 @@ def _build_joint_groups(
         existing_raw: set[str] = set()
         db_by_f_sig: dict[tuple[str, tuple], list[tuple[int, str, object]]] = {}
         for pos, smi in enumerate(smis):
-            mk, rk = metric_and_ik14(smi)
-            if mk:
-                existing_keys.add(mk)
-            if rk:
-                existing_raw.add(rk)
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 continue
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             if mf_str not in cand_mfs:
                 continue
+            mk, rk = metric_and_ik14(smi)
+            if mk:
+                existing_keys.add(mk)
+            if rk:
+                existing_raw.add(rk)
             cl = cleavage_of(smi)
             if cl is None:
                 continue
@@ -1002,7 +1002,7 @@ class Stage1BenchCLI(CLISettings):
                 return None
             pool.sort(
                 key=lambda r: (
-                    -(r["rel_margin"] + 6.0 * r["sf_delta"]),
+                    -(r["rel_margin"] + 6.0 * r["sf_delta"] + 0.1 * float(r.get("d_bern_max", 0.0))),
                     -r["sf_raw"],
                     -r["n_seeds"],
                 )

@@ -1,10 +1,20 @@
+import math
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from multiprocessing import get_context
 
 import numpy as np
 from rdkit import Chem, RDLogger
 from scipy import sparse
+
+if os.environ.get("ENVEDA_SPECFLUX_PKG"):
+    import enveda_casmi as _ec_pkg
+
+    _sf_pkg = os.environ["ENVEDA_SPECFLUX_PKG"]
+    if _sf_pkg not in _ec_pkg.__path__:
+        _ec_pkg.__path__.append(_sf_pkg)
 
 from enveda_casmi.specflux import inference as _sf_inf
 from enveda_casmi.specflux.chemistry import (
@@ -285,7 +295,13 @@ def _expand_d1_one(task: dict) -> dict:
 
     pnorm = float(np.linalg.norm(pred_fp)) + 1e-8
     lo = bernoulli_log_odds(pred_fp)
-    seed_set = {s for s, _ in same_seeds} | set(alt_same_seeds)
+    excl_smis = task.get("excl_smis")
+    if excl_smis is not None:
+        seed_set = set(excl_smis)
+    else:
+        seed_set = {s for s, src in same_seeds if src not in ("digress", "safe", "msgpt")} | set(
+            alt_same_seeds
+        )
     base_bern_smis = task.get("base_bern_smis") or [s for s, _ in same_seeds[:6]]
     base_fp_bern = -1e9
     for bs in base_bern_smis[:6]:
@@ -295,7 +311,7 @@ def _expand_d1_one(task: dict) -> dict:
             base_fp_bern = max(base_fp_bern, b_bern)
 
     cands: dict[str, dict] = {}
-    bo_map: dict[str, tuple[int, float]] = {}
+    bo_map: dict[str, float] = {}
     buckets: list[list[tuple[float, str]]] = []
 
     def score_and_record(
@@ -337,10 +353,9 @@ def _expand_d1_one(task: dict) -> dict:
         ):
             val = score_and_record(es, pm, src, "bond_order", sub, smi)
             if val is not None:
-                pri = 1 if sub in ("bo_allyl", "bo_vinylogous") else 0
                 prev = bo_map.get(es)
-                if prev is None or (pri, val) > prev:
-                    bo_map[es] = (pri, val)
+                if prev is None or val > prev:
+                    bo_map[es] = val
         p_map: dict[str, float] = {}
         for es, sub, pm in op_bridge_and_pendant(
             work,
@@ -436,7 +451,7 @@ def _expand_d1_one(task: dict) -> dict:
                 "n_seeds": len(meta["parents"]),
                 "fp_cos": meta["fp_cos"],
                 "fp_bern": meta["fp_bern"],
-                "d_bern_max": float(meta["fp_bern"] - base_fp_bern) if base_fp_bern > -1e8 else 0.0,
+                "d_bern_max": float(meta["fp_bern"] - base_fp_bern) if base_fp_bern > -1e8 else -1e9,
                 "depth": 1,
             }
         )
@@ -448,7 +463,7 @@ def _expand_d1_one(task: dict) -> dict:
                 if len(selected) >= d1_budget:
                     break
 
-    bo_ranked = sorted(bo_map.items(), key=lambda r: (-r[1][0], -r[1][1]))
+    bo_ranked = sorted(bo_map.items(), key=lambda r: -r[1])
     for esmi, _ in bo_ranked[: min(bo_quota, max(0, d1_budget - len(selected)))]:
         if esmi not in sel_set:
             add_selected(esmi)
@@ -583,6 +598,7 @@ def score_molecules_specflux_batched(
     if workers > 1 and len(l_tasks) > 32:
         with ProcessPoolExecutor(
             max_workers=workers,
+            mp_context=get_context("spawn"),
             initializer=_init_sf_layout_worker,
             initargs=(vocabs_by_model,),
         ) as ex:
@@ -627,6 +643,9 @@ def score_molecules_specflux_batched(
         per_mol_valid: dict[str, np.ndarray] = {
             mid: np.ones(len(smis), dtype=bool) for mid, smis, _ in mol_cands
         }
+        per_mol_nonfinite: dict[str, np.ndarray] = {
+            mid: np.zeros(len(smis), dtype=bool) for mid, smis, _ in mol_cands
+        }
         per_mol_conds: dict[str, set[tuple[int, int, int]]] = {}
 
         encoded_all = specflux_predictor.encode_unique_molecules(
@@ -648,7 +667,9 @@ def score_molecules_specflux_batched(
             cond_w: dict[tuple[str, tuple[int, int, int]], float] = {}
             for (mid, ckey, w_val), arr in zip(bundle_meta, scored_lists, strict=True):
                 k = (mid, ckey)
-                valid_mask = arr > -1e8
+                nf_mask = ~np.isfinite(arr)
+                per_mol_nonfinite[mid] |= nf_mask
+                valid_mask = (~nf_mask) & (arr > -1e8)
                 per_mol_valid[mid] &= valid_mask
                 safe_arr = np.where(valid_mask, arr, 0.0)
                 if k not in cond_sum:
@@ -666,7 +687,9 @@ def score_molecules_specflux_batched(
         for mid, cset in per_mol_conds.items():
             if len(cset) > 0:
                 avg = per_mol_acc[mid] / float(len(cset))
-                results[mid] = np.where(per_mol_valid[mid], avg, -1e9)
+                out_arr = np.where(per_mol_valid[mid], avg, -1e9)
+                out_arr = np.where(per_mol_nonfinite[mid], np.nan, out_arr)
+                results[mid] = out_arr
                 scored_mids.add(mid)
     finally:
         _sf_inf.resolve_batch_energies = prev_rbe
@@ -697,12 +720,13 @@ def run_specsearch_batch(
             "pf0": ms.get("pf0"),
             "pred_fp": ms["pred_fp"],
             "same_seeds": ms["same_seeds"],
+            "excl_smis": ms.get("excl_smis"),
             "base_bern_smis": ms.get("base_bern_smis"),
             "alt_same_seeds": ms.get("alt_same_seeds", []),
             "delta_seeds": ms["delta_seeds"],
             "alt_delta_seeds": ms.get("alt_delta_seeds", []),
             "graft_donors": ms.get("graft_donors", []),
-            "d1_budget": d1_budget if ms.get("graft_donors") else max(42, d1_budget - graft_quota),
+            "d1_budget": d1_budget if ms.get("graft_donors") else max(1, d1_budget - graft_quota),
             "bo_quota": bo_quota,
             "alt_quota": alt_quota,
             "graft_quota": graft_quota if ms.get("graft_donors") else 0,
@@ -717,6 +741,7 @@ def run_specsearch_batch(
     else:
         with ProcessPoolExecutor(
             max_workers=workers,
+            mp_context=get_context("spawn"),
             initializer=_init_d1_worker,
             initargs=(rg_index,),
         ) as ex:
@@ -729,7 +754,7 @@ def run_specsearch_batch(
     for ms, r1 in zip(mol_specs, d1_res, strict=True):
         mid = ms["mid"]
         seed_smis = [s for s, _ in ms["same_seeds"][:6]]
-        alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:5] if s not in set(seed_smis)]
+        alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:8] if s not in set(seed_smis)]
         cand_items = r1["selected"]
         cand_smis = [x["smiles"] for x in cand_items]
         score_list = seed_smis + alt_seed_smis + cand_smis
@@ -755,23 +780,24 @@ def run_specsearch_batch(
             continue
         raw = d1_raw_map[mid]
         pf0_seeds = raw[:n_s]
-        pf0_valid = pf0_seeds[pf0_seeds > -1e8]
+        pf0_valid = pf0_seeds[np.isfinite(pf0_seeds) & (pf0_seeds > -1e8)]
         if len(pf0_valid) == 0:
             final_by_mid[mid] = []
             continue
         best_pf0 = float(np.max(pf0_valid))
         all_seeds = raw[: n_s + n_alt]
-        all_valid = all_seeds[all_seeds > -1e8]
+        all_valid = all_seeds[np.isfinite(all_seeds) & (all_seeds > -1e8)]
         best_all = float(np.max(all_valid)) if len(all_valid) > 0 else best_pf0
         c_raw = raw[n_s + n_alt :]
         scored_items = []
         for idx, item in enumerate(cand_items):
-            if c_raw[idx] <= -1e8:
+            val = float(c_raw[idx])
+            if not math.isfinite(val) or val <= -1e8:
                 continue
             ref_base = best_all if item["src"] == "db_delta_pf1" else best_pf0
             rec = dict(item)
-            rec["sf_raw"] = float(c_raw[idx])
-            rec["sf_delta"] = float(c_raw[idx] - ref_base)
+            rec["sf_raw"] = val
+            rec["sf_delta"] = float(val - ref_base)
             scored_items.append(rec)
         scored_items.sort(
             key=lambda r: (
@@ -830,7 +856,7 @@ def rescore_finalists_multifold(
         if not qual:
             continue
         seed_smis = [s for s, _ in ms["same_seeds"][:6]]
-        alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:5] if s not in set(seed_smis)]
+        alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:8] if s not in set(seed_smis)]
         cand_smis = [c["smiles"] for c in cands]
         mol_cands.append((mid, seed_smis + alt_seed_smis + cand_smis, ms["queries"]))
         meta_map[mid] = (len(seed_smis), len(alt_seed_smis), cands)
@@ -848,20 +874,39 @@ def rescore_finalists_multifold(
     )
     for mid, (n_s, n_alt, cands) in meta_map.items():
         if mid not in scored_mids:
+            for rec in cands:
+                rec["sf1_delta"] = rec["sf_delta"]
+                rec["sf_raw"] = -1e9
+                rec["sf_delta"] = -1e9
             continue
         raw = raw_map[mid]
-        pf0_valid = raw[:n_s][raw[:n_s] > -1e8]
+        pf0_slice = raw[:n_s]
+        pf0_nf = bool(np.any(~np.isfinite(pf0_slice)))
+        pf0_valid = pf0_slice[np.isfinite(pf0_slice) & (pf0_slice > -1e8)]
         if len(pf0_valid) == 0:
+            fill = float("nan") if pf0_nf else -1e9
+            for rec in cands:
+                rec["sf1_delta"] = rec["sf_delta"]
+                rec["sf_raw"] = fill
+                rec["sf_delta"] = fill
             continue
         best_pf0 = float(np.max(pf0_valid))
-        all_valid = raw[: n_s + n_alt][raw[: n_s + n_alt] > -1e8]
+        all_slice = raw[: n_s + n_alt]
+        all_valid = all_slice[np.isfinite(all_slice) & (all_slice > -1e8)]
         best_all = float(np.max(all_valid)) if len(all_valid) > 0 else best_pf0
         c_raw = raw[n_s + n_alt :]
         for idx, rec in enumerate(cands):
-            if c_raw[idx] <= -1e8:
+            rec["sf1_delta"] = rec["sf_delta"]
+            val = float(c_raw[idx])
+            if not math.isfinite(val):
+                rec["sf_raw"] = float("nan")
+                rec["sf_delta"] = float("nan")
+                continue
+            if val <= -1e8:
+                rec["sf_raw"] = -1e9
+                rec["sf_delta"] = -1e9
                 continue
             ref_base = best_all if rec["src"] == "db_delta_pf1" else best_pf0
-            rec["sf1_delta"] = rec["sf_delta"]
-            rec["sf_raw"] = float(c_raw[idx])
-            rec["sf_delta"] = float(c_raw[idx] - ref_base)
+            rec["sf_raw"] = val
+            rec["sf_delta"] = float(val - ref_base)
     return len(mol_cands), round(sf_cpu_s, 2), round(sf_gpu_s, 2)

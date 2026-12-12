@@ -110,7 +110,12 @@ def _clear_explicit_h(mol: Chem.Mol) -> None:
     for atom in mol.GetAtoms():
         if atom.GetNoImplicit():
             atom.SetNoImplicit(False)
-            atom.SetNumExplicitHs(0)
+            if not (
+                atom.GetIsAromatic()
+                and atom.GetAtomicNum() in (7, 15, 16)
+                and atom.GetNumExplicitHs() > 0
+            ):
+                atom.SetNumExplicitHs(0)
 
 
 def finalize_edit(
@@ -188,28 +193,15 @@ def op_bond_order_shifts(
     z_nums = [work.GetAtomWithIdx(i).GetAtomicNum() for i in range(n_atoms)]
 
     double_bonds: list[tuple[int, int]] = []
-    single_h_bonds: list[tuple[int, int]] = []
     seen_db_orb: set[tuple[int, int]] = set()
-    seen_sb_orb: set[tuple[int, int]] = set()
 
     for bond in work.GetBonds():
         u, v = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-        bt = bond.GetBondType()
-        ok_pair = (min(orbits[u], orbits[v]), max(orbits[u], orbits[v]))
-        if bt == Chem.BondType.DOUBLE:
+        if bond.GetBondType() == Chem.BondType.DOUBLE:
+            ok_pair = (min(orbits[u], orbits[v]), max(orbits[u], orbits[v]))
             if ok_pair not in seen_db_orb:
                 seen_db_orb.add(ok_pair)
                 double_bonds.append((u, v))
-        elif (
-            bt == Chem.BondType.SINGLE
-            and h_counts[u] >= 1
-            and h_counts[v] >= 1
-            and z_nums[u] in (6, 7, 8)
-            and z_nums[v] in (6, 7, 8)
-            and ok_pair not in seen_sb_orb
-        ):
-            seen_sb_orb.add(ok_pair)
-            single_h_bonds.append((u, v))
 
     def pack() -> list:
         if return_mols:
@@ -277,20 +269,6 @@ def op_bond_order_shifts(
                         _set_h(em, a4, h_counts[a4] - 1)
                         if add_res(em, "bo_vinylogous"):
                             return pack()
-
-    for u, v in double_bonds:
-        for a, b in single_h_bonds:
-            if a in (u, v) or b in (u, v):
-                continue
-            em = Chem.RWMol(work)
-            em.GetBondBetweenAtoms(u, v).SetBondType(Chem.BondType.SINGLE)
-            em.GetBondBetweenAtoms(a, b).SetBondType(Chem.BondType.DOUBLE)
-            _set_h(em, u, h_counts[u] + 1)
-            _set_h(em, v, h_counts[v] + 1)
-            _set_h(em, a, h_counts[a] - 1)
-            _set_h(em, b, h_counts[b] - 1)
-            if add_res(em, "bo_transfer"):
-                return pack()
 
     for c_atom in work.GetAtoms():
         if c_atom.GetAtomicNum() != 6:

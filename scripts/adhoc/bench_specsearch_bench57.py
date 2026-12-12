@@ -315,7 +315,7 @@ def _pick_best(
         return None
     pool.sort(
         key=lambda r: (
-            -(r["rel_margin"] + 6.0 * r["sf_delta"]),
+            -(r["rel_margin"] + 6.0 * r["sf_delta"] + 0.1 * float(r.get("d_bern_max", 0.0))),
             -r["sf_raw"],
             -r["n_seeds"],
         )
@@ -492,6 +492,7 @@ class Bench57SpecSearch(CLISettings):
     sf_raw_min: float = Field(default=0.50)
     d_bern_min: float = Field(default=-12.0)
     min_ndb: int = Field(default=2)
+    use_dec_seeds: bool = Field(default=True)
     use_fp_dec_seeds: bool = Field(default=False)
     use_dec_graft: bool = Field(default=False)
     dec_graft_max_db_cos: float = Field(default=0.50)
@@ -593,11 +594,21 @@ class Bench57SpecSearch(CLISettings):
                 idx = inp_pos[src]
                 p_vec = fp_5f[idx]
                 pnorm = float(np.linalg.norm(p_vec)) + 1e-8
-                pf0 = f_arr[idx][0]
-                pf0_t = tuple(pf0.tolist())
-                target_mf = _formula_str_from_vec(pf0)
-
                 s98_list = sub_lists.get(src, [])
+                pf0_t: tuple[int, ...] | None = None
+                target_mf = ""
+                if s98_list:
+                    m0 = Chem.MolFromSmiles(s98_list[0])
+                    if m0 is not None:
+                        pf0_t = _safe_formula_counts(m0)
+                        if pf0_t is not None:
+                            target_mf = rdMolDescriptors.CalcMolFormula(m0)
+                if pf0_t is None:
+                    pf0 = f_arr[idx][0]
+                    pf0_t = tuple(pf0.tolist())
+                    target_mf = _formula_str_from_vec(pf0)
+
+                excl_smis: list[str] = []
                 same_seeds: list[tuple[str, str]] = []
                 seen_s: set[str] = set()
                 for s in s98_list:
@@ -606,52 +617,33 @@ class Bench57SpecSearch(CLISettings):
                         continue
                     Chem.RemoveStereochemistry(cm)
                     cs = Chem.MolToSmiles(cm, isomericSmiles=False)
-                    if rdMolDescriptors.CalcMolFormula(cm) == target_mf and cs not in seen_s:
+                    excl_smis.append(cs)
+                    if (
+                        len(same_seeds) < 6
+                        and rdMolDescriptors.CalcMolFormula(cm) == target_mf
+                        and cs not in seen_s
+                    ):
                         same_seeds.append((cs, "s98_list"))
                         seen_s.add(cs)
-                        if len(same_seeds) >= 6:
-                            break
                 for s in ref_idx.top_same(p_vec, pf0_t, 4):
                     if s not in seen_s:
                         same_seeds.append((s, "db_same"))
                         seen_s.add(s)
-                for dec_name in ("digress", "safe"):
-                    for cs in _select_decoder_seeds(
-                        dec_draws_by_src[src][dec_name],
-                        target_mf,
-                        p_vec,
-                        pnorm,
-                        seen_s,
-                        use_fp_mix=self.use_fp_dec_seeds,
-                        k_total=4,
-                    ):
-                        same_seeds.append((cs, dec_name))
+                if self.use_dec_seeds:
+                    for dec_name in ("digress", "safe"):
+                        for cs in _select_decoder_seeds(
+                            dec_draws_by_src[src][dec_name],
+                            target_mf,
+                            p_vec,
+                            pnorm,
+                            seen_s,
+                            use_fp_mix=self.use_fp_dec_seeds,
+                            k_total=4,
+                        ):
+                            same_seeds.append((cs, dec_name))
 
                 delta_seeds = ref_idx.select_per_delta(p_vec, pf0_t, per_delta_cos=2, per_delta_bern=2)
                 alt_same_seeds: list[str] = []
-                alt_delta_seeds: list[tuple[str, str, str]] = []
-                pf1_t: tuple[int, ...] | None = None
-                pf1_mf = ""
-                alt_graft_pfs: list[tuple[tuple[int, ...], str]] = []
-                if float(f_probs[idx][1]) >= self.pf1_min_prob:
-                    pf1 = f_arr[idx][1]
-                    pf1_t = tuple(pf1.tolist())
-                    pf1_mf = _formula_str_from_vec(pf1)
-                    alt_graft_pfs.append((pf1_t, pf1_mf))
-                    alt_same_seeds = ref_idx.top_same(p_vec, pf1_t, 5)
-                    for dsmi, dname in ref_idx.select_per_delta(
-                        p_vec,
-                        pf1_t,
-                        per_delta_cos=2,
-                        per_delta_bern=2,
-                        sec_cos=0,
-                        sec_bern=0,
-                        deltas=CORE_DELTAS,
-                    ):
-                        alt_delta_seeds.append((dsmi, dname, pf1_mf))
-                if self.use_pf2_graft and float(f_probs[idx][2]) >= self.pf1_min_prob:
-                    pf2 = f_arr[idx][2]
-                    alt_graft_pfs.append((tuple(pf2.tolist()), _formula_str_from_vec(pf2)))
                 for s in s98_list[:4]:
                     cm = Chem.MolFromSmiles(s)
                     if cm is None:
@@ -660,6 +652,37 @@ class Bench57SpecSearch(CLISettings):
                     cs = Chem.MolToSmiles(cm, isomericSmiles=False)
                     if cs not in seen_s and cs not in alt_same_seeds:
                         alt_same_seeds.append(cs)
+                alt_delta_seeds: list[tuple[str, str, str]] = []
+                pf1_t: tuple[int, ...] | None = None
+                pf1_mf = ""
+                alt_graft_pfs: list[tuple[tuple[int, ...], str]] = []
+                alt_seen_t: set[tuple[int, ...]] = {pf0_t}
+                for k_alt in range(min(3, len(f_arr[idx]))):
+                    if float(f_probs[idx][k_alt]) < self.pf1_min_prob:
+                        continue
+                    cand_t = tuple(f_arr[idx][k_alt].tolist())
+                    if cand_t in alt_seen_t or sum(cand_t) == 0:
+                        continue
+                    alt_seen_t.add(cand_t)
+                    cand_mf = _formula_str_from_vec(f_arr[idx][k_alt])
+                    if len(alt_seen_t) <= 3:
+                        if pf1_t is None:
+                            pf1_t = cand_t
+                            pf1_mf = cand_mf
+                        alt_graft_pfs.append((cand_t, cand_mf))
+                        for s_alt in ref_idx.top_same(p_vec, cand_t, 4):
+                            if s_alt not in seen_s and s_alt not in alt_same_seeds:
+                                alt_same_seeds.append(s_alt)
+                        for dsmi, dname in ref_idx.select_per_delta(
+                            p_vec,
+                            cand_t,
+                            per_delta_cos=2,
+                            per_delta_bern=2,
+                            sec_cos=0,
+                            sec_bern=0,
+                            deltas=CORE_DELTAS,
+                        ):
+                            alt_delta_seeds.append((dsmi, dname, cand_mf))
 
                 specs.append(
                     {
@@ -673,6 +696,7 @@ class Bench57SpecSearch(CLISettings):
                         "pred_fp": p_vec,
                         "queries": q_sf.get(src, []),
                         "same_seeds": same_seeds,
+                        "excl_smis": excl_smis,
                         "base_bern_smis": s98_list[:6],
                         "alt_same_seeds": alt_same_seeds,
                         "delta_seeds": delta_seeds,
