@@ -33,6 +33,7 @@ from enveda_casmi.specsearch.grammar import metric_and_ik14
 from enveda_casmi.specsearch.search import (
     CORE_DELTAS,
     FastRefIndex,
+    create_specsearch_pool,
     rescore_finalists_multifold,
     run_specsearch_batch,
 )
@@ -76,6 +77,10 @@ def _pick_best(
     d_bern_min: float,
     min_ndb: int,
     allow_graft: bool = True,
+    centroid_min_seeds: int = 4,
+    centroid_sf_min: float = -0.05,
+    centroid_sf_raw_min: float = 0.80,
+    centroid_tau: float = -1.00,
 ) -> dict | None:
     t1 = [
         c
@@ -87,6 +92,21 @@ def _pick_best(
         and float(c.get("d_bern_max", 0.0)) >= d_bern_min
         and int(c.get("n_db", 0)) >= min_ndb
     ]
+    t1_b = (
+        [
+            c
+            for c in rows
+            if c["op"] != "rgroup_graft"
+            and int(c.get("n_seeds", 1)) >= centroid_min_seeds
+            and c["rel_margin"] >= centroid_tau
+            and c["sf_delta"] >= centroid_sf_min
+            and c["sf_raw"] >= centroid_sf_raw_min
+            and float(c.get("d_bern_max", 0.0)) >= d_bern_min
+            and int(c.get("n_db", 0)) >= min_ndb
+        ]
+        if centroid_min_seeds > 0
+        else []
+    )
     t2 = (
         [
             c
@@ -101,7 +121,7 @@ def _pick_best(
         if allow_graft
         else []
     )
-    pool = t1 if t1 else t2
+    pool = t1 if t1 else (t1_b if t1_b else t2)
     if not pool:
         return None
     pool.sort(
@@ -260,30 +280,41 @@ def _run_one_bench(
                 specs[k]["graft_donors"] = donors
 
     prep_s = round(time.perf_counter() - t_prep, 2)
-    ss_out, ss_stats = run_specsearch_batch(
-        specs,
-        sf_pred,
-        workers=args.workers,
-        d1_budget=args.d1_budget,
-        bo_quota=args.bo_quota,
-        alt_quota=args.alt_quota,
-        graft_quota=args.graft_quota,
-        top_k_out=args.top_k_out,
-        use_missing_token=True,
-        rg_index=rg_unmasked,
-    )
-    sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
-        specs,
-        ss_out,
-        sf_pred,
-        model_indices=[0, 1, 2, 3, 4],
-        min_sf1_delta=args.prefilter_sf_delta,
-        workers=args.workers,
-        use_missing_token=True,
-        min_sf1_raw=args.prefilter_sf_raw,
-        min_d_bern=args.prefilter_d_bern,
-        graft_sf1_min=args.prefilter_sf_delta,
-    )
+    ctrl_cache: dict[str, tuple[object, object]] = {}
+    ctrl_pool = create_specsearch_pool(sf_pred, workers=args.workers, rg_index=rg_unmasked)
+    try:
+        ss_out, ss_stats = run_specsearch_batch(
+            specs,
+            sf_pred,
+            workers=args.workers,
+            d1_budget=args.d1_budget,
+            bo_quota=args.bo_quota,
+            alt_quota=args.alt_quota,
+            graft_quota=args.graft_quota,
+            top_k_out=args.top_k_out,
+            use_missing_token=True,
+            rg_index=rg_unmasked,
+            executor=ctrl_pool,
+            parsed_cache=ctrl_cache,
+        )
+        sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
+            specs,
+            ss_out,
+            sf_pred,
+            model_indices=[0, 1, 2, 3, 4],
+            min_sf1_delta=min(args.prefilter_sf_delta - 0.05, -0.05),
+            workers=args.workers,
+            use_missing_token=True,
+            min_sf1_raw=max(0.0, args.prefilter_sf_raw - 0.05),
+            min_d_bern=args.prefilter_d_bern,
+            graft_sf1_min=min(args.prefilter_sf_delta - 0.05, -0.05),
+            centroid_min_seeds=4,
+            executor=ctrl_pool,
+            parsed_cache=ctrl_cache,
+        )
+    finally:
+        if ctrl_pool is not None:
+            ctrl_pool.shutdown(wait=True)
 
     groups, grp_s = _build_joint_groups(
         mids,
@@ -456,7 +487,7 @@ def _run_one_bench(
 
     tz_mids = [m for m in mids if meta_rows[m]["true_zero_leak"]]
     grid = []
-    for tau in (0.15, 0.25, 0.35):
+    for tau in (0.0, 0.05, 0.10, 0.15, 0.25, 0.35):
         for db in (-12.0, -10.0, -5.0):
             for seat in (3, 2):
                 grid.append(

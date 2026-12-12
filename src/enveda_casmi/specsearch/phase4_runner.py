@@ -33,7 +33,7 @@ from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
 from enveda_casmi.specsearch.grammar import metric_and_ik14
 
 ALLOWED_SYMBOLS = frozenset(ELEMENTS)
-CRV2_BATCH = 1
+CRV2_BATCH = 4
 SEED_BASE = 4308
 HASH_CHUNK = 8 * 1024 * 1024
 
@@ -279,7 +279,10 @@ def _build_joint_groups(
     min_sf_raw: float,
     min_d_bern: float,
     min_db_rivals: int,
-    max_ss_per_group: int = 5,
+    max_ss_per_group: int = 8,
+    centroid_min_seeds: int = 4,
+    centroid_sf_min: float = -0.05,
+    centroid_sf_raw_min: float = 0.80,
 ) -> tuple[list[dict], int, float]:
     t0 = time.perf_counter()
     joint_groups: list[dict] = []
@@ -296,13 +299,23 @@ def _build_joint_groups(
     for mid in mids:
         passing: list[dict] = []
         for c in ss_by_mid.get(mid, ()):
+            if c.get("op") == "rgroup_graft":
+                continue
             sf_d = float(c.get("sf_delta", float("nan")))
             sf_r = float(c.get("sf_raw", float("nan")))
             d_b = float(c.get("d_bern_max", float("nan")))
+            n_s = int(c.get("n_seeds", 0))
             if not (math.isfinite(sf_d) and math.isfinite(sf_r) and math.isfinite(d_b)):
                 nonfinite_sf += 1
                 continue
-            if sf_d >= min_sf_delta and sf_r >= min_sf_raw and d_b >= min_d_bern:
+            ok_a = sf_d >= min_sf_delta and sf_r >= min_sf_raw
+            ok_b = (
+                centroid_min_seeds > 0
+                and n_s >= centroid_min_seeds
+                and sf_d >= centroid_sf_min
+                and sf_r >= centroid_sf_raw_min
+            )
+            if (ok_a or ok_b) and d_b >= min_d_bern:
                 passing.append(c)
         if not passing:
             continue
@@ -386,23 +399,27 @@ def _build_joint_groups(
                 rec["raw_ik14"] = rk
                 lst.append((rec, cl))
 
-        for gid, ((mf_str, sig), ss_pairs) in enumerate(sorted(novel_by_f_sig.items())):
+        gid = 0
+        for (mf_str, sig), ss_pairs in sorted(novel_by_f_sig.items()):
             db_rows = db_by_f_sig[(mf_str, sig)]
-            db_cap = max(min_db_rivals, 25 - len(ss_pairs))
-            db_slice = db_rows[:db_cap]
+            db_slice = db_rows[:24]
             if len(db_slice) < min_db_rivals:
                 continue
-            joint_groups.append(
-                {
-                    "mid": mid,
-                    "group_id": gid,
-                    "mf": mf_str,
-                    "n_db": len(db_slice),
-                    "smiles": [s for _, s, _ in db_slice] + [p[0]["smiles"] for p in ss_pairs],
-                    "cleavages": [cl for _, _, cl in db_slice] + [p[1] for p in ss_pairs],
-                    "ss_meta": [p[0] for p in ss_pairs],
-                }
-            )
+            db_smis = [s for _, s, _ in db_slice]
+            db_clvs = [cl for _, _, cl in db_slice]
+            for cand_rec, cand_cl in ss_pairs:
+                joint_groups.append(
+                    {
+                        "mid": mid,
+                        "group_id": gid,
+                        "mf": mf_str,
+                        "n_db": len(db_slice),
+                        "smiles": db_smis + [cand_rec["smiles"]],
+                        "cleavages": db_clvs + [cand_cl],
+                        "ss_meta": [cand_rec],
+                    }
+                )
+                gid += 1
     return joint_groups, nonfinite_sf, round(time.perf_counter() - t0, 2)
 
 
@@ -413,21 +430,13 @@ def _pick_best_candidate(
     d_bern_min: float,
     cr_rel_tau: float,
     min_db_rivals: int,
+    centroid_min_seeds: int = 4,
+    centroid_sf_min: float = -0.05,
+    centroid_sf_raw_min: float = 0.80,
+    centroid_cr_rel_tau: float = -1.00,
 ) -> dict | None:
-    pool = [
-        c
-        for c in rows
-        if c.get("op") != "rgroup_graft"
-        and int(c.get("n_db", 0)) >= min_db_rivals
-        and float(c["sf_delta"]) >= sf_min
-        and float(c["sf_raw"]) >= sf_raw_min
-        and float(c["d_bern_max"]) >= d_bern_min
-        and float(c["rel_margin"]) >= cr_rel_tau
-    ]
-    if not pool:
-        return None
-    pool.sort(
-        key=lambda r: (
+    def rank_key(r: dict) -> tuple:
+        return (
             -(
                 float(r["rel_margin"])
                 + 6.0 * float(r["sf_delta"])
@@ -437,8 +446,42 @@ def _pick_best_candidate(
             -int(r.get("n_seeds", 0)),
             str(r["smiles"]),
         )
-    )
-    return pool[0]
+
+    pool_a = [
+        c
+        for c in rows
+        if c.get("op") != "rgroup_graft"
+        and int(c.get("n_db", 0)) >= min_db_rivals
+        and float(c["sf_delta"]) >= sf_min
+        and float(c["sf_raw"]) >= sf_raw_min
+        and float(c["d_bern_max"]) >= d_bern_min
+        and float(c["rel_margin"]) >= cr_rel_tau
+    ]
+    if pool_a:
+        pool_a.sort(key=rank_key)
+        best = dict(pool_a[0])
+        best["branch"] = "A"
+        return best
+
+    if centroid_min_seeds > 0:
+        pool_b = [
+            c
+            for c in rows
+            if c.get("op") != "rgroup_graft"
+            and int(c.get("n_db", 0)) >= min_db_rivals
+            and int(c.get("n_seeds", 0)) >= centroid_min_seeds
+            and float(c["sf_delta"]) >= centroid_sf_min
+            and float(c["sf_raw"]) >= centroid_sf_raw_min
+            and float(c["d_bern_max"]) >= d_bern_min
+            and float(c["rel_margin"]) >= centroid_cr_rel_tau
+        ]
+        if pool_b:
+            pool_b.sort(key=rank_key)
+            best = dict(pool_b[0])
+            best["branch"] = "B"
+            return best
+
+    return None
 
 
 def _read_submission(path: Path) -> tuple[list[str], dict[str, list[str]]]:
@@ -493,14 +536,18 @@ class Phase4SpecSearchCLI(CLISettings):
     d1_budget: int = Field(default=42, ge=8, le=120, description="Max depth-1 candidates scored by SpecFlux per molecule")
     bo_quota: int = Field(default=8, ge=0, le=32, description="Max bond-order candidates in depth-1 budget")
     alt_quota: int = Field(default=5, ge=0, le=16, description="Max alt-formula candidates in depth-1 budget")
-    top_k_out: int = Field(default=5, ge=1, le=12, description="Finalists kept after fold-0 SpecFlux")
+    top_k_out: int = Field(default=8, ge=1, le=12, description="Finalists kept after fold-0 SpecFlux")
     pf1_min_prob: float = Field(default=0.05, ge=0.0, le=1.0, description="Minimum FP-Max formula probability for alt seeds")
-    sf_min: float = Field(default=0.0, description="Minimum 5-fold SpecFlux delta vs base seeds")
-    sf_raw_min: float = Field(default=0.50, description="Minimum 5-fold SpecFlux raw score")
+    sf_min: float = Field(default=0.0, description="Minimum 5-fold SpecFlux delta vs base seeds (Branch A)")
+    sf_raw_min: float = Field(default=0.50, description="Minimum 5-fold SpecFlux raw score (Branch A)")
     d_bern_min: float = Field(default=-12.0, description="Minimum FP-Max Bernoulli log-odds delta vs base seeds")
-    cr_rel_tau: float = Field(default=0.15, description="Minimum 5-fold CRv2 margin vs best same-formula DB rival")
+    cr_rel_tau: float = Field(default=0.05, description="Minimum 5-fold CRv2 margin vs best same-formula DB rival (Branch A)")
+    centroid_min_seeds: int = Field(default=4, ge=0, description="Minimum independent seeds for Branch B graph-centroid consensus (0 disables)")
+    centroid_sf_min: float = Field(default=-0.05, description="Minimum 5-fold SpecFlux delta for Branch B")
+    centroid_sf_raw_min: float = Field(default=0.80, description="Minimum 5-fold SpecFlux raw score for Branch B")
+    centroid_cr_rel_tau: float = Field(default=-1.00, description="Minimum 5-fold CRv2 margin for Branch B")
     min_db_rivals: int = Field(default=2, ge=1, description="Minimum same-formula same-signature DB rivals")
-    r2_tau: float | None = Field(default=None, description="Optional CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
+    r2_tau: float | None = Field(default=None, description="Optional Branch-A CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
 
     def cli_cmd(self) -> None:
         status = run_phase4_specsearch(self)
@@ -555,6 +602,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     from enveda_casmi.specsearch.search import (
         CORE_DELTAS,
         FastRefIndex,
+        create_specsearch_pool,
         rescore_finalists_multifold,
         run_specsearch_batch,
     )
@@ -777,33 +825,48 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
 
     _check_deadline(cfg.deadline, "specsearch_d1_sf")
     sf_pred = SpecFluxPredictor.load(sf_paths, device=device, use_fp16=True)
-    ss_out, ss_stats = run_specsearch_batch(
-        specs,
-        sf_pred,
-        workers=cfg.workers,
-        d1_budget=cfg.d1_budget,
-        bo_quota=cfg.bo_quota,
-        alt_quota=cfg.alt_quota,
-        graft_quota=0,
-        top_k_out=cfg.top_k_out,
-        use_missing_token=True,
-        rg_index=None,
-    )
-    stages["specsearch_d1"] = ss_stats
+    t_pool = time.perf_counter()
+    ss_cache: dict[str, tuple[object, object]] = {}
+    ss_pool = create_specsearch_pool(sf_pred, workers=cfg.workers, rg_index=None)
+    stages["pool_init_s"] = round(time.perf_counter() - t_pool, 2)
+    try:
+        ss_out, ss_stats = run_specsearch_batch(
+            specs,
+            sf_pred,
+            workers=cfg.workers,
+            d1_budget=cfg.d1_budget,
+            bo_quota=cfg.bo_quota,
+            alt_quota=cfg.alt_quota,
+            graft_quota=0,
+            top_k_out=cfg.top_k_out,
+            use_missing_token=True,
+            rg_index=None,
+            executor=ss_pool,
+            parsed_cache=ss_cache,
+        )
+        stages["specsearch_d1"] = ss_stats
 
-    _check_deadline(cfg.deadline, "specflux_5fold")
-    sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
-        specs,
-        ss_out,
-        sf_pred,
-        model_indices=list(range(len(folds_list))),
-        min_sf1_delta=min(cfg.sf_min - 0.05, -0.05),
-        workers=cfg.workers,
-        use_missing_token=True,
-        min_sf1_raw=max(0.0, cfg.sf_raw_min - 0.05),
-        min_d_bern=cfg.d_bern_min,
-        graft_sf1_min=min(cfg.sf_min - 0.05, -0.05),
-    )
+        _check_deadline(cfg.deadline, "specflux_5fold")
+        sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
+            specs,
+            ss_out,
+            sf_pred,
+            model_indices=list(range(len(folds_list))),
+            min_sf1_delta=min(cfg.sf_min - 0.05, -0.05),
+            workers=cfg.workers,
+            use_missing_token=True,
+            min_sf1_raw=max(0.0, cfg.sf_raw_min - 0.05),
+            min_d_bern=cfg.d_bern_min,
+            graft_sf1_min=min(cfg.sf_min - 0.05, -0.05),
+            centroid_min_seeds=cfg.centroid_min_seeds,
+            centroid_min_sf1_delta=min(cfg.centroid_sf_min - 0.03, -0.08),
+            centroid_min_sf1_raw=max(0.0, cfg.centroid_sf_raw_min - 0.05),
+            executor=ss_pool,
+            parsed_cache=ss_cache,
+        )
+    finally:
+        if ss_pool is not None:
+            ss_pool.shutdown(wait=True)
     stages["specflux_multifold"] = {
         "mols": sf5_n,
         "cpu_s": round(sf5_cpu_s, 2),
@@ -811,6 +874,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     }
 
     del sf_pred
+    ss_cache.clear()
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -826,6 +890,9 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         min_d_bern=cfg.d_bern_min,
         min_db_rivals=cfg.min_db_rivals,
         max_ss_per_group=cfg.top_k_out,
+        centroid_min_seeds=cfg.centroid_min_seeds,
+        centroid_sf_min=cfg.centroid_sf_min,
+        centroid_sf_raw_min=cfg.centroid_sf_raw_min,
     )
     stages["prepare_joint_crv2"] = {
         "wall_s": grp_s,
@@ -872,6 +939,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     out_lists = {m: list(sub_lists[m]) for m in sub_order}
     inserted_smiles: dict[str, str] = {}
     inserted_pos: dict[str, int] = {}
+    inserted_branch: dict[str, str] = {}
     audit_rows: list[dict] = []
     live_inserted = 0
     smoke_would_insert = 0
@@ -885,6 +953,10 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             d_bern_min=cfg.d_bern_min,
             cr_rel_tau=cfg.cr_rel_tau,
             min_db_rivals=cfg.min_db_rivals,
+            centroid_min_seeds=cfg.centroid_min_seeds,
+            centroid_sf_min=cfg.centroid_sf_min,
+            centroid_sf_raw_min=cfg.centroid_sf_raw_min,
+            centroid_cr_rel_tau=cfg.centroid_cr_rel_tau,
         )
         best_any = (
             max(rows_m, key=lambda r: float(r["rel_margin"])) if rows_m else None
@@ -899,7 +971,11 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             if is_open:
                 seat = (
                     2
-                    if (cfg.r2_tau is not None and float(pick["rel_margin"]) >= cfg.r2_tau)
+                    if (
+                        cfg.r2_tau is not None
+                        and pick.get("branch") == "A"
+                        and float(pick["rel_margin"]) >= cfg.r2_tau
+                    )
                     else 3
                 )
                 old = out_lists[mid]
@@ -907,6 +983,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 out_lists[mid] = (old[:ins_idx] + [pick["smiles"]] + old[ins_idx:])[:25]
                 inserted_smiles[mid] = str(pick["smiles"])
                 inserted_pos[mid] = ins_idx
+                inserted_branch[mid] = str(pick.get("branch", ""))
                 applied_live = True
                 live_inserted += 1
 
@@ -926,6 +1003,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 "best_smiles": show["smiles"] if show else "",
                 "best_op": show["op"] if show else "",
                 "best_src": show["src"] if show else "",
+                "best_branch": pick.get("branch", "") if pick is not None else "",
+                "best_n_seeds": int(show.get("n_seeds", 0)) if show else 0,
                 "best_n_db": int(show["n_db"]) if show else 0,
                 "best_sf_raw": round(float(show["sf_raw"]), 4) if show else "",
                 "best_sf_delta": round(float(show["sf_delta"]), 4) if show else "",
@@ -956,7 +1035,9 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             )
         if new[:1] != old[:1]:
             r1_changed += 1
-        if cfg.r2_tau is None and new[: min(2, len(old))] != old[: min(2, len(old))]:
+        if (
+            cfg.r2_tau is None or inserted_branch.get(mid) != "A"
+        ) and new[: min(2, len(old))] != old[: min(2, len(old))]:
             r12_changed += 1
         if mid not in open_set and new != old:
             c1_changed += 1
@@ -1036,6 +1117,10 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "sf_raw_min": cfg.sf_raw_min,
             "d_bern_min": cfg.d_bern_min,
             "cr_rel_tau": cfg.cr_rel_tau,
+            "centroid_min_seeds": cfg.centroid_min_seeds,
+            "centroid_sf_min": cfg.centroid_sf_min,
+            "centroid_sf_raw_min": cfg.centroid_sf_raw_min,
+            "centroid_cr_rel_tau": cfg.centroid_cr_rel_tau,
             "min_db_rivals": cfg.min_db_rivals,
             "r2_tau": cfg.r2_tau,
         },

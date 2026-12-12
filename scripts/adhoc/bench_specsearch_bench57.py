@@ -36,6 +36,7 @@ from enveda_casmi.specsearch.grammar import metric_and_ik14
 from enveda_casmi.specsearch.search import (
     CORE_DELTAS,
     FastRefIndex,
+    create_specsearch_pool,
     rescore_finalists_multifold,
     run_specsearch_batch,
 )
@@ -152,16 +153,26 @@ def _build_bench57_groups(
         mid = m["mid"]
         src = m["src"]
         raw_cands = ss_by_mid.get(mid, [])
-        passing = [
-            c
-            for c in raw_cands
-            if float(c.get("sf_delta", -999.0))
-            >= (
+        passing = []
+        for c in raw_cands:
+            sf_d = float(c.get("sf_delta", -999.0))
+            sf_r = float(c.get("sf_raw", -999.0))
+            d_b = float(c.get("d_bern_max", 0.0))
+            n_s = int(c.get("n_seeds", 0))
+            ok_a = sf_d >= (
                 max(min_sf_delta_for_crv2, graft_sf_min)
                 if c.get("op") == "rgroup_graft"
                 else min_sf_delta_for_crv2
             )
-        ]
+            ok_b = (
+                c.get("op") != "rgroup_graft"
+                and n_s >= 4
+                and sf_d >= -0.05
+                and sf_r >= 0.80
+                and d_b >= -12.0
+            )
+            if ok_a or ok_b:
+                passing.append(c)
         if not passing:
             continue
         passing.sort(
@@ -252,7 +263,8 @@ def _build_bench57_groups(
                 rec["rival_src"] = "s98" if has_s98 else "fallback"
                 lst.append((rec, cl))
 
-        for gid, ((mf_str, sig), ss_pairs) in enumerate(novel_by_f_sig.items()):
+        gid = 0
+        for (mf_str, sig), ss_pairs in novel_by_f_sig.items():
             rivals = db_by_f_sig.get((mf_str, sig), [])
             is_fb = False
             if not rivals:
@@ -260,24 +272,26 @@ def _build_bench57_groups(
                 is_fb = True
             if not rivals:
                 continue
-            rivals = rivals[: max(1, 25 - len(ss_pairs))]
-            if is_fb:
-                stats["fallback_groups"] += 1
-            else:
-                stats["s98_groups"] += 1
-            groups.append(
-                {
-                    "mid": mid,
-                    "source_id": src,
-                    "group_id": gid,
-                    "mf": mf_str,
-                    "n_db": len(rivals),
-                    "rival_src": "fallback" if is_fb else "s98",
-                    "smiles": [x[1] for x in rivals] + [x[0]["smiles"] for x in ss_pairs],
-                    "cleavages": [x[2] for x in rivals] + [x[1] for x in ss_pairs],
-                    "ss_meta": [x[0] for x in ss_pairs],
-                }
-            )
+            rivals = rivals[:24]
+            for cand_rec, cand_cl in ss_pairs:
+                if is_fb:
+                    stats["fallback_groups"] += 1
+                else:
+                    stats["s98_groups"] += 1
+                groups.append(
+                    {
+                        "mid": mid,
+                        "source_id": src,
+                        "group_id": gid,
+                        "mf": mf_str,
+                        "n_db": len(rivals),
+                        "rival_src": "fallback" if is_fb else "s98",
+                        "smiles": [x[1] for x in rivals] + [cand_rec["smiles"]],
+                        "cleavages": [x[2] for x in rivals] + [cand_cl],
+                        "ss_meta": [cand_rec],
+                    }
+                )
+                gid += 1
     return groups, stats
 
 
@@ -289,6 +303,10 @@ def _pick_best(
     sf_raw_min: float = 0.50,
     d_bern_min: float = -12.0,
     min_ndb: int = 2,
+    centroid_min_seeds: int = 4,
+    centroid_sf_min: float = -0.05,
+    centroid_sf_raw_min: float = 0.80,
+    centroid_tau: float = -1.00,
 ) -> dict | None:
     t1 = [
         c
@@ -300,6 +318,21 @@ def _pick_best(
         and float(c.get("d_bern_max", 0.0)) >= d_bern_min
         and int(c.get("n_db", 0)) >= min_ndb
     ]
+    t1_b = (
+        [
+            c
+            for c in rows
+            if c["op"] != "rgroup_graft"
+            and int(c.get("n_seeds", 1)) >= centroid_min_seeds
+            and c["rel_margin"] >= centroid_tau
+            and c["sf_delta"] >= centroid_sf_min
+            and c["sf_raw"] >= centroid_sf_raw_min
+            and float(c.get("d_bern_max", 0.0)) >= d_bern_min
+            and int(c.get("n_db", 0)) >= min_ndb
+        ]
+        if centroid_min_seeds > 0
+        else []
+    )
     t2 = [
         c
         for c in rows
@@ -310,7 +343,7 @@ def _pick_best(
         and float(c.get("d_bern_max", 0.0)) >= d_bern_min
         and int(c.get("n_db", 0)) >= min_ndb
     ]
-    pool = t1 if t1 else t2
+    pool = t1 if t1 else (t1_b if t1_b else t2)
     if not pool:
         return None
     pool.sort(
@@ -731,27 +764,38 @@ class Bench57SpecSearch(CLISettings):
                     if self.use_pf1_graft and specs[k]["alt_graft_pfs_avail"]:
                         specs[k]["alt_graft_pfs"] = specs[k]["alt_graft_pfs_avail"]
 
-            ss_out, ss_stats = run_specsearch_batch(
-                specs,
-                sf_pred,
-                workers=self.workers,
-                d1_budget=self.d1_budget,
-                bo_quota=self.bo_quota,
-                alt_quota=self.alt_quota,
-                graft_quota=self.graft_quota,
-                top_k_out=self.top_k_out,
-                use_missing_token=True,
-                rg_index=rg_idx,
-            )
-            sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
-                specs,
-                ss_out,
-                sf_pred,
-                model_indices=[0, 1, 2, 3, 4],
-                min_sf1_delta=self.crv2_sf_prefilter,
-                workers=self.workers,
-                use_missing_token=True,
-            )
+            b57_cache: dict[str, tuple[object, object]] = {}
+            b57_pool = create_specsearch_pool(sf_pred, workers=self.workers, rg_index=rg_idx)
+            try:
+                ss_out, ss_stats = run_specsearch_batch(
+                    specs,
+                    sf_pred,
+                    workers=self.workers,
+                    d1_budget=self.d1_budget,
+                    bo_quota=self.bo_quota,
+                    alt_quota=self.alt_quota,
+                    graft_quota=self.graft_quota,
+                    top_k_out=self.top_k_out,
+                    use_missing_token=True,
+                    rg_index=rg_idx,
+                    executor=b57_pool,
+                    parsed_cache=b57_cache,
+                )
+                sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
+                    specs,
+                    ss_out,
+                    sf_pred,
+                    model_indices=[0, 1, 2, 3, 4],
+                    min_sf1_delta=min(self.crv2_sf_prefilter - 0.05, -0.05),
+                    workers=self.workers,
+                    use_missing_token=True,
+                    centroid_min_seeds=4,
+                    executor=b57_pool,
+                    parsed_cache=b57_cache,
+                )
+            finally:
+                if b57_pool is not None:
+                    b57_pool.shutdown(wait=True)
 
             truth_ranks = {
                 m["src"]: next(

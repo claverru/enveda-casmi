@@ -248,26 +248,59 @@ class FastRefIndex:
         return out
 
 
-def _init_d1_worker(rg_index: RGroupIndex | None) -> None:
-    global _RG_INDEX
+def _init_specsearch_worker(
+    rg_index: RGroupIndex | None, vocabs_by_model: dict[int, object]
+) -> None:
+    global _RG_INDEX, _SF_VOCABS
     RDLogger.DisableLog("rdApp.*")
     _RG_INDEX = rg_index
-
-
-def _init_sf_layout_worker(vocabs_by_model: dict[int, object]) -> None:
-    global _SF_VOCABS
-    RDLogger.DisableLog("rdApp.*")
     _SF_VOCABS = vocabs_by_model
 
 
-def _featurize_layout_one(task: tuple[str, list[tuple[int, int]]]):
-    smi, cond_pairs = task
+def _warmup_ping(_: int) -> int:
+    time.sleep(0.05)
+    return os.getpid()
+
+
+def create_specsearch_pool(
+    specflux_predictor,
+    workers: int = 4,
+    rg_index: RGroupIndex | None = None,
+    model_indices: list[int] | None = None,
+) -> ProcessPoolExecutor | None:
+    if model_indices is None:
+        model_indices = list(range(len(specflux_predictor.vocabs)))
+    vocabs_by_model = {m_idx: specflux_predictor.vocabs[m_idx] for m_idx in model_indices}
+    if workers <= 1:
+        _init_specsearch_worker(rg_index, vocabs_by_model)
+        return None
+    pool = ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=get_context("spawn"),
+        initializer=_init_specsearch_worker,
+        initargs=(rg_index, vocabs_by_model),
+    )
+    try:
+        seen_pids: set[int] = set()
+        for _ in range(8):
+            seen_pids.update(pool.map(_warmup_ping, range(workers)))
+            if len(seen_pids) >= workers:
+                break
+    except BaseException:
+        pool.shutdown(wait=True)
+        raise
+    return pool
+
+
+def _featurize_layout_one(task: tuple[str, list[tuple[int, int]], list[int]]):
+    smi, cond_pairs, model_indices = task
     g = featurize_molecule(smi)
     if g is None:
         return smi, None, None, {}
     cl = cleave_lability_sorted(g)
     layouts_by_m: dict[int, dict[tuple[int, int], object]] = {}
-    for m_idx, vocab_c in _SF_VOCABS.items():
+    for m_idx in model_indices:
+        vocab_c = _SF_VOCABS[m_idx]
         layouts_by_m[m_idx] = {
             (aid, act_id): build_sparse_layout(cl, aid, act_id, vocab_c)
             for aid, act_id in cond_pairs
@@ -349,7 +382,7 @@ def _expand_d1_one(task: dict) -> dict:
             continue
         blame = r12_atom_blame(arom_mol, pred_fp)
         for es, sub, pm in op_bond_order_shifts(
-            work, arom_mol, target_mf, orbs, sz, br, max_edits=40, return_mols=True
+            work, arom_mol, target_mf, orbs, sz, br, max_edits=24, return_mols=True
         ):
             val = score_and_record(es, pm, src, "bond_order", sub, smi)
             if val is not None:
@@ -367,6 +400,7 @@ def _expand_d1_one(task: dict) -> dict:
             max_edits=48,
             atom_priority=blame,
             return_mols=True,
+            arom_mol=arom_mol,
         ):
             val = score_and_record(es, pm, src, "bridge_pendant", sub, smi)
             if val is not None:
@@ -382,7 +416,7 @@ def _expand_d1_one(task: dict) -> dict:
         work, _, arom_bonds, _, orbs, sz, br = prep
         dmap = delta_maps.setdefault(dname, {})
         for es, sub, pm in op_formula_delta_complete(
-            work, arom_bonds, dname, target_mf, orbs, sz, br, max_edits=40, return_mols=True
+            work, arom_bonds, dname, target_mf, orbs, sz, br, max_edits=24, return_mols=True
         ):
             val = score_and_record(es, pm, "db_delta", "formula_delta", sub, smi)
             if val is not None and (es not in dmap or val > dmap[es]):
@@ -399,7 +433,7 @@ def _expand_d1_one(task: dict) -> dict:
             continue
         work, _, arom_bonds, _, orbs, sz, br = prep
         for es, sub, pm in op_formula_delta_complete(
-            work, arom_bonds, dname, alt_mf, orbs, sz, br, max_edits=40, return_mols=True
+            work, arom_bonds, dname, alt_mf, orbs, sz, br, max_edits=24, return_mols=True
         ):
             val = score_and_record(es, pm, "db_delta_pf1", "formula_delta_pf1", sub, smi)
             if val is not None and (es not in alt_map or val > alt_map[es]):
@@ -457,7 +491,10 @@ def _expand_d1_one(task: dict) -> dict:
         )
 
     if alt_map and len(selected) < d1_budget:
-        for _, esmi in sorted(((v, k) for k, v in alt_map.items()), key=lambda r: -r[0])[:alt_quota]:
+        alt_ranked = sorted(((v, k) for k, v in alt_map.items()), key=lambda r: -r[0])
+        for v_bern, esmi in alt_ranked[:alt_quota]:
+            if base_fp_bern > -1e8 and (v_bern - base_fp_bern) < -30.0:
+                continue
             if esmi not in sel_set:
                 add_selected(esmi)
                 if len(selected) >= d1_budget:
@@ -516,6 +553,8 @@ def score_molecules_specflux_batched(
     base_graph_batch: int = 128,
     use_missing_token: bool = True,
     model_indices: list[int] | None = None,
+    executor: ProcessPoolExecutor | None = None,
+    parsed_cache: dict[str, tuple[object, object]] | None = None,
 ) -> tuple[dict[str, np.ndarray], set[str], float, float]:
     if model_indices is None:
         model_indices = [0]
@@ -594,32 +633,55 @@ def score_molecules_specflux_batched(
         return results, set(), time.perf_counter() - t_cpu0, 0.0
 
     vocabs_by_model = {m_idx: specflux_predictor.vocabs[m_idx] for m_idx in model_indices}
-    l_tasks = [(smi, sorted(pairs)) for smi, pairs in smi_pairs.items()]
-    if workers > 1 and len(l_tasks) > 32:
-        with ProcessPoolExecutor(
-            max_workers=workers,
-            mp_context=get_context("spawn"),
-            initializer=_init_sf_layout_worker,
-            initargs=(vocabs_by_model,),
-        ) as ex:
-            l_out = list(ex.map(_featurize_layout_one, l_tasks, chunksize=32))
-    else:
-        _init_sf_layout_worker(vocabs_by_model)
-        l_out = [_featurize_layout_one(t) for t in l_tasks]
-
-    parsed_by_smi = {}
+    parsed_by_smi: dict[str, tuple[object, object]] = {}
     layouts_by_model: dict[int, dict[tuple[str, int, int], object]] = {m: {} for m in model_indices}
-    enc_smis = []
-    enc_graphs = []
-    for smi, g_slim, cl_slim, lay_by_m in l_out:
-        if g_slim is None or cl_slim is None:
-            continue
-        parsed_by_smi[smi] = (g_slim, cl_slim)
-        enc_smis.append(smi)
-        enc_graphs.append(g_slim)
-        for m_idx, lay_map in lay_by_m.items():
-            for (aid, act_id), ly in lay_map.items():
-                layouts_by_model[m_idx][(smi, aid, act_id)] = ly
+    enc_smis: list[str] = []
+    enc_graphs: list[object] = []
+
+    l_tasks: list[tuple[str, list[tuple[int, int]], list[int]]] = []
+    for smi, pairs in smi_pairs.items():
+        sorted_pairs = sorted(pairs)
+        if parsed_cache is not None and smi in parsed_cache:
+            g_slim, cl_slim = parsed_cache[smi]
+            parsed_by_smi[smi] = (g_slim, cl_slim)
+            enc_smis.append(smi)
+            enc_graphs.append(g_slim)
+            for m_idx in model_indices:
+                vocab_c = vocabs_by_model[m_idx]
+                for aid, act_id in sorted_pairs:
+                    layouts_by_model[m_idx][(smi, aid, act_id)] = build_sparse_layout(
+                        cl_slim, aid, act_id, vocab_c
+                    )
+        else:
+            l_tasks.append((smi, sorted_pairs, list(model_indices)))
+
+    if l_tasks:
+        if executor is not None and len(l_tasks) > 32:
+            l_out = list(executor.map(_featurize_layout_one, l_tasks, chunksize=32))
+        elif workers > 1 and len(l_tasks) > 32:
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=get_context("spawn"),
+                initializer=_init_specsearch_worker,
+                initargs=(None, vocabs_by_model),
+            ) as ex:
+                l_out = list(ex.map(_featurize_layout_one, l_tasks, chunksize=32))
+        else:
+            global _SF_VOCABS
+            _SF_VOCABS = vocabs_by_model
+            l_out = [_featurize_layout_one(t) for t in l_tasks]
+
+        for smi, g_slim, cl_slim, lay_by_m in l_out:
+            if g_slim is None or cl_slim is None:
+                continue
+            parsed_by_smi[smi] = (g_slim, cl_slim)
+            if parsed_cache is not None:
+                parsed_cache[smi] = (g_slim, cl_slim)
+            enc_smis.append(smi)
+            enc_graphs.append(g_slim)
+            for m_idx, lay_map in lay_by_m.items():
+                for (aid, act_id), ly in lay_map.items():
+                    layouts_by_model[m_idx][(smi, aid, act_id)] = ly
 
     sf_cpu_s = time.perf_counter() - t_cpu0
     if not enc_graphs:
@@ -710,6 +772,8 @@ def run_specsearch_batch(
     sf_batch_size: int = 128,
     use_missing_token: bool = True,
     rg_index: RGroupIndex | None = None,
+    executor: ProcessPoolExecutor | None = None,
+    parsed_cache: dict[str, tuple[object, object]] | None = None,
 ) -> tuple[dict[str, list[dict]], dict]:
     t0 = time.perf_counter()
 
@@ -734,42 +798,57 @@ def run_specsearch_batch(
         for ms in mol_specs
     ]
 
-    t_d1_cpu = time.perf_counter()
-    if workers == 1:
-        _init_d1_worker(rg_index)
-        d1_res = [_expand_d1_one(t) for t in d1_tasks]
+    own_pool = None
+    pool_init_s = 0.0
+    if executor is None and workers > 1:
+        t_pool = time.perf_counter()
+        own_pool = create_specsearch_pool(
+            specflux_predictor, workers=workers, rg_index=rg_index
+        )
+        pool_init_s = time.perf_counter() - t_pool
+        active_ex = own_pool
     else:
-        with ProcessPoolExecutor(
-            max_workers=workers,
-            mp_context=get_context("spawn"),
-            initializer=_init_d1_worker,
-            initargs=(rg_index,),
-        ) as ex:
-            d1_res = list(ex.map(_expand_d1_one, d1_tasks))
-    d1_cpu_s = time.perf_counter() - t_d1_cpu
+        active_ex = executor
 
-    d1_mol_cands: list[tuple[str, list[str], list[dict]]] = []
-    d1_meta_map: dict[str, tuple[int, int, list[dict]]] = {}
-    all_d1_smis: set[str] = set()
-    for ms, r1 in zip(mol_specs, d1_res, strict=True):
-        mid = ms["mid"]
-        seed_smis = [s for s, _ in ms["same_seeds"][:6]]
-        alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:8] if s not in set(seed_smis)]
-        cand_items = r1["selected"]
-        cand_smis = [x["smiles"] for x in cand_items]
-        score_list = seed_smis + alt_seed_smis + cand_smis
-        all_d1_smis.update(score_list)
-        d1_mol_cands.append((mid, score_list, ms["queries"]))
-        d1_meta_map[mid] = (len(seed_smis), len(alt_seed_smis), cand_items)
+    try:
+        t_d1_cpu = time.perf_counter()
+        if active_ex is None:
+            _init_specsearch_worker(
+                rg_index,
+                {m: specflux_predictor.vocabs[m] for m in range(len(specflux_predictor.vocabs))},
+            )
+            d1_res = [_expand_d1_one(t) for t in d1_tasks]
+        else:
+            d1_res = list(active_ex.map(_expand_d1_one, d1_tasks, chunksize=4))
+        d1_cpu_s = time.perf_counter() - t_d1_cpu
 
-    d1_raw_map, scored_mids, sf_cpu_s, sf_gpu_s = score_molecules_specflux_batched(
-        specflux_predictor,
-        d1_mol_cands,
-        workers=workers,
-        base_graph_batch=sf_batch_size,
-        use_missing_token=use_missing_token,
-        model_indices=[0],
-    )
+        d1_mol_cands: list[tuple[str, list[str], list[dict]]] = []
+        d1_meta_map: dict[str, tuple[int, int, list[dict]]] = {}
+        all_d1_smis: set[str] = set()
+        for ms, r1 in zip(mol_specs, d1_res, strict=True):
+            mid = ms["mid"]
+            seed_smis = [s for s, _ in ms["same_seeds"][:6]]
+            alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:8] if s not in set(seed_smis)]
+            cand_items = r1["selected"]
+            cand_smis = [x["smiles"] for x in cand_items]
+            score_list = seed_smis + alt_seed_smis + cand_smis
+            all_d1_smis.update(score_list)
+            d1_mol_cands.append((mid, score_list, ms["queries"]))
+            d1_meta_map[mid] = (len(seed_smis), len(alt_seed_smis), cand_items)
+
+        d1_raw_map, scored_mids, sf_cpu_s, sf_gpu_s = score_molecules_specflux_batched(
+            specflux_predictor,
+            d1_mol_cands,
+            workers=workers,
+            base_graph_batch=sf_batch_size,
+            use_missing_token=use_missing_token,
+            model_indices=[0],
+            executor=active_ex,
+            parsed_cache=parsed_cache,
+        )
+    finally:
+        if own_pool is not None:
+            own_pool.shutdown(wait=True)
 
     final_by_mid: dict[str, list[dict]] = {}
     for ms in mol_specs:
@@ -802,6 +881,11 @@ def run_specsearch_batch(
         scored_items.sort(
             key=lambda r: (
                 0 if float(r.get("d_bern_max", 0.0)) >= -14.0 else 1,
+                -(
+                    r["sf_raw"]
+                    + 0.005 * max(-14.0, min(15.0, float(r.get("d_bern_max", 0.0))))
+                    + 0.03 * min(int(r.get("n_seeds", 1)) - 1, 3)
+                ),
                 -r["sf_raw"],
                 -r["n_seeds"],
             )
@@ -815,6 +899,7 @@ def run_specsearch_batch(
     stats = {
         "n_mols": len(mol_specs),
         "d1_unique_scored": len(all_d1_smis),
+        "pool_init_s": round(pool_init_s, 2),
         "d1_cpu_s": round(d1_cpu_s, 2),
         "sf_cpu_s": round(sf_cpu_s, 2),
         "sf_gpu_s": round(sf_gpu_s, 2),
@@ -837,6 +922,11 @@ def rescore_finalists_multifold(
     min_sf1_raw: float = -1e9,
     min_d_bern: float = -1e9,
     graft_sf1_min: float = -1e9,
+    centroid_min_seeds: int = 0,
+    centroid_min_sf1_delta: float = -0.08,
+    centroid_min_sf1_raw: float = 0.75,
+    executor: ProcessPoolExecutor | None = None,
+    parsed_cache: dict[str, tuple[object, object]] | None = None,
 ) -> tuple[int, float, float]:
     mol_cands: list[tuple[str, list[str], list[dict]]] = []
     meta_map: dict[str, tuple[int, int, list[dict]]] = {}
@@ -845,21 +935,41 @@ def rescore_finalists_multifold(
         cands = final_by_mid.get(mid, [])
         if not cands:
             continue
-        qual = [
-            c
-            for c in cands
-            if float(c["sf_delta"])
-            >= (max(min_sf1_delta, graft_sf1_min) if c["op"] == "rgroup_graft" else min_sf1_delta)
-            and float(c["sf_raw"]) >= min_sf1_raw
-            and float(c.get("d_bern_max", 0.0)) >= min_d_bern
-        ]
+        qual: list[dict] = []
+        for c in cands:
+            sf_d = float(c["sf_delta"])
+            sf_r = float(c["sf_raw"])
+            d_b = float(c.get("d_bern_max", 0.0))
+            n_s = int(c.get("n_seeds", 1))
+            ok_a = (
+                sf_d
+                >= (
+                    max(min_sf1_delta, graft_sf1_min)
+                    if c["op"] == "rgroup_graft"
+                    else min_sf1_delta
+                )
+                and sf_r >= min_sf1_raw
+            )
+            ok_b = (
+                centroid_min_seeds > 0
+                and c["op"] != "rgroup_graft"
+                and n_s >= centroid_min_seeds
+                and sf_d >= centroid_min_sf1_delta
+                and sf_r >= centroid_min_sf1_raw
+            )
+            if (ok_a or ok_b) and d_b >= min_d_bern:
+                qual.append(c)
+            else:
+                c["sf1_delta"] = c["sf_delta"]
+                c["sf_raw"] = -1e9
+                c["sf_delta"] = -1e9
         if not qual:
             continue
         seed_smis = [s for s, _ in ms["same_seeds"][:6]]
         alt_seed_smis = [s for s in ms.get("alt_same_seeds", [])[:8] if s not in set(seed_smis)]
-        cand_smis = [c["smiles"] for c in cands]
+        cand_smis = [c["smiles"] for c in qual]
         mol_cands.append((mid, seed_smis + alt_seed_smis + cand_smis, ms["queries"]))
-        meta_map[mid] = (len(seed_smis), len(alt_seed_smis), cands)
+        meta_map[mid] = (len(seed_smis), len(alt_seed_smis), qual)
 
     if not mol_cands:
         return 0, 0.0, 0.0
@@ -871,6 +981,8 @@ def rescore_finalists_multifold(
         base_graph_batch=sf_batch_size,
         use_missing_token=use_missing_token,
         model_indices=model_indices,
+        executor=executor,
+        parsed_cache=parsed_cache,
     )
     for mid, (n_s, n_alt, cands) in meta_map.items():
         if mid not in scored_mids:

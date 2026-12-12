@@ -293,7 +293,12 @@ def op_bond_order_shifts(
             x_other = [n.GetIdx() for n in work.GetAtomWithIdx(x_idx).GetNeighbors() if n.GetIdx() != c_idx]
             if len(x_other) == 1:
                 r2 = x_other[0]
-                if r1 != r2 and work.GetBondBetweenAtoms(r1, x_idx) is None and work.GetBondBetweenAtoms(r2, c_idx) is None:
+                if (
+                    r1 != r2
+                    and work.GetBondBetweenAtoms(x_idx, r2).GetBondType() == Chem.BondType.SINGLE
+                    and work.GetBondBetweenAtoms(r1, x_idx) is None
+                    and work.GetBondBetweenAtoms(r2, c_idx) is None
+                ):
                     em = Chem.RWMol(work)
                     em.RemoveBond(r1, c_idx)
                     em.RemoveBond(r2, x_idx)
@@ -382,11 +387,19 @@ def op_bridge_and_pendant(
     max_edits: int = 120,
     atom_priority: list[float] | None = None,
     return_mols: bool = False,
+    arom_mol: Chem.Mol | None = None,
 ) -> list:
     results: dict[str, tuple[str, Chem.Mol]] = {}
     n_atoms = work.GetNumAtoms()
     h_counts = [work.GetAtomWithIdx(i).GetTotalNumHs() for i in range(n_atoms)]
     z_nums = [work.GetAtomWithIdx(i).GetAtomicNum() for i in range(n_atoms)]
+    arom_n_tertiary: set[int] = set()
+    if arom_mol is not None:
+        arom_n_tertiary = {
+            a.GetIdx()
+            for a in arom_mol.GetAtoms()
+            if a.GetIsAromatic() and a.GetAtomicNum() == 7 and a.GetTotalNumHs() == 0
+        }
 
     adj: list[list[tuple[int, Chem.BondType]]] = [[] for _ in range(n_atoms)]
     for bond in work.GetBonds():
@@ -451,6 +464,8 @@ def op_bridge_and_pendant(
         cand_sites.sort(key=lambda i: -atom_priority[i])
 
     for b_anc, s_att, small in pendants:
+        if b_anc in arom_n_tertiary:
+            continue
         seen_tgt_orb: set[int] = set()
         for tgt in cand_sites:
             if tgt in small or tgt == b_anc or h_counts[tgt] < 1:
@@ -514,6 +529,8 @@ def op_bridge_and_pendant(
 
     for b_anc, s_att, big, small in block_bridges:
         for anc, att, host in ((b_anc, s_att, big), (s_att, b_anc, small)):
+            if anc in arom_n_tertiary:
+                continue
             seen_tgt = set()
             for tgt in host:
                 if tgt == anc or h_counts[tgt] < 1 or z_nums[tgt] not in (6, 7):

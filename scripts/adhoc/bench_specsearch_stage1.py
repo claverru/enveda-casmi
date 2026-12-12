@@ -42,14 +42,25 @@ from enveda_casmi.specsearch.grammar import metric_and_ik14
 from enveda_casmi.specsearch.search import (
     CORE_DELTAS,
     FastRefIndex,
+    create_specsearch_pool,
     rescore_finalists_multifold,
     run_specsearch_batch,
 )
 
 RDLogger.DisableLog("rdApp.*")
 
-CRV2_BATCH = 1
+CRV2_BATCH = 4
+_LAST_CRV2_ASM_S = [0.0]
 ALLOWED_SYMBOLS = set(ELEMENTS)
+
+
+def _heavy_formula_key(mol: Chem.Mol) -> tuple[tuple[int, int], ...]:
+    counts: dict[int, int] = {}
+    for atom in mol.GetAtoms():
+        z = atom.GetAtomicNum()
+        if z > 1:
+            counts[z] = counts.get(z, 0) + 1
+    return tuple(sorted(counts.items()))
 
 
 def _mem_avail_gib() -> float:
@@ -171,6 +182,7 @@ def _score_groups_crv2(
     t0 = time.perf_counter()
     items = []
     valid_groups = []
+    t_asm0 = time.perf_counter()
     for g in groups:
         sid = g["source_id"]
         if sid not in spec_map:
@@ -191,6 +203,7 @@ def _score_groups_crv2(
             )
         )
         valid_groups.append(g)
+    asm_s = round(time.perf_counter() - t_asm0, 2)
 
     if not items:
         return {}, 0.0, 0.0
@@ -227,6 +240,7 @@ def _score_groups_crv2(
         (g["mid"], g["group_id"]): acc[idx].tolist()
         for idx, g in enumerate(valid_groups)
     }
+    _LAST_CRV2_ASM_S[0] = asm_s
     return scores, round(time.perf_counter() - t0, 2), round(infer_s, 2)
 
 
@@ -242,22 +256,46 @@ def _build_joint_groups(
     graft_sf_min: float = 0.20,
     min_sf_raw: float = 0.50,
     min_d_bern: float = -12.0,
+    centroid_min_seeds: int = 4,
+    centroid_sf_min: float = -0.05,
+    centroid_sf_raw_min: float = 0.80,
 ) -> tuple[list[dict], float]:
     t0 = time.perf_counter()
     joint_groups: list[dict] = []
+    key_cache: dict[str, tuple[str | None, str | None]] = {}
+
+    def cached_keys(smi: str) -> tuple[str | None, str | None]:
+        got = key_cache.get(smi)
+        if got is None:
+            got = metric_and_ik14(smi)
+            key_cache[smi] = got
+        return got
+
     for mid in mids:
-        passing = [
-            c
-            for c in ss_by_mid.get(mid, [])
-            if float(c.get("sf_delta", -999.0))
-            >= (
-                max(min_sf_delta_for_crv2, graft_sf_min)
-                if c.get("op") == "rgroup_graft"
-                else min_sf_delta_for_crv2
+        passing = []
+        for c in ss_by_mid.get(mid, []):
+            sf_d = float(c.get("sf_delta", -999.0))
+            sf_r = float(c.get("sf_raw", -999.0))
+            d_b = float(c.get("d_bern_max", 0.0))
+            n_s = int(c.get("n_seeds", 1))
+            ok_a = (
+                sf_d
+                >= (
+                    max(min_sf_delta_for_crv2, graft_sf_min)
+                    if c.get("op") == "rgroup_graft"
+                    else min_sf_delta_for_crv2
+                )
+                and sf_r >= min_sf_raw
             )
-            and float(c.get("sf_raw", -999.0)) >= min_sf_raw
-            and float(c.get("d_bern_max", 0.0)) >= min_d_bern
-        ]
+            ok_b = (
+                centroid_min_seeds > 0
+                and c.get("op") != "rgroup_graft"
+                and n_s >= centroid_min_seeds
+                and sf_d >= centroid_sf_min
+                and sf_r >= centroid_sf_raw_min
+            )
+            if (ok_a or ok_b) and d_b >= min_d_bern:
+                passing.append(c)
         if not passing:
             continue
         passing.sort(
@@ -267,10 +305,11 @@ def _build_joint_groups(
             )
         )
         cand_mfs: set[str] = set()
-        cand_parsed: list[tuple[dict, str, str, str, object]] = []
+        cand_heavy_mfs: set[tuple[tuple[int, int], ...]] = set()
+        cand_parsed: list[tuple[dict, str | None, str, str, object]] = []
         for cand in passing:
             csmi = cand["smiles"]
-            mk, rk = metric_and_ik14(csmi)
+            mk, rk = cached_keys(csmi)
             if not rk or (mk and mk in e180_only) or rk in e180_only:
                 continue
             mol = Chem.MolFromSmiles(csmi)
@@ -278,6 +317,7 @@ def _build_joint_groups(
                 continue
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             cand_mfs.add(mf_str)
+            cand_heavy_mfs.add(_heavy_formula_key(mol))
             cand_parsed.append((cand, mk, rk, mf_str, mol))
         if not cand_parsed:
             continue
@@ -290,14 +330,21 @@ def _build_joint_groups(
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 continue
+            try:
+                rk_fast = Chem.MolToInchiKey(mol)[:14]
+            except (ValueError, RuntimeError, TypeError):
+                rk_fast = None
+            if rk_fast:
+                existing_raw.add(rk_fast)
+            if _heavy_formula_key(mol) in cand_heavy_mfs:
+                mk, rk = cached_keys(smi)
+                if mk:
+                    existing_keys.add(mk)
+                if rk:
+                    existing_raw.add(rk)
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             if mf_str not in cand_mfs:
                 continue
-            mk, rk = metric_and_ik14(smi)
-            if mk:
-                existing_keys.add(mk)
-            if rk:
-                existing_raw.add(rk)
             cl = cleavage_of(smi)
             if cl is None:
                 continue
@@ -323,25 +370,24 @@ def _build_joint_groups(
                 rec["raw_ik14"] = rk
                 lst.append((rec, cl))
 
-        for gid, ((mf_str, sig), ss_pairs) in enumerate(novel_by_f_sig.items()):
-            db_rows = db_by_f_sig[(mf_str, sig)]
-            db_cap = max(1, 25 - len(ss_pairs))
-            db_slice = db_rows[:db_cap]
-            db_smis = [s for _, s, _ in db_slice]
-            db_clvs = [cl for _, _, cl in db_slice]
-            ss_cands = [p[0] for p in ss_pairs]
-            ss_clvs = [p[1] for p in ss_pairs]
-            joint_groups.append(
-                {
-                    "mid": mid,
-                    "source_id": source_by_mid[mid],
-                    "group_id": gid,
-                    "n_db": len(db_smis),
-                    "smiles": db_smis + [c["smiles"] for c in ss_cands],
-                    "cleavages": db_clvs + ss_clvs,
-                    "ss_meta": ss_cands,
-                }
-            )
+        gid = 0
+        for (mf_str, sig), ss_pairs in novel_by_f_sig.items():
+            db_rows = db_by_f_sig[(mf_str, sig)][:24]
+            db_smis = [s for _, s, _ in db_rows]
+            db_clvs = [cl for _, _, cl in db_rows]
+            for cand_rec, cand_cl in ss_pairs:
+                joint_groups.append(
+                    {
+                        "mid": mid,
+                        "source_id": source_by_mid[mid],
+                        "group_id": gid,
+                        "n_db": len(db_smis),
+                        "smiles": db_smis + [cand_rec["smiles"]],
+                        "cleavages": db_clvs + [cand_cl],
+                        "ss_meta": [cand_rec],
+                    }
+                )
+                gid += 1
     return joint_groups, round(time.perf_counter() - t0, 2)
 
 
@@ -588,33 +634,46 @@ class Stage1BenchCLI(CLISettings):
                     b133_specs[k]["graft_donors"] = donors
 
         b133_prep_s = round(time.perf_counter() - t_b_prep, 2)
-        b133_ss, b133_stats = run_specsearch_batch(
-            b133_specs,
-            sf_pred,
-            workers=self.workers,
-            d1_budget=self.d1_budget,
-            bo_quota=self.bo_quota,
-            alt_quota=self.alt_quota,
-            graft_quota=self.graft_quota,
-            top_k_out=self.top_k_out,
-            use_missing_token=self.use_missing_token,
-            rg_index=rg_b133,
-        )
+        b133_cache: dict[str, tuple[object, object]] = {}
+        b133_pool = create_specsearch_pool(sf_pred, workers=self.workers, rg_index=rg_b133)
+        try:
+            b133_ss, b133_stats = run_specsearch_batch(
+                b133_specs,
+                sf_pred,
+                workers=self.workers,
+                d1_budget=self.d1_budget,
+                bo_quota=self.bo_quota,
+                alt_quota=self.alt_quota,
+                graft_quota=self.graft_quota,
+                top_k_out=self.top_k_out,
+                use_missing_token=self.use_missing_token,
+                rg_index=rg_b133,
+                executor=b133_pool,
+                parsed_cache=b133_cache,
+            )
 
-        b133_tz_specs = [ms for ms in b133_specs if ms["tag"] in ("in86_tz_np", "out86_tz")]
-        b133_ss_tz5 = {ms["mid"]: [dict(c) for c in b133_ss.get(ms["mid"], [])] for ms in b133_tz_specs}
-        b133_tz5_n, b133_tz5_cpu_s, b133_tz5_gpu_s = rescore_finalists_multifold(
-            b133_tz_specs,
-            b133_ss_tz5,
-            sf_pred,
-            model_indices=[0, 1, 2, 3, 4],
-            min_sf1_delta=self.crv2_sf_prefilter,
-            workers=self.workers,
-            use_missing_token=self.use_missing_token,
-            min_sf1_raw=self.min_sf_raw,
-            min_d_bern=self.min_d_bern,
-            graft_sf1_min=self.graft_sf_min,
-        )
+            b133_tz_specs = [ms for ms in b133_specs if ms["tag"] in ("in86_tz_np", "out86_tz")]
+            b133_ss_tz5 = {
+                ms["mid"]: [dict(c) for c in b133_ss.get(ms["mid"], [])] for ms in b133_tz_specs
+            }
+            b133_tz5_n, b133_tz5_cpu_s, b133_tz5_gpu_s = rescore_finalists_multifold(
+                b133_tz_specs,
+                b133_ss_tz5,
+                sf_pred,
+                model_indices=[0, 1, 2, 3, 4],
+                min_sf1_delta=self.crv2_sf_prefilter,
+                workers=self.workers,
+                use_missing_token=self.use_missing_token,
+                min_sf1_raw=self.min_sf_raw,
+                min_d_bern=self.min_d_bern,
+                graft_sf1_min=self.graft_sf_min,
+                centroid_min_seeds=4,
+                executor=b133_pool,
+                parsed_cache=b133_cache,
+            )
+        finally:
+            if b133_pool is not None:
+                b133_pool.shutdown(wait=True)
 
         s98_meta = pl.read_parquet(self.bench_main_dir / "metadata.parquet").filter(
             pl.col("true_zero_leak")
@@ -767,31 +826,44 @@ class Stage1BenchCLI(CLISettings):
                     s98_specs[k]["graft_donors"] = donors
 
         s98_prep_s = round(time.perf_counter() - t_s_prep, 2)
-        s98_ss, s98_stats = run_specsearch_batch(
-            s98_specs,
-            sf_pred,
-            workers=self.workers,
-            d1_budget=self.d1_budget,
-            bo_quota=self.bo_quota,
-            alt_quota=self.alt_quota,
-            graft_quota=self.graft_quota,
-            top_k_out=self.top_k_out,
-            use_missing_token=self.use_missing_token,
-            rg_index=rg_unmasked,
-        )
-        s98_open_specs = [ms for ms in s98_specs if lib_max_s98.get(ms["mid"], 0.0) < 0.90]
-        s98_sf5_n, s98_sf5_cpu_s, s98_sf5_gpu_s = rescore_finalists_multifold(
-            s98_open_specs,
-            s98_ss,
-            sf_pred,
-            model_indices=[0, 1, 2, 3, 4],
-            min_sf1_delta=self.crv2_sf_prefilter,
-            workers=self.workers,
-            use_missing_token=self.use_missing_token,
-            min_sf1_raw=self.min_sf_raw,
-            min_d_bern=self.min_d_bern,
-            graft_sf1_min=self.graft_sf_min,
-        )
+        t_s98_pool = time.perf_counter()
+        s98_cache: dict[str, tuple[object, object]] = {}
+        s98_pool = create_specsearch_pool(sf_pred, workers=self.workers, rg_index=rg_unmasked)
+        s98_pool_init_s = round(time.perf_counter() - t_s98_pool, 2)
+        try:
+            s98_ss, s98_stats = run_specsearch_batch(
+                s98_specs,
+                sf_pred,
+                workers=self.workers,
+                d1_budget=self.d1_budget,
+                bo_quota=self.bo_quota,
+                alt_quota=self.alt_quota,
+                graft_quota=self.graft_quota,
+                top_k_out=self.top_k_out,
+                use_missing_token=self.use_missing_token,
+                rg_index=rg_unmasked,
+                executor=s98_pool,
+                parsed_cache=s98_cache,
+            )
+            s98_open_specs = [ms for ms in s98_specs if lib_max_s98.get(ms["mid"], 0.0) < 0.90]
+            s98_sf5_n, s98_sf5_cpu_s, s98_sf5_gpu_s = rescore_finalists_multifold(
+                s98_open_specs,
+                s98_ss,
+                sf_pred,
+                model_indices=[0, 1, 2, 3, 4],
+                min_sf1_delta=self.crv2_sf_prefilter,
+                workers=self.workers,
+                use_missing_token=self.use_missing_token,
+                min_sf1_raw=self.min_sf_raw,
+                min_d_bern=self.min_d_bern,
+                graft_sf1_min=self.graft_sf_min,
+                centroid_min_seeds=4,
+                executor=s98_pool,
+                parsed_cache=s98_cache,
+            )
+        finally:
+            if s98_pool is not None:
+                s98_pool.shutdown(wait=True)
 
         del sf_pred
         gc.collect()
@@ -849,6 +921,7 @@ class Stage1BenchCLI(CLISettings):
         s98_scores_5f, s98_cr_5f_s, s98_cr_inf_s = _score_groups_crv2(
             s98_groups, s98_cr_specs, self.crv2_dir, (0, 1, 2, 3, 4), device
         )
+        s98_cr_asm_s = _LAST_CRV2_ASM_S[0]
 
         def collect_best_by_mol(groups: list[dict], scores_map: dict) -> dict[str, list[dict]]:
             by_mid: dict[str, list[dict]] = {}
@@ -988,7 +1061,21 @@ class Stage1BenchCLI(CLISettings):
             t1 = [
                 c
                 for c in rows
-                if c["op"] != "rgroup_graft" and c["rel_margin"] >= tau and c["sf_delta"] >= sf_min
+                if c["op"] != "rgroup_graft"
+                and c["rel_margin"] >= tau
+                and c["sf_delta"] >= sf_min
+                and c["sf_raw"] >= self.min_sf_raw
+                and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
+            ]
+            t1_b = [
+                c
+                for c in rows
+                if c["op"] != "rgroup_graft"
+                and int(c.get("n_seeds", 1)) >= 4
+                and c["rel_margin"] >= -1.00
+                and c["sf_delta"] >= -0.05
+                and c["sf_raw"] >= 0.80
+                and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
             ]
             t2 = [
                 c
@@ -996,8 +1083,10 @@ class Stage1BenchCLI(CLISettings):
                 if c["op"] == "rgroup_graft"
                 and c["rel_margin"] >= tau
                 and c["sf_delta"] >= max(sf_min, self.graft_sf_min)
+                and c["sf_raw"] >= self.min_sf_raw
+                and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
             ]
-            pool = t1 if t1 else t2
+            pool = t1 if t1 else (t1_b if t1_b else t2)
             if not pool:
                 return None
             pool.sort(
@@ -1011,7 +1100,7 @@ class Stage1BenchCLI(CLISettings):
 
         sweep_rows = []
         for sf_min in (0.0, 0.02, 0.06, 0.12, 0.20):
-            for tau in (0.15, 0.25, 0.40, 0.65):
+            for tau in (0.0, 0.05, 0.15, 0.25, 0.40, 0.65):
                 b133_added = 0
                 b133_added_pf0 = 0
                 b133_added_by_bucket: dict[str, int] = {}
@@ -1122,14 +1211,19 @@ class Stage1BenchCLI(CLISettings):
                 )
 
         n_s98_specs = max(len(s98_specs), 1)
+        n_s98_open = max(len(s98_open_specs), 1)
         cpu_s_per_mol = (
-            s98_prep_s + s98_stats["d1_cpu_s"] + s98_stats["sf_cpu_s"] + s98_sf5_cpu_s + s98_grp_s
-        ) / n_s98_specs
-        gpu_s_per_mol = (s98_stats["sf_gpu_s"] + s98_sf5_gpu_s + s98_cr_inf_s) / n_s98_specs
+            (s98_prep_s + s98_stats["d1_cpu_s"] + s98_stats["sf_cpu_s"]) / n_s98_specs
+            + (s98_sf5_cpu_s + s98_grp_s + s98_cr_asm_s) / n_s98_open
+        )
+        gpu_s_per_mol = (
+            s98_stats["sf_gpu_s"] / n_s98_specs
+            + (s98_sf5_gpu_s + s98_cr_inf_s) / n_s98_open
+        )
         proj_1400_xeon_2xt4_min = round(
             (
                 1400.0 * (2.5 * cpu_s_per_mol + 1.0 * gpu_s_per_mol)
-                + (ref_index_init_s + rg_load_s) * 2.5
+                + (ref_index_init_s + rg_load_s + s98_pool_init_s) * 2.5
                 + 30.0
             )
             / 60.0,
@@ -1169,6 +1263,7 @@ class Stage1BenchCLI(CLISettings):
                 "b133_crv2_f0_s": b133_cr_f0_s,
                 "b133_crv2_f0_infer_s": b133_cr_inf_s,
                 "s98_prep_s": s98_prep_s,
+                "s98_pool_init_s": s98_pool_init_s,
                 "s98_search": s98_stats,
                 "s98_sf5_mols": s98_sf5_n,
                 "s98_sf5_cpu_s": s98_sf5_cpu_s,
