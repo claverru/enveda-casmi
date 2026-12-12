@@ -1,5 +1,6 @@
 import gc
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -22,14 +23,20 @@ if str(REPO_ROOT) not in sys.path:
 import enveda_casmi
 
 SPECFLUX_PKG = Path("../enveda-CASMI-specflux/src/enveda_casmi")
-if SPECFLUX_PKG.exists() and str(SPECFLUX_PKG) not in enveda_casmi.__path__:
-    enveda_casmi.__path__.append(str(SPECFLUX_PKG))
+if SPECFLUX_PKG.exists():
+    if str(SPECFLUX_PKG) not in enveda_casmi.__path__:
+        enveda_casmi.__path__.append(str(SPECFLUX_PKG))
+    os.environ.setdefault("ENVEDA_SPECFLUX_PKG", str(SPECFLUX_PKG))
 
 from enveda_casmi.specflux.inference import SpecFluxPredictor
 
 from enveda_casmi.cli import CLISettings
 from enveda_casmi.specsearch.graft import RGroupIndex
 from enveda_casmi.specsearch.grammar import metric_and_ik14
+from enveda_casmi.specsearch.phase4_runner import (
+    _heavy_formula_key,
+    _is_base_tautomer_dup,
+)
 from enveda_casmi.specsearch.search import (
     CORE_DELTAS,
     FastRefIndex,
@@ -42,7 +49,6 @@ from scripts.adhoc.bench_specsearch_stage1 import (
     _formula_str_from_vec,
     _load_crv2_spectra,
     _load_specflux_queries,
-    _mrr25_of,
     _safe_formula_counts,
     _score_groups_crv2,
 )
@@ -50,9 +56,30 @@ from scripts.adhoc.bench_specsearch_stage1 import (
 RDLogger.DisableLog("rdApp.*")
 
 
-def _truth_rank_of(smis: list[str], truth_keys: set[str]) -> int | None:
+def _truth_rank_of(
+    smis: list[str],
+    truth_keys: set[str],
+    truth_hkey: tuple[tuple[int, int], ...] | None = None,
+    key_cache: dict[str, tuple[str | None, str | None]] | None = None,
+) -> int | None:
+    kc = key_cache if key_cache is not None else {}
     for rank, s in enumerate(smis[:25], start=1):
-        mk, rk = metric_and_ik14(s)
+        mol = Chem.MolFromSmiles(s)
+        if mol is None:
+            continue
+        try:
+            rk_fast = Chem.MolToInchiKey(mol)[:14]
+        except (ValueError, RuntimeError, TypeError):
+            rk_fast = None
+        if rk_fast and rk_fast in truth_keys:
+            return rank
+        if truth_hkey is not None and _heavy_formula_key(mol) != truth_hkey:
+            continue
+        got = kc.get(s)
+        if got is None:
+            got = metric_and_ik14(s)
+            kc[s] = got
+        mk, rk = got
         if (mk and mk in truth_keys) or (rk and rk in truth_keys):
             return rank
     return None
@@ -78,10 +105,31 @@ def _pick_best(
     min_ndb: int,
     allow_graft: bool = True,
     centroid_min_seeds: int = 4,
+    centroid_min_s98: int = 2,
+    centroid_min_w_inv: float = 0.90,
     centroid_sf_min: float = -0.05,
-    centroid_sf_raw_min: float = 0.80,
+    centroid_sf_raw_min: float = 0.90,
     centroid_tau: float = -1.00,
+    base_smis: list[str] | None = None,
+    key_cache: dict[str, tuple[str | None, str | None]] | None = None,
 ) -> dict | None:
+    kc = key_cache if key_cache is not None else {}
+
+    def first_novel(pool: list[dict]) -> dict | None:
+        pool.sort(
+            key=lambda r: (
+                -(r["rel_margin"] + 6.0 * r["sf_delta"] + 0.1 * float(r.get("d_bern_max", 0.0))),
+                -r["sf_raw"],
+                -r["n_seeds"],
+                str(r["smiles"]),
+            )
+        )
+        for c in pool:
+            if base_smis is not None and _is_base_tautomer_dup(c, base_smis, kc):
+                continue
+            return c
+        return None
+
     t1 = [
         c
         for c in rows
@@ -92,12 +140,18 @@ def _pick_best(
         and float(c.get("d_bern_max", 0.0)) >= d_bern_min
         and int(c.get("n_db", 0)) >= min_ndb
     ]
+    if t1:
+        got = first_novel(t1)
+        if got is not None:
+            return got
     t1_b = (
         [
             c
             for c in rows
             if c["op"] != "rgroup_graft"
             and int(c.get("n_seeds", 1)) >= centroid_min_seeds
+            and int(c.get("n_s98", 0)) >= centroid_min_s98
+            and float(c.get("w_inv", 0.0)) >= centroid_min_w_inv
             and c["rel_margin"] >= centroid_tau
             and c["sf_delta"] >= centroid_sf_min
             and c["sf_raw"] >= centroid_sf_raw_min
@@ -107,6 +161,10 @@ def _pick_best(
         if centroid_min_seeds > 0
         else []
     )
+    if t1_b:
+        got = first_novel(t1_b)
+        if got is not None:
+            return got
     t2 = (
         [
             c
@@ -121,17 +179,7 @@ def _pick_best(
         if allow_graft
         else []
     )
-    pool = t1 if t1 else (t1_b if t1_b else t2)
-    if not pool:
-        return None
-    pool.sort(
-        key=lambda r: (
-            -(r["rel_margin"] + 6.0 * r["sf_delta"] + 0.1 * float(r.get("d_bern_max", 0.0))),
-            -r["sf_raw"],
-            -r["n_seeds"],
-        )
-    )
-    return pool[0]
+    return first_novel(t2) if t2 else None
 
 
 def _run_one_bench(
@@ -195,6 +243,7 @@ def _run_one_bench(
             continue
         target_mf = rdMolDescriptors.CalcMolFormula(top_mol)
 
+        excl_smis: list[str] = []
         same_seeds: list[tuple[str, str]] = []
         seen_s: set[str] = set()
         for s in sub_smis:
@@ -203,15 +252,14 @@ def _run_one_bench(
                 continue
             Chem.RemoveStereochemistry(cm)
             cs = Chem.MolToSmiles(cm, isomericSmiles=False)
-            if rdMolDescriptors.CalcMolFormula(cm) == target_mf and cs not in seen_s:
+            excl_smis.append(cs)
+            if (
+                len(same_seeds) < args.s98_max_seeds
+                and rdMolDescriptors.CalcMolFormula(cm) == target_mf
+                and cs not in seen_s
+            ):
                 same_seeds.append((cs, "s98_list"))
                 seen_s.add(cs)
-                if len(same_seeds) >= 6:
-                    break
-        for s in ref_unmasked.top_same(p_vec, pf0_t, 4):
-            if s not in seen_s:
-                same_seeds.append((s, "db_same"))
-                seen_s.add(s)
 
         delta_seeds = ref_unmasked.select_per_delta(
             p_vec,
@@ -256,6 +304,7 @@ def _run_one_bench(
                 "pred_fp": p_vec,
                 "queries": q_sf.get(mid, []),
                 "same_seeds": same_seeds,
+                "excl_smis": excl_smis,
                 "base_bern_smis": sub_smis[:6],
                 "alt_same_seeds": alt_same_seeds,
                 "delta_seeds": delta_seeds,
@@ -308,7 +357,10 @@ def _run_one_bench(
             min_sf1_raw=max(0.0, args.prefilter_sf_raw - 0.05),
             min_d_bern=args.prefilter_d_bern,
             graft_sf1_min=min(args.prefilter_sf_delta - 0.05, -0.05),
-            centroid_min_seeds=4,
+            centroid_min_seeds=args.centroid_min_seeds,
+            centroid_min_s98=args.centroid_min_s98,
+            centroid_min_w_inv=args.centroid_min_w_inv,
+            centroid_min_sf1_raw=max(0.0, args.centroid_sf_raw_min - 0.05),
             executor=ctrl_pool,
             parsed_cache=ctrl_cache,
         )
@@ -322,11 +374,16 @@ def _run_one_bench(
         sub_lists,
         ss_out,
         e180_only,
+        max_ss_per_group=args.top_k_out + (3 if args.graft_quota > 0 else 0),
         min_sf_delta_for_crv2=args.prefilter_sf_delta,
         min_db_rivals=1,
         graft_sf_min=args.prefilter_sf_delta,
         min_sf_raw=args.prefilter_sf_raw,
         min_d_bern=args.prefilter_d_bern,
+        centroid_min_seeds=args.centroid_min_seeds,
+        centroid_min_s98=args.centroid_min_s98,
+        centroid_min_w_inv=args.centroid_min_w_inv,
+        centroid_sf_raw_min=args.centroid_sf_raw_min,
     )
     cr_specs = _load_crv2_spectra((bench_dir / "test.parquet",), mid_set)
     cr_scores, cr_s, cr_inf_s = _score_groups_crv2(
@@ -334,8 +391,10 @@ def _run_one_bench(
     )
 
     truth_keys: dict[str, set[str]] = {}
+    truth_hkeys: dict[str, tuple[tuple[int, int], ...] | None] = {}
     truth_ranks: dict[str, int | None] = {}
     base_mrr: dict[str, float] = {}
+    truth_kc: dict[str, tuple[str | None, str | None]] = {}
     for mid, row in meta_rows.items():
         tks = {
             k
@@ -343,8 +402,13 @@ def _run_one_bench(
             if k
         }
         truth_keys[mid] = tks
-        truth_ranks[mid] = _truth_rank_of(sub_lists.get(mid, []), tks)
-        base_mrr[mid] = _mrr25_of(sub_lists.get(mid, []), tks)
+        raw_tsmi = row.get("smiles")
+        tmol = Chem.MolFromSmiles(raw_tsmi) if raw_tsmi and "." not in raw_tsmi else None
+        thk = _heavy_formula_key(tmol) if tmol is not None else None
+        truth_hkeys[mid] = thk
+        tr = _truth_rank_of(sub_lists.get(mid, []), tks, thk, truth_kc)
+        truth_ranks[mid] = tr
+        base_mrr[mid] = (1.0 / tr) if tr is not None else 0.0
 
     by_mid: dict[str, list[dict]] = {}
     flat_rows: list[dict] = []
@@ -381,6 +445,8 @@ def _run_one_bench(
                     "sub": rec["sub"],
                     "n_db": n_db,
                     "n_seeds": int(rec["n_seeds"]),
+                    "n_s98": int(rec.get("n_s98", 0)),
+                    "w_inv": float(rec.get("w_inv", 0.0)),
                     "sf_raw": float(rec["sf_raw"]),
                     "sf_delta": float(rec["sf_delta"]),
                     "d_bern_max": float(rec.get("d_bern_max", 0.0)),
@@ -395,6 +461,8 @@ def _run_one_bench(
         pl.DataFrame(flat_rows).write_parquet(
             args.out / f"control_{name}_{args.report_tag}.parquet"
         )
+
+    pick_kc: dict[str, tuple[str | None, str | None]] = {}
 
     def eval_subset(
         sub_mids: list[str],
@@ -431,6 +499,12 @@ def _run_one_bench(
                 d_bern_min=d_bern_min,
                 min_ndb=min_ndb,
                 allow_graft=allow_graft,
+                centroid_min_seeds=args.centroid_min_seeds,
+                centroid_min_s98=args.centroid_min_s98,
+                centroid_min_w_inv=args.centroid_min_w_inv,
+                centroid_sf_raw_min=args.centroid_sf_raw_min,
+                base_smis=sub_lists.get(mid),
+                key_cache=pick_kc,
             )
             if pk is None:
                 continue
@@ -441,7 +515,8 @@ def _run_one_bench(
             old_list = sub_lists[mid]
             ins_idx = seat - 1
             new_list = (old_list[:ins_idx] + [pk["smiles"]] + old_list[ins_idx:])[:25]
-            dm = _mrr25_of(new_list, truth_keys[mid]) - base_mrr[mid]
+            new_tr = _truth_rank_of(new_list, truth_keys[mid], truth_hkeys[mid], truth_kc)
+            dm = ((1.0 / new_tr) if new_tr is not None else 0.0) - base_mrr[mid]
             dmrr_sum += dm
             is_hit = (pk["key"] in truth_keys[mid]) or (pk["raw_ik14"] in truth_keys[mid])
             if is_hit:
@@ -463,6 +538,9 @@ def _run_one_bench(
                     "op": pk["op"],
                     "src": pk["src"],
                     "n_db": int(pk["n_db"]),
+                    "n_seeds": int(pk.get("n_seeds", 0)),
+                    "n_s98": int(pk.get("n_s98", 0)),
+                    "w_inv": round(float(pk.get("w_inv", 0.0)), 3),
                     "sf_raw": round(float(pk["sf_raw"]), 3),
                     "sf_delta": round(float(pk["sf_delta"]), 3),
                     "d_bern_max": round(float(pk.get("d_bern_max", 0.0)), 2),
@@ -544,21 +622,26 @@ class AuditControlsCLI(CLISettings):
     )
     out: Path = Field(default=REPO_ROOT / "outputs/experiments/specsearch")
     workers: int = Field(default=4, ge=1, le=8)
-    d1_budget: int = Field(default=50, ge=8, le=200)
+    s98_max_seeds: int = Field(default=6, ge=1, le=25)
+    d1_budget: int = Field(default=40, ge=8, le=200)
     bo_quota: int = Field(default=8, ge=0, le=64)
     alt_quota: int = Field(default=5, ge=0, le=32)
-    graft_quota: int = Field(default=9, ge=0, le=48)
+    graft_quota: int = Field(default=0, ge=0, le=48)
     graft_k_cos: int = Field(default=8, ge=0, le=40)
     graft_k_rec: int = Field(default=10, ge=0, le=40)
     graft_max_db_cos: float = Field(default=0.60, ge=0.0, le=1.0)
     graft_sf_min: float = Field(default=0.20)
-    top_k_out: int = Field(default=5, ge=1, le=20)
+    top_k_out: int = Field(default=8, ge=1, le=20)
     per_delta_cos: int = Field(default=2, ge=1, le=8)
     per_delta_bern: int = Field(default=2, ge=1, le=8)
     prefilter_sf_delta: float = Field(default=-0.02)
     prefilter_sf_raw: float = Field(default=0.45)
     prefilter_d_bern: float = Field(default=-16.0)
-    report_tag: str = Field(default="v7_3m")
+    centroid_min_seeds: int = Field(default=4, ge=0)
+    centroid_min_s98: int = Field(default=2, ge=0)
+    centroid_min_w_inv: float = Field(default=0.90, ge=0.0)
+    centroid_sf_raw_min: float = Field(default=0.90)
+    report_tag: str = Field(default="v11")
 
     def cli_cmd(self) -> None:
         t_all = time.perf_counter()

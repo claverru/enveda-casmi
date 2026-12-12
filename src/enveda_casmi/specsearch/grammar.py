@@ -384,11 +384,14 @@ def op_bridge_and_pendant(
     seed_sizes: Counter[int],
     seed_bridged: int,
     max_pendant: int = 12,
-    max_edits: int = 120,
+    max_edits: int = 64,
     atom_priority: list[float] | None = None,
     return_mols: bool = False,
     arom_mol: Chem.Mol | None = None,
 ) -> list:
+    if max_edits <= 0:
+        return []
+    cap_mig, cap_co, cap_swap, cap_bridge = 36, 8, 4, 16
     results: dict[str, tuple[str, Chem.Mol]] = {}
     n_atoms = work.GetNumAtoms()
     h_counts = [work.GetAtomWithIdx(i).GetTotalNumHs() for i in range(n_atoms)]
@@ -434,11 +437,10 @@ def op_bridge_and_pendant(
             small, big, s_att, b_anc = comp_u, comp_v, u, v
         else:
             small, big, s_att, b_anc = comp_v, comp_u, v, u
-        if 1 <= len(small) <= max_pendant:
-            key = (orbits[b_anc], orbits[s_att])
-            if key not in seen_p_orb:
-                seen_p_orb.add(key)
-                pendants.append((b_anc, s_att, small))
+        key = (orbits[b_anc], orbits[s_att])
+        if 1 <= len(small) <= max_pendant and key not in seen_p_orb:
+            seen_p_orb.add(key)
+            pendants.append((b_anc, s_att, small))
         if len(small) >= 5 and len(big) >= 5:
             block_bridges.append((b_anc, s_att, big, small))
 
@@ -450,20 +452,26 @@ def op_bridge_and_pendant(
             return [(s, v[0], v[1]) for s, v in results.items()]
         return [(s, v[0]) for s, v in results.items()]
 
-    def add_res(em: Chem.RWMol, subop: str) -> bool:
+    sub_counts: dict[str, int] = {}
+
+    def add_res(em: Chem.RWMol, subop: str, cap: int) -> tuple[bool, bool]:
         out = finalize_edit(
             em, target_formula, seed_sizes, seed_bridged, check_rings=False, seen=results
         )
         if out is not None:
             results[out[0]] = (subop, out[1])
-            return len(results) >= max_edits
-        return False
+            sub_counts[subop] = sub_counts.get(subop, 0) + 1
+            return sub_counts[subop] >= cap, len(results) >= max_edits
+        return False, False
 
     cand_sites = list(range(n_atoms))
     if atom_priority is not None:
         cand_sites.sort(key=lambda i: -atom_priority[i])
 
+    stop_sub = cap_mig <= 0
     for b_anc, s_att, small in pendants:
+        if stop_sub:
+            break
         if b_anc in arom_n_tertiary:
             continue
         seen_tgt_orb: set[int] = set()
@@ -480,15 +488,24 @@ def op_bridge_and_pendant(
             em.AddBond(tgt, s_att, Chem.BondType.SINGLE)
             _set_h(em, b_anc, h_counts[b_anc] + 1)
             _set_h(em, tgt, h_counts[tgt] - 1)
-            if add_res(em, "pendant_mig"):
+            hit_cap, hit_tot = add_res(em, "pendant_mig", cap_mig)
+            if hit_tot:
                 return pack()
+            if hit_cap:
+                stop_sub = True
+                break
 
     seen_co: set[int] = set()
+    stop_sub = cap_co <= 0
     for bond in work.GetBonds():
+        if stop_sub:
+            break
         if bond.GetBondType() != Chem.BondType.DOUBLE:
             continue
         u, v = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
         for o_idx, c_idx in ((u, v), (v, u)):
+            if stop_sub:
+                break
             if z_nums[o_idx] == 8 and work.GetAtomWithIdx(o_idx).GetDegree() == 1 and z_nums[c_idx] == 6:
                 if orbits[c_idx] in seen_co:
                     continue
@@ -505,11 +522,18 @@ def op_bridge_and_pendant(
                     em.AddBond(tgt, o_idx, Chem.BondType.DOUBLE)
                     _set_h(em, c_idx, h_counts[c_idx] + 2)
                     _set_h(em, tgt, h_counts[tgt] - 2)
-                    if add_res(em, "carbonyl_mig"):
+                    hit_cap, hit_tot = add_res(em, "carbonyl_mig", cap_co)
+                    if hit_tot:
                         return pack()
+                    if hit_cap:
+                        stop_sub = True
+                        break
 
     seen_sw: set[tuple[int, int, int, int]] = set()
+    stop_sub = cap_swap <= 0
     for i in range(len(pendants)):
+        if stop_sub:
+            break
         anc1, att1, sm1 = pendants[i]
         for j in range(i + 1, len(pendants)):
             anc2, att2, sm2 = pendants[j]
@@ -524,11 +548,20 @@ def op_bridge_and_pendant(
             em.RemoveBond(anc2, att2)
             em.AddBond(anc1, att2, Chem.BondType.SINGLE)
             em.AddBond(anc2, att1, Chem.BondType.SINGLE)
-            if add_res(em, "pendant_swap"):
+            hit_cap, hit_tot = add_res(em, "pendant_swap", cap_swap)
+            if hit_tot:
                 return pack()
+            if hit_cap:
+                stop_sub = True
+                break
 
+    stop_sub = cap_bridge <= 0
     for b_anc, s_att, big, small in block_bridges:
+        if stop_sub:
+            break
         for anc, att, host in ((b_anc, s_att, big), (s_att, b_anc, small)):
+            if stop_sub:
+                break
             if anc in arom_n_tertiary:
                 continue
             seen_tgt = set()
@@ -543,10 +576,17 @@ def op_bridge_and_pendant(
                 em.AddBond(tgt, att, Chem.BondType.SINGLE)
                 _set_h(em, anc, h_counts[anc] + 1)
                 _set_h(em, tgt, h_counts[tgt] - 1)
-                if add_res(em, "bridge_reattach"):
+                hit_cap, hit_tot = add_res(em, "bridge_reattach", cap_bridge)
+                if hit_tot:
                     return pack()
+                if hit_cap:
+                    stop_sub = True
+                    break
 
     return pack()
+
+
+_FRAG_CACHE: dict[str, Chem.Mol | None] = {}
 
 
 def _add_fragment_at(
@@ -556,7 +596,9 @@ def _add_fragment_at(
     frag_smiles: str,
     frag_attach_atom: int = 0,
 ) -> Chem.RWMol | None:
-    frag = Chem.MolFromSmiles(frag_smiles)
+    if frag_smiles not in _FRAG_CACHE:
+        _FRAG_CACHE[frag_smiles] = Chem.MolFromSmiles(frag_smiles)
+    frag = _FRAG_CACHE[frag_smiles]
     if frag is None or h_attach < 1:
         return None
     fh = frag.GetAtomWithIdx(frag_attach_atom).GetTotalNumHs()
@@ -900,9 +942,9 @@ def metric_and_ik14(smiles: str) -> tuple[str | None, str | None]:
     if mol is None:
         return None, None
     Chem.RemoveStereochemistry(mol)
-    raw = Chem.MolToInchiKey(mol)[:14]
+    raw = molecule_key(mol)
     taut = None
     with suppress(Exception):
         taut = canonical_tautomer(Chem.Mol(mol))
-    mkey = molecule_key(taut) if taut is not None else raw
+    mkey = (molecule_key(taut) if taut is not None else None) or raw
     return mkey, raw

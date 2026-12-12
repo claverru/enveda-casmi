@@ -1,5 +1,6 @@
 import gc
 import json
+import os
 import sys
 import tempfile
 import time
@@ -21,8 +22,10 @@ if str(SRC_ROOT) not in sys.path:
 import enveda_casmi
 
 SPECFLUX_PKG = Path("../enveda-CASMI-specflux/src/enveda_casmi")
-if SPECFLUX_PKG.exists() and str(SPECFLUX_PKG) not in enveda_casmi.__path__:
-    enveda_casmi.__path__.append(str(SPECFLUX_PKG))
+if SPECFLUX_PKG.exists():
+    if str(SPECFLUX_PKG) not in enveda_casmi.__path__:
+        enveda_casmi.__path__.append(str(SPECFLUX_PKG))
+    os.environ.setdefault("ENVEDA_SPECFLUX_PKG", str(SPECFLUX_PKG))
 
 from enveda_casmi.specflux.inference import SpecFluxPredictor
 
@@ -39,6 +42,7 @@ from enveda_casmi.ranking.dataset import (
 from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
 from enveda_casmi.specsearch.graft import RGroupIndex
 from enveda_casmi.specsearch.grammar import metric_and_ik14
+from enveda_casmi.specsearch.phase4_runner import _is_base_tautomer_dup
 from enveda_casmi.specsearch.search import (
     CORE_DELTAS,
     FastRefIndex,
@@ -52,15 +56,6 @@ RDLogger.DisableLog("rdApp.*")
 CRV2_BATCH = 4
 _LAST_CRV2_ASM_S = [0.0]
 ALLOWED_SYMBOLS = set(ELEMENTS)
-
-
-def _heavy_formula_key(mol: Chem.Mol) -> tuple[tuple[int, int], ...]:
-    counts: dict[int, int] = {}
-    for atom in mol.GetAtoms():
-        z = atom.GetAtomicNum()
-        if z > 1:
-            counts[z] = counts.get(z, 0) + 1
-    return tuple(sorted(counts.items()))
 
 
 def _mem_avail_gib() -> float:
@@ -257,8 +252,10 @@ def _build_joint_groups(
     min_sf_raw: float = 0.50,
     min_d_bern: float = -12.0,
     centroid_min_seeds: int = 4,
+    centroid_min_s98: int = 2,
+    centroid_min_w_inv: float = 0.90,
     centroid_sf_min: float = -0.05,
-    centroid_sf_raw_min: float = 0.80,
+    centroid_sf_raw_min: float = 0.90,
 ) -> tuple[list[dict], float]:
     t0 = time.perf_counter()
     joint_groups: list[dict] = []
@@ -278,6 +275,8 @@ def _build_joint_groups(
             sf_r = float(c.get("sf_raw", -999.0))
             d_b = float(c.get("d_bern_max", 0.0))
             n_s = int(c.get("n_seeds", 1))
+            n_s98 = int(c.get("n_s98", 0))
+            w_inv = float(c.get("w_inv", 0.0))
             ok_a = (
                 sf_d
                 >= (
@@ -291,6 +290,8 @@ def _build_joint_groups(
                 centroid_min_seeds > 0
                 and c.get("op") != "rgroup_graft"
                 and n_s >= centroid_min_seeds
+                and n_s98 >= centroid_min_s98
+                and w_inv >= centroid_min_w_inv
                 and sf_d >= centroid_sf_min
                 and sf_r >= centroid_sf_raw_min
             )
@@ -305,8 +306,7 @@ def _build_joint_groups(
             )
         )
         cand_mfs: set[str] = set()
-        cand_heavy_mfs: set[tuple[tuple[int, int], ...]] = set()
-        cand_parsed: list[tuple[dict, str | None, str, str, object]] = []
+        cand_parsed: list[tuple[dict, str | None, str, str]] = []
         for cand in passing:
             csmi = cand["smiles"]
             mk, rk = cached_keys(csmi)
@@ -317,13 +317,11 @@ def _build_joint_groups(
                 continue
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             cand_mfs.add(mf_str)
-            cand_heavy_mfs.add(_heavy_formula_key(mol))
-            cand_parsed.append((cand, mk, rk, mf_str, mol))
+            cand_parsed.append((cand, mk, rk, mf_str))
         if not cand_parsed:
             continue
 
         smis = base_lists.get(mid, [])
-        existing_keys: set[str] = set()
         existing_raw: set[str] = set()
         db_by_f_sig: dict[tuple[str, tuple], list[tuple[int, str, object]]] = {}
         for pos, smi in enumerate(smis):
@@ -336,12 +334,6 @@ def _build_joint_groups(
                 rk_fast = None
             if rk_fast:
                 existing_raw.add(rk_fast)
-            if _heavy_formula_key(mol) in cand_heavy_mfs:
-                mk, rk = cached_keys(smi)
-                if mk:
-                    existing_keys.add(mk)
-                if rk:
-                    existing_raw.add(rk)
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             if mf_str not in cand_mfs:
                 continue
@@ -353,8 +345,9 @@ def _build_joint_groups(
 
         novel_by_f_sig: dict[tuple[str, tuple], list[tuple[dict, object]]] = {}
         seen_novel: set[str] = set()
-        for cand, mk, rk, mf_str, _ in cand_parsed:
-            if (mk and mk in existing_keys) or rk in existing_raw or rk in seen_novel:
+        seen_novel_mk: set[str] = set()
+        for cand, mk, rk, mf_str in cand_parsed:
+            if rk in existing_raw or rk in seen_novel or (mk and mk in seen_novel_mk):
                 continue
             cl = cleavage_of(cand["smiles"])
             if cl is None:
@@ -363,6 +356,8 @@ def _build_joint_groups(
             if len(db_by_f_sig.get((mf_str, sig), ())) < min_db_rivals:
                 continue
             seen_novel.add(rk)
+            if mk:
+                seen_novel_mk.add(mk)
             lst = novel_by_f_sig.setdefault((mf_str, sig), [])
             if len(lst) < max_ss_per_group:
                 rec = dict(cand)
@@ -436,24 +431,29 @@ class Stage1BenchCLI(CLISettings):
     out: Path = Field(default=REPO_ROOT / "outputs/experiments/specsearch")
     workers: int = Field(default=4, ge=1, le=8)
     limit: int = Field(default=0, ge=0)
-    d1_budget: int = Field(default=50, ge=8, le=200)
+    s98_max_seeds: int = Field(default=6, ge=1, le=25)
+    d1_budget: int = Field(default=40, ge=8, le=200)
     bo_quota: int = Field(default=8, ge=0, le=64)
     alt_quota: int = Field(default=5, ge=0, le=32)
-    graft_quota: int = Field(default=9, ge=0, le=48)
+    graft_quota: int = Field(default=0, ge=0, le=48)
     graft_k_cos: int = Field(default=8, ge=0, le=40)
     graft_k_rec: int = Field(default=10, ge=0, le=40)
     graft_k_bern: int = Field(default=0, ge=0, le=40)
     graft_max_db_cos: float = Field(default=0.60, ge=0.0, le=1.0)
     graft_sf_min: float = Field(default=0.20)
-    top_k_out: int = Field(default=5, ge=1, le=20)
+    top_k_out: int = Field(default=8, ge=1, le=20)
     per_delta_cos: int = Field(default=2, ge=1, le=8)
     per_delta_bern: int = Field(default=2, ge=1, le=8)
     crv2_sf_prefilter: float = Field(default=0.0)
     min_sf_raw: float = Field(default=0.50)
     min_d_bern: float = Field(default=-12.0)
     min_db_rivals: int = Field(default=2)
+    centroid_min_seeds: int = Field(default=4, ge=0)
+    centroid_min_s98: int = Field(default=2, ge=0)
+    centroid_min_w_inv: float = Field(default=0.90, ge=0.0)
+    centroid_sf_raw_min: float = Field(default=0.90)
     use_missing_token: bool = Field(default=True)
-    report_tag: str = Field(default="v7_3m")
+    report_tag: str = Field(default="v11")
 
     def cli_cmd(self) -> None:
         t_all = time.perf_counter()
@@ -539,16 +539,22 @@ class Stage1BenchCLI(CLISettings):
             b133_truth_keys[mid] = tkeys
             b133_source_map[mid] = x["source"]
 
-            db_top15 = [
-                s
-                for s in ref_b133.top_same(fp_pred_b133[i], pf0_t, 15)
-                if not _matches_truth(s, tkeys)
-            ]
+            db_top15 = []
+            for s in ref_b133.top_same(fp_pred_b133[i], pf0_t, 15):
+                if _matches_truth(s, tkeys):
+                    continue
+                dm = Chem.MolFromSmiles(s)
+                if dm is None:
+                    continue
+                Chem.RemoveStereochemistry(dm)
+                ds = Chem.MolToSmiles(dm, isomericSmiles=False)
+                if ds not in db_top15:
+                    db_top15.append(ds)
             same_seeds: list[tuple[str, str]] = []
             seen_s: set[str] = set()
-            for s in db_top15[:6]:
+            for s in db_top15[: self.s98_max_seeds]:
                 if s not in seen_s:
-                    same_seeds.append((s, "db_same"))
+                    same_seeds.append((s, "s98_list"))
                     seen_s.add(s)
 
             dec_for_list: list[str] = []
@@ -611,6 +617,7 @@ class Stage1BenchCLI(CLISettings):
                     "pred_fp": fp_pred_b133[i],
                     "queries": q_b133.get(x["source"], []),
                     "same_seeds": same_seeds,
+                    "excl_smis": list(db_top15),
                     "alt_same_seeds": alt_same_seeds,
                     "delta_seeds": delta_seeds,
                     "alt_delta_seeds": alt_delta_seeds,
@@ -661,13 +668,16 @@ class Stage1BenchCLI(CLISettings):
                 b133_ss_tz5,
                 sf_pred,
                 model_indices=[0, 1, 2, 3, 4],
-                min_sf1_delta=self.crv2_sf_prefilter,
+                min_sf1_delta=min(self.crv2_sf_prefilter - 0.05, -0.05),
                 workers=self.workers,
                 use_missing_token=self.use_missing_token,
-                min_sf1_raw=self.min_sf_raw,
+                min_sf1_raw=max(0.0, self.min_sf_raw - 0.05),
                 min_d_bern=self.min_d_bern,
                 graft_sf1_min=self.graft_sf_min,
-                centroid_min_seeds=4,
+                centroid_min_seeds=self.centroid_min_seeds,
+                centroid_min_s98=self.centroid_min_s98,
+                centroid_min_w_inv=self.centroid_min_w_inv,
+                centroid_min_sf1_raw=max(0.0, self.centroid_sf_raw_min - 0.05),
                 executor=b133_pool,
                 parsed_cache=b133_cache,
             )
@@ -741,6 +751,7 @@ class Stage1BenchCLI(CLISettings):
                 continue
             target_mf = rdMolDescriptors.CalcMolFormula(top_mol)
 
+            excl_smis: list[str] = []
             same_seeds = []
             seen_s = set()
             for s in sub_smis:
@@ -749,15 +760,14 @@ class Stage1BenchCLI(CLISettings):
                     continue
                 Chem.RemoveStereochemistry(cm)
                 cs = Chem.MolToSmiles(cm, isomericSmiles=False)
-                if rdMolDescriptors.CalcMolFormula(cm) == target_mf and cs not in seen_s:
+                excl_smis.append(cs)
+                if (
+                    len(same_seeds) < self.s98_max_seeds
+                    and rdMolDescriptors.CalcMolFormula(cm) == target_mf
+                    and cs not in seen_s
+                ):
                     same_seeds.append((cs, "s98_list"))
                     seen_s.add(cs)
-                    if len(same_seeds) >= 6:
-                        break
-            for s in ref_unmasked.top_same(p_vec, pf0_t, 4):
-                if s not in seen_s:
-                    same_seeds.append((s, "db_same"))
-                    seen_s.add(s)
 
             delta_seeds = ref_unmasked.select_per_delta(
                 p_vec,
@@ -802,6 +812,7 @@ class Stage1BenchCLI(CLISettings):
                     "pred_fp": p_vec,
                     "queries": q_s98.get(mid, []),
                     "same_seeds": same_seeds,
+                    "excl_smis": excl_smis,
                     "base_bern_smis": sub_smis[:6],
                     "alt_same_seeds": alt_same_seeds_s98,
                     "delta_seeds": delta_seeds,
@@ -851,13 +862,16 @@ class Stage1BenchCLI(CLISettings):
                 s98_ss,
                 sf_pred,
                 model_indices=[0, 1, 2, 3, 4],
-                min_sf1_delta=self.crv2_sf_prefilter,
+                min_sf1_delta=min(self.crv2_sf_prefilter - 0.05, -0.05),
                 workers=self.workers,
                 use_missing_token=self.use_missing_token,
-                min_sf1_raw=self.min_sf_raw,
+                min_sf1_raw=max(0.0, self.min_sf_raw - 0.05),
                 min_d_bern=self.min_d_bern,
                 graft_sf1_min=self.graft_sf_min,
-                centroid_min_seeds=4,
+                centroid_min_seeds=self.centroid_min_seeds,
+                centroid_min_s98=self.centroid_min_s98,
+                centroid_min_w_inv=self.centroid_min_w_inv,
+                centroid_min_sf1_raw=max(0.0, self.centroid_sf_raw_min - 0.05),
                 executor=s98_pool,
                 parsed_cache=s98_cache,
             )
@@ -870,17 +884,23 @@ class Stage1BenchCLI(CLISettings):
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+        max_ss_grp = self.top_k_out + (3 if self.graft_quota > 0 else 0)
         b133_groups, b133_grp_s = _build_joint_groups(
             [x["mid"] for x in b133_items],
             b133_source_map,
             b133_base_lists,
             b133_ss,
             e180_only,
+            max_ss_per_group=max_ss_grp,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
             min_db_rivals=self.min_db_rivals,
             graft_sf_min=self.graft_sf_min,
             min_sf_raw=self.min_sf_raw,
             min_d_bern=self.min_d_bern,
+            centroid_min_seeds=self.centroid_min_seeds,
+            centroid_min_s98=self.centroid_min_s98,
+            centroid_min_w_inv=self.centroid_min_w_inv,
+            centroid_sf_raw_min=self.centroid_sf_raw_min,
         )
         b133_cr_specs = _load_crv2_spectra(b133_spec_paths, {x["source"] for x in b133_items})
         b133_scores_f0, b133_cr_f0_s, b133_cr_inf_s = _score_groups_crv2(
@@ -894,11 +914,16 @@ class Stage1BenchCLI(CLISettings):
             b133_base_lists,
             b133_ss_tz5,
             e180_only,
+            max_ss_per_group=max_ss_grp,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
             min_db_rivals=self.min_db_rivals,
             graft_sf_min=self.graft_sf_min,
             min_sf_raw=self.min_sf_raw,
             min_d_bern=self.min_d_bern,
+            centroid_min_seeds=self.centroid_min_seeds,
+            centroid_min_s98=self.centroid_min_s98,
+            centroid_min_w_inv=self.centroid_min_w_inv,
+            centroid_sf_raw_min=self.centroid_sf_raw_min,
         )
         b133_scores_tz5, _, _ = _score_groups_crv2(
             b133_tz5_groups, b133_cr_specs, self.crv2_dir, (0, 1, 2, 3, 4), device
@@ -911,11 +936,16 @@ class Stage1BenchCLI(CLISettings):
             s98_sub_lists,
             s98_ss,
             e180_only,
+            max_ss_per_group=max_ss_grp,
             min_sf_delta_for_crv2=self.crv2_sf_prefilter,
             min_db_rivals=self.min_db_rivals,
             graft_sf_min=self.graft_sf_min,
             min_sf_raw=self.min_sf_raw,
             min_d_bern=self.min_d_bern,
+            centroid_min_seeds=self.centroid_min_seeds,
+            centroid_min_s98=self.centroid_min_s98,
+            centroid_min_w_inv=self.centroid_min_w_inv,
+            centroid_sf_raw_min=self.centroid_sf_raw_min,
         )
         s98_cr_specs = _load_crv2_spectra((self.bench_main_dir / "test.parquet",), s98_mid_set)
         s98_scores_5f, s98_cr_5f_s, s98_cr_inf_s = _score_groups_crv2(
@@ -998,6 +1028,8 @@ class Stage1BenchCLI(CLISettings):
                         "op": c["op"],
                         "sub": c["sub"],
                         "n_seeds": int(c["n_seeds"]),
+                        "n_s98": int(c.get("n_s98", 0)),
+                        "w_inv": float(c.get("w_inv", 0.0)),
                         "sf_raw": float(c["sf_raw"]),
                         "sf_delta": float(c["sf_delta"]),
                         "cr_val": float(c["cr_val"]),
@@ -1047,6 +1079,9 @@ class Stage1BenchCLI(CLISettings):
                         "is_truth": is_hit,
                         "src": c["src"],
                         "op": c["op"],
+                        "n_seeds": int(c.get("n_seeds", 0)),
+                        "n_s98": int(c.get("n_s98", 0)),
+                        "w_inv": float(c.get("w_inv", 0.0)),
                         "sf_raw": float(c["sf_raw"]),
                         "sf_delta": float(c["sf_delta"]),
                         "cr_val": float(c["cr_val"]),
@@ -1057,7 +1092,27 @@ class Stage1BenchCLI(CLISettings):
         if s98_flat_rows:
             pl.DataFrame(s98_flat_rows).write_parquet(self.out / f"s98_scored{sfx_pq}.parquet")
 
-        def pick_best(rows: list[dict], sf_min: float, tau: float) -> dict | None:
+        pick_kc: dict[str, tuple[str | None, str | None]] = {}
+
+        def pick_best(
+            rows: list[dict], sf_min: float, tau: float, base_smis: list[str] | None = None
+        ) -> dict | None:
+            def rank_key(r: dict) -> tuple:
+                return (
+                    -(r["rel_margin"] + 6.0 * r["sf_delta"] + 0.1 * float(r.get("d_bern_max", 0.0))),
+                    -r["sf_raw"],
+                    -r["n_seeds"],
+                    str(r["smiles"]),
+                )
+
+            def first_novel(pool: list[dict]) -> dict | None:
+                pool.sort(key=rank_key)
+                for c in pool:
+                    if base_smis is not None and _is_base_tautomer_dup(c, base_smis, pick_kc):
+                        continue
+                    return c
+                return None
+
             t1 = [
                 c
                 for c in rows
@@ -1067,16 +1122,30 @@ class Stage1BenchCLI(CLISettings):
                 and c["sf_raw"] >= self.min_sf_raw
                 and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
             ]
-            t1_b = [
-                c
-                for c in rows
-                if c["op"] != "rgroup_graft"
-                and int(c.get("n_seeds", 1)) >= 4
-                and c["rel_margin"] >= -1.00
-                and c["sf_delta"] >= -0.05
-                and c["sf_raw"] >= 0.80
-                and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
-            ]
+            if t1:
+                got = first_novel(t1)
+                if got is not None:
+                    return got
+            t1_b = (
+                [
+                    c
+                    for c in rows
+                    if c["op"] != "rgroup_graft"
+                    and int(c.get("n_seeds", 1)) >= self.centroid_min_seeds
+                    and int(c.get("n_s98", 0)) >= self.centroid_min_s98
+                    and float(c.get("w_inv", 0.0)) >= self.centroid_min_w_inv
+                    and c["rel_margin"] >= -1.00
+                    and c["sf_delta"] >= -0.05
+                    and c["sf_raw"] >= self.centroid_sf_raw_min
+                    and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
+                ]
+                if self.centroid_min_seeds > 0
+                else []
+            )
+            if t1_b:
+                got = first_novel(t1_b)
+                if got is not None:
+                    return got
             t2 = [
                 c
                 for c in rows
@@ -1086,17 +1155,7 @@ class Stage1BenchCLI(CLISettings):
                 and c["sf_raw"] >= self.min_sf_raw
                 and float(c.get("d_bern_max", 0.0)) >= self.min_d_bern
             ]
-            pool = t1 if t1 else (t1_b if t1_b else t2)
-            if not pool:
-                return None
-            pool.sort(
-                key=lambda r: (
-                    -(r["rel_margin"] + 6.0 * r["sf_delta"] + 0.1 * float(r.get("d_bern_max", 0.0))),
-                    -r["sf_raw"],
-                    -r["n_seeds"],
-                )
-            )
-            return pool[0]
+            return first_novel(t2) if t2 else None
 
         sweep_rows = []
         for sf_min in (0.0, 0.02, 0.06, 0.12, 0.20):
@@ -1109,7 +1168,7 @@ class Stage1BenchCLI(CLISettings):
                 for x in b133_misses:
                     mid = x["mid"]
                     tkeys = b133_truth_keys[mid]
-                    pick = pick_best(b133_scored.get(mid, []), sf_min, tau)
+                    pick = pick_best(b133_scored.get(mid, []), sf_min, tau, b133_base_lists.get(mid))
                     if pick is None:
                         continue
                     b133_fired_misses += 1
@@ -1136,7 +1195,7 @@ class Stage1BenchCLI(CLISettings):
                         continue
                     mid = x["mid"]
                     tkeys = b133_truth_keys[mid]
-                    pick5 = pick_best(b133_tz5_scored.get(mid, []), sf_min, tau)
+                    pick5 = pick_best(b133_tz5_scored.get(mid, []), sf_min, tau, b133_base_lists.get(mid))
                     if pick5 is not None and _matches_truth(pick5["smiles"], tkeys):
                         tz5_added += 1
                         tz5_hits.append(mid)
@@ -1162,7 +1221,7 @@ class Stage1BenchCLI(CLISettings):
                     if lib_max_s98.get(mid, 0.0) >= 0.90:
                         continue
                     s98_open += 1
-                    pick = pick_best(s98_scored.get(mid, []), sf_min, tau)
+                    pick = pick_best(s98_scored.get(mid, []), sf_min, tau, s98_sub_lists.get(mid))
                     if pick is None:
                         continue
                     s98_fires_all += 1
@@ -1234,6 +1293,7 @@ class Stage1BenchCLI(CLISettings):
             "config": {
                 "workers": self.workers,
                 "limit": self.limit,
+                "s98_max_seeds": self.s98_max_seeds,
                 "d1_budget": self.d1_budget,
                 "bo_quota": self.bo_quota,
                 "alt_quota": self.alt_quota,
@@ -1247,6 +1307,10 @@ class Stage1BenchCLI(CLISettings):
                 "per_delta_cos": self.per_delta_cos,
                 "per_delta_bern": self.per_delta_bern,
                 "crv2_sf_prefilter": self.crv2_sf_prefilter,
+                "centroid_min_seeds": self.centroid_min_seeds,
+                "centroid_min_s98": self.centroid_min_s98,
+                "centroid_min_w_inv": self.centroid_min_w_inv,
+                "centroid_sf_raw_min": self.centroid_sf_raw_min,
                 "use_missing_token": self.use_missing_token,
                 "report_tag": self.report_tag,
             },

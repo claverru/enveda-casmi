@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import csv
 import gc
 import hashlib
@@ -12,8 +14,6 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-import polars as pl
-import torch
 from pydantic import Field
 from pydantic_settings import CliApp
 from rdkit import Chem, RDLogger
@@ -21,15 +21,6 @@ from rdkit.Chem import rdMolDescriptors
 
 from enveda_casmi.chemistry import ELEMENTS, formula_counts
 from enveda_casmi.cli import CLISettings, describe
-from enveda_casmi.ranking.cleavage import cleavage_of
-from enveda_casmi.ranking.dataset import (
-    NO_RANK,
-    assemble,
-    collate,
-    heavy_signature,
-    molecule_spectra,
-)
-from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
 from enveda_casmi.specsearch.grammar import metric_and_ik14
 
 ALLOWED_SYMBOLS = frozenset(ELEMENTS)
@@ -77,7 +68,12 @@ def _check_deadline(deadline: float | None, stage: str) -> float | None:
 
 
 def _ensure_specflux_import(specflux_dir: Path) -> None:
-    if importlib.util.find_spec("enveda_casmi.specflux") is not None:
+    spec = importlib.util.find_spec("enveda_casmi.specflux")
+    if spec is not None:
+        if not os.environ.get("ENVEDA_SPECFLUX_PKG") and spec.submodule_search_locations:
+            os.environ["ENVEDA_SPECFLUX_PKG"] = str(
+                Path(next(iter(spec.submodule_search_locations))).parent.resolve()
+            )
         return
     import enveda_casmi
 
@@ -122,6 +118,8 @@ def _safe_formula_counts(mol: Chem.Mol) -> tuple[int, ...] | None:
 
 
 def _load_specflux_queries(test_parquet: Path, wanted: set[str]) -> dict[str, list[dict]]:
+    import polars as pl
+
     sc = pl.scan_parquet(test_parquet)
     names = set(sc.collect_schema().names())
     cols = [
@@ -186,7 +184,11 @@ def _load_specflux_queries(test_parquet: Path, wanted: set[str]) -> dict[str, li
     return q_by_mid
 
 
-def _load_crv2_fold(checkpoint: Path, experiment: Path, device: torch.device) -> CleavageRanker:
+def _load_crv2_fold(checkpoint: Path, experiment: Path, device):
+    import torch
+
+    from enveda_casmi.ranking.model import CleavageRanker, RankerSettings
+
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = dict(saved["settings"])
     cfg["experiment"] = str(experiment)
@@ -204,8 +206,12 @@ def _score_groups_crv2(
     spec_map: dict,
     crv2_dir: Path,
     folds: tuple[int, ...],
-    device: torch.device,
+    device,
 ) -> tuple[dict[tuple[str, int], list[float]], int, float, float]:
+    import torch
+
+    from enveda_casmi.ranking.dataset import NO_RANK, assemble, collate, heavy_signature
+
     t0 = time.perf_counter()
     items = []
     valid_groups = []
@@ -281,9 +287,14 @@ def _build_joint_groups(
     min_db_rivals: int,
     max_ss_per_group: int = 8,
     centroid_min_seeds: int = 4,
+    centroid_min_s98: int = 2,
+    centroid_min_w_inv: float = 0.90,
     centroid_sf_min: float = -0.05,
-    centroid_sf_raw_min: float = 0.80,
+    centroid_sf_raw_min: float = 0.90,
 ) -> tuple[list[dict], int, float]:
+    from enveda_casmi.ranking.cleavage import cleavage_of
+    from enveda_casmi.ranking.dataset import heavy_signature
+
     t0 = time.perf_counter()
     joint_groups: list[dict] = []
     nonfinite_sf = 0
@@ -305,6 +316,8 @@ def _build_joint_groups(
             sf_r = float(c.get("sf_raw", float("nan")))
             d_b = float(c.get("d_bern_max", float("nan")))
             n_s = int(c.get("n_seeds", 0))
+            n_s98 = int(c.get("n_s98", 0))
+            w_inv = float(c.get("w_inv", 0.0))
             if not (math.isfinite(sf_d) and math.isfinite(sf_r) and math.isfinite(d_b)):
                 nonfinite_sf += 1
                 continue
@@ -312,6 +325,8 @@ def _build_joint_groups(
             ok_b = (
                 centroid_min_seeds > 0
                 and n_s >= centroid_min_seeds
+                and n_s98 >= centroid_min_s98
+                and w_inv >= centroid_min_w_inv
                 and sf_d >= centroid_sf_min
                 and sf_r >= centroid_sf_raw_min
             )
@@ -328,7 +343,6 @@ def _build_joint_groups(
             )
         )
         cand_mfs: set[str] = set()
-        cand_heavy_mfs: set[tuple[tuple[int, int], ...]] = set()
         cand_parsed: list[tuple[dict, str | None, str, str]] = []
         for cand in passing:
             csmi = str(cand["smiles"])
@@ -340,13 +354,11 @@ def _build_joint_groups(
                 continue
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             cand_mfs.add(mf_str)
-            cand_heavy_mfs.add(_heavy_formula_key(mol))
             cand_parsed.append((cand, mk, rk, mf_str))
         if not cand_parsed:
             continue
 
         smis = base_lists.get(mid, [])
-        existing_keys: set[str] = set()
         existing_raw: set[str] = set()
         db_by_f_sig: dict[tuple[str, tuple], list[tuple[int, str, object]]] = {}
         for pos, smi in enumerate(smis):
@@ -359,13 +371,6 @@ def _build_joint_groups(
                 rk_fast = None
             if rk_fast:
                 existing_raw.add(rk_fast)
-            hkey = _heavy_formula_key(mol)
-            if hkey in cand_heavy_mfs:
-                mk, rk = cached_keys(smi)
-                if mk:
-                    existing_keys.add(mk)
-                if rk:
-                    existing_raw.add(rk)
             mf_str = rdMolDescriptors.CalcMolFormula(mol)
             if mf_str not in cand_mfs:
                 continue
@@ -379,7 +384,7 @@ def _build_joint_groups(
         seen_novel: set[str] = set()
         seen_novel_mk: set[str] = set()
         for cand, mk, rk, mf_str in cand_parsed:
-            if (mk and mk in existing_keys) or rk in existing_raw:
+            if rk in existing_raw:
                 continue
             if rk in seen_novel or (mk and mk in seen_novel_mk):
                 continue
@@ -423,6 +428,47 @@ def _build_joint_groups(
     return joint_groups, nonfinite_sf, round(time.perf_counter() - t0, 2)
 
 
+def _is_base_tautomer_dup(
+    cand: dict,
+    base_smis: list[str],
+    key_cache: dict[str, tuple[str | None, str | None]],
+) -> bool:
+    csmi = str(cand["smiles"])
+    cmol = Chem.MolFromSmiles(csmi)
+    if cmol is None:
+        return True
+    cmk = cand.get("key")
+    crk = cand.get("raw_ik14")
+    if not crk or not cmk:
+        got = key_cache.get(csmi)
+        if got is None:
+            got = metric_and_ik14(csmi)
+            key_cache[csmi] = got
+        cmk, crk = got
+    if not crk:
+        return True
+    chkey = _heavy_formula_key(cmol)
+    for s in base_smis:
+        om = Chem.MolFromSmiles(s)
+        if om is None:
+            continue
+        try:
+            ork = Chem.MolToInchiKey(om)[:14]
+        except (ValueError, RuntimeError, TypeError):
+            ork = None
+        if ork and ork == crk:
+            return True
+        if _heavy_formula_key(om) == chkey:
+            got = key_cache.get(s)
+            if got is None:
+                got = metric_and_ik14(s)
+                key_cache[s] = got
+            omk, ork2 = got
+            if (cmk and omk and omk == cmk) or (ork2 and ork2 == crk):
+                return True
+    return False
+
+
 def _pick_best_candidate(
     rows: list[dict],
     sf_min: float,
@@ -431,9 +477,13 @@ def _pick_best_candidate(
     cr_rel_tau: float,
     min_db_rivals: int,
     centroid_min_seeds: int = 4,
+    centroid_min_s98: int = 2,
+    centroid_min_w_inv: float = 0.90,
     centroid_sf_min: float = -0.05,
-    centroid_sf_raw_min: float = 0.80,
+    centroid_sf_raw_min: float = 0.90,
     centroid_cr_rel_tau: float = -1.00,
+    base_smis: list[str] | None = None,
+    key_cache: dict[str, tuple[str | None, str | None]] | None = None,
 ) -> dict | None:
     def rank_key(r: dict) -> tuple:
         return (
@@ -447,6 +497,18 @@ def _pick_best_candidate(
             str(r["smiles"]),
         )
 
+    kc = key_cache if key_cache is not None else {}
+
+    def first_novel(pool: list[dict], branch: str) -> dict | None:
+        pool.sort(key=rank_key)
+        for cand in pool:
+            if base_smis is not None and _is_base_tautomer_dup(cand, base_smis, kc):
+                continue
+            best = dict(cand)
+            best["branch"] = branch
+            return best
+        return None
+
     pool_a = [
         c
         for c in rows
@@ -458,10 +520,9 @@ def _pick_best_candidate(
         and float(c["rel_margin"]) >= cr_rel_tau
     ]
     if pool_a:
-        pool_a.sort(key=rank_key)
-        best = dict(pool_a[0])
-        best["branch"] = "A"
-        return best
+        got = first_novel(pool_a, "A")
+        if got is not None:
+            return got
 
     if centroid_min_seeds > 0:
         pool_b = [
@@ -470,16 +531,17 @@ def _pick_best_candidate(
             if c.get("op") != "rgroup_graft"
             and int(c.get("n_db", 0)) >= min_db_rivals
             and int(c.get("n_seeds", 0)) >= centroid_min_seeds
+            and int(c.get("n_s98", 0)) >= centroid_min_s98
+            and float(c.get("w_inv", 0.0)) >= centroid_min_w_inv
             and float(c["sf_delta"]) >= centroid_sf_min
             and float(c["sf_raw"]) >= centroid_sf_raw_min
             and float(c["d_bern_max"]) >= d_bern_min
             and float(c["rel_margin"]) >= centroid_cr_rel_tau
         ]
         if pool_b:
-            pool_b.sort(key=rank_key)
-            best = dict(pool_b[0])
-            best["branch"] = "B"
-            return best
+            got = first_novel(pool_b, "B")
+            if got is not None:
+                return got
 
     return None
 
@@ -533,7 +595,8 @@ class Phase4SpecSearchCLI(CLISettings):
     workers: int = Field(default=4, ge=1, le=8, description="CPU worker processes")
     threads: int = Field(default=4, ge=1, description="Torch CPU threads")
     seed: int = Field(default=SEED_BASE, description="Deterministic base seed")
-    d1_budget: int = Field(default=42, ge=8, le=120, description="Max depth-1 candidates scored by SpecFlux per molecule")
+    s98_max_seeds: int = Field(default=6, ge=1, le=25, description="Max same-formula S98 seeds expanded per molecule")
+    d1_budget: int = Field(default=40, ge=8, le=120, description="Max depth-1 candidates scored by SpecFlux per molecule")
     bo_quota: int = Field(default=8, ge=0, le=32, description="Max bond-order candidates in depth-1 budget")
     alt_quota: int = Field(default=5, ge=0, le=16, description="Max alt-formula candidates in depth-1 budget")
     top_k_out: int = Field(default=8, ge=1, le=12, description="Finalists kept after fold-0 SpecFlux")
@@ -543,8 +606,10 @@ class Phase4SpecSearchCLI(CLISettings):
     d_bern_min: float = Field(default=-12.0, description="Minimum FP-Max Bernoulli log-odds delta vs base seeds")
     cr_rel_tau: float = Field(default=0.05, description="Minimum 5-fold CRv2 margin vs best same-formula DB rival (Branch A)")
     centroid_min_seeds: int = Field(default=4, ge=0, description="Minimum independent seeds for Branch B graph-centroid consensus (0 disables)")
+    centroid_min_s98: int = Field(default=2, ge=0, description="Minimum distinct S98 seeds for Branch B")
+    centroid_min_w_inv: float = Field(default=0.90, ge=0.0, description="Minimum inverse-rank S98 weight for Branch B")
     centroid_sf_min: float = Field(default=-0.05, description="Minimum 5-fold SpecFlux delta for Branch B")
-    centroid_sf_raw_min: float = Field(default=0.80, description="Minimum 5-fold SpecFlux raw score for Branch B")
+    centroid_sf_raw_min: float = Field(default=0.90, description="Minimum 5-fold SpecFlux raw score for Branch B")
     centroid_cr_rel_tau: float = Field(default=-1.00, description="Minimum 5-fold CRv2 margin for Branch B")
     min_db_rivals: int = Field(default=2, ge=1, description="Minimum same-formula same-signature DB rivals")
     r2_tau: float | None = Field(default=None, description="Optional Branch-A CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
@@ -557,8 +622,6 @@ class Phase4SpecSearchCLI(CLISettings):
 def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     t_start = time.perf_counter()
     RDLogger.DisableLog("rdApp.*")
-    torch.set_num_threads(cfg.threads)
-    torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
     cfg.out.mkdir(parents=True, exist_ok=True)
@@ -582,6 +645,14 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             json.dumps(status, indent=2) + "\n", cfg.out / "phase4_specsearch_status.json"
         )
         return status
+
+    import polars as pl
+    import torch
+
+    from enveda_casmi.ranking.dataset import molecule_spectra
+
+    torch.set_num_threads(cfg.threads)
+    torch.manual_seed(cfg.seed)
 
     for p in (
         cfg.test,
@@ -743,6 +814,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         excl_smis: list[str] = []
         same_seeds: list[tuple[str, str]] = []
         seen_s: set[str] = set()
+        seen_ik14: set[str] = set()
         for s in s98_list:
             cm = Chem.MolFromSmiles(s)
             if cm is None:
@@ -750,17 +822,38 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             Chem.RemoveStereochemistry(cm)
             cs = Chem.MolToSmiles(cm, isomericSmiles=False)
             excl_smis.append(cs)
+            try:
+                ik14 = Chem.MolToInchiKey(cm)[:14]
+            except (ValueError, RuntimeError, TypeError):
+                ik14 = ""
+            if ik14:
+                seen_ik14.add(ik14)
             if (
-                len(same_seeds) < 6
+                len(same_seeds) < cfg.s98_max_seeds
                 and rdMolDescriptors.CalcMolFormula(cm) == target_mf
                 and cs not in seen_s
             ):
                 same_seeds.append((cs, "s98_list"))
                 seen_s.add(cs)
-        for s in ref_idx.top_same(p_vec, pf0_t, 4):
-            if s not in seen_s:
-                same_seeds.append((s, "db_same"))
-                seen_s.add(s)
+        if not same_seeds:
+            for s in ref_idx.top_same(p_vec, pf0_t, 2):
+                dm = Chem.MolFromSmiles(s)
+                if dm is None:
+                    continue
+                Chem.RemoveStereochemistry(dm)
+                ds = Chem.MolToSmiles(dm, isomericSmiles=False)
+                if ds in seen_s:
+                    continue
+                try:
+                    dik = Chem.MolToInchiKey(dm)[:14]
+                except (ValueError, RuntimeError, TypeError):
+                    dik = ""
+                if dik and dik in seen_ik14:
+                    continue
+                same_seeds.append((ds, "db_same"))
+                seen_s.add(ds)
+                if dik:
+                    seen_ik14.add(dik)
 
         delta_seeds = ref_idx.select_per_delta(
             p_vec, pf0_t, per_delta_cos=2, per_delta_bern=2
@@ -777,7 +870,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         alt_delta_seeds: list[tuple[str, str, str]] = []
         alt_seen_t: set[tuple[int, ...]] = {pf0_t}
         for k_alt in range(min(3, len(f_arr[pos]))):
-            if float(f_probs[pos][k_alt]) < cfg.pf1_min_prob:
+            fp_k = float(f_probs[pos][k_alt])
+            if not math.isfinite(fp_k) or fp_k < cfg.pf1_min_prob:
                 continue
             cand_t = tuple(int(v) for v in f_arr[pos][k_alt].tolist())
             if cand_t in alt_seen_t or sum(cand_t) == 0:
@@ -859,6 +953,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             min_d_bern=cfg.d_bern_min,
             graft_sf1_min=min(cfg.sf_min - 0.05, -0.05),
             centroid_min_seeds=cfg.centroid_min_seeds,
+            centroid_min_s98=cfg.centroid_min_s98,
+            centroid_min_w_inv=cfg.centroid_min_w_inv,
             centroid_min_sf1_delta=min(cfg.centroid_sf_min - 0.03, -0.08),
             centroid_min_sf1_raw=max(0.0, cfg.centroid_sf_raw_min - 0.05),
             executor=ss_pool,
@@ -891,6 +987,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         min_db_rivals=cfg.min_db_rivals,
         max_ss_per_group=cfg.top_k_out,
         centroid_min_seeds=cfg.centroid_min_seeds,
+        centroid_min_s98=cfg.centroid_min_s98,
+        centroid_min_w_inv=cfg.centroid_min_w_inv,
         centroid_sf_min=cfg.centroid_sf_min,
         centroid_sf_raw_min=cfg.centroid_sf_raw_min,
     )
@@ -944,6 +1042,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     live_inserted = 0
     smoke_would_insert = 0
 
+    pick_key_cache: dict[str, tuple[str | None, str | None]] = {}
     for mid in run_ids:
         rows_m = by_mid.get(mid, [])
         pick = _pick_best_candidate(
@@ -954,13 +1053,20 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             cr_rel_tau=cfg.cr_rel_tau,
             min_db_rivals=cfg.min_db_rivals,
             centroid_min_seeds=cfg.centroid_min_seeds,
+            centroid_min_s98=cfg.centroid_min_s98,
+            centroid_min_w_inv=cfg.centroid_min_w_inv,
             centroid_sf_min=cfg.centroid_sf_min,
             centroid_sf_raw_min=cfg.centroid_sf_raw_min,
             centroid_cr_rel_tau=cfg.centroid_cr_rel_tau,
+            base_smis=sub_lists[mid],
+            key_cache=pick_key_cache,
         )
-        best_any = (
-            max(rows_m, key=lambda r: float(r["rel_margin"])) if rows_m else None
-        )
+        best_any = None
+        if pick is None and rows_m:
+            for cand in sorted(rows_m, key=lambda r: -float(r["rel_margin"])):
+                if not _is_base_tautomer_dup(cand, sub_lists[mid], pick_key_cache):
+                    best_any = cand
+                    break
         is_open = mid in open_set
         is_parent_fired = mid in parent_fired
         would_insert = pick is not None and not is_parent_fired
@@ -1005,6 +1111,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 "best_src": show["src"] if show else "",
                 "best_branch": pick.get("branch", "") if pick is not None else "",
                 "best_n_seeds": int(show.get("n_seeds", 0)) if show else 0,
+                "best_n_s98": int(show.get("n_s98", 0)) if show else 0,
+                "best_w_inv": round(float(show.get("w_inv", 0.0)), 4) if show else "",
                 "best_n_db": int(show["n_db"]) if show else 0,
                 "best_sf_raw": round(float(show["sf_raw"]), 4) if show else "",
                 "best_sf_delta": round(float(show["sf_delta"]), 4) if show else "",
@@ -1109,6 +1217,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "nonfinite_crv2": nonfinite_crv2,
         "config": {
             "lib_tau": cfg.lib_tau,
+            "s98_max_seeds": cfg.s98_max_seeds,
             "d1_budget": cfg.d1_budget,
             "bo_quota": cfg.bo_quota,
             "alt_quota": cfg.alt_quota,
@@ -1118,6 +1227,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "d_bern_min": cfg.d_bern_min,
             "cr_rel_tau": cfg.cr_rel_tau,
             "centroid_min_seeds": cfg.centroid_min_seeds,
+            "centroid_min_s98": cfg.centroid_min_s98,
+            "centroid_min_w_inv": cfg.centroid_min_w_inv,
             "centroid_sf_min": cfg.centroid_sf_min,
             "centroid_sf_raw_min": cfg.centroid_sf_raw_min,
             "centroid_cr_rel_tau": cfg.centroid_cr_rel_tau,
