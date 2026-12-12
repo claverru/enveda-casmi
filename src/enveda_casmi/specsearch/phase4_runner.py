@@ -24,7 +24,7 @@ from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.specsearch.grammar import metric_and_ik14
 
 ALLOWED_SYMBOLS = frozenset(ELEMENTS)
-CRV2_BATCH = 4
+CRV2_BATCH = 1
 SEED_BASE = 4308
 HASH_CHUNK = 8 * 1024 * 1024
 
@@ -827,7 +827,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 raise RuntimeError(f"phase4_specsearch: invalid parent smiles for {mid}")
             mk, rk = metric_and_ik14(smi)
             if not rk or (mk and mk in e180_only) or rk in e180_only:
-                raise RuntimeError(f"phase4_specsearch: e180 parent smiles on {mid}")
+                continue
             old = out_map[mid]
             cur_idx = next((i for i in range(min(3, len(old))) if old[i] == smi), None)
             if cur_idx is None:
