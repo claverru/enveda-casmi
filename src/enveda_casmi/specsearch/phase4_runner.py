@@ -611,6 +611,8 @@ class Phase4SpecSearchCLI(CLISettings):
     centroid_sf_min: float = Field(default=-0.05, description="Minimum 5-fold SpecFlux delta for Branch B")
     centroid_sf_raw_min: float = Field(default=0.90, description="Minimum 5-fold SpecFlux raw score for Branch B")
     centroid_cr_rel_tau: float = Field(default=-1.00, description="Minimum 5-fold CRv2 margin for Branch B")
+    parent_both_min_count: int = Field(default=8, ge=0, description="Minimum E-288 pooled draw count for Branch C SAFE+DiGress consensus (0 disables)")
+    parent_both_min_folds: int = Field(default=4, ge=1, description="Minimum E-288 distinct folds for Branch C SAFE+DiGress consensus")
     min_db_rivals: int = Field(default=2, ge=1, description="Minimum same-formula same-signature DB rivals")
     r2_tau: float | None = Field(default=None, description="Optional Branch-A CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
 
@@ -670,12 +672,14 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
 
     _ensure_specflux_import(cfg.specflux_dir)
     from enveda_casmi.specflux.inference import SpecFluxPredictor
+    from enveda_casmi.specsearch.localize import bernoulli_log_odds, score_mol_fp
     from enveda_casmi.specsearch.search import (
         CORE_DELTAS,
         FastRefIndex,
         create_specsearch_pool,
         rescore_finalists_multifold,
         run_specsearch_batch,
+        score_molecules_specflux_batched,
     )
 
     e180_raw = json.loads(cfg.e180_keys.read_text(encoding="utf-8"))
@@ -695,6 +699,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 lib_max[mid] = float("nan")
 
     parent_fired: set[str] = set()
+    parent_both: dict[str, dict] = {}
     if cfg.parent_audit_in is not None:
         if not cfg.parent_audit_in.is_file():
             raise FileNotFoundError(f"phase4_specsearch: missing parent_audit_in: {cfg.parent_audit_in}")
@@ -705,6 +710,39 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 al = int(row.get("applied_live") or 0)
                 if wi > 0 or al > 0:
                     parent_fired.add(mid)
+                    parent_both.pop(mid, None)
+                    continue
+                if cfg.parent_both_min_count <= 0:
+                    continue
+                if str(row.get("best_src") or "").strip() != "both":
+                    continue
+                bsmi = str(row.get("best_smiles") or "").strip()
+                if not bsmi:
+                    continue
+                try:
+                    cnt = int(row.get("best_count") or 0)
+                    nf = int(row.get("best_n_folds") or 0)
+                    cr5 = float(row["best_cr5"])
+                    db_cr5 = float(row["db_best_cr5"])
+                    rel_m = float(row["best_rel_margin"])
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if (
+                    cnt >= cfg.parent_both_min_count
+                    and nf >= cfg.parent_both_min_folds
+                    and math.isfinite(cr5)
+                    and math.isfinite(db_cr5)
+                    and math.isfinite(rel_m)
+                    and rel_m >= cfg.centroid_cr_rel_tau
+                ):
+                    parent_both[mid] = {
+                        "smiles": bsmi,
+                        "count": cnt,
+                        "n_folds": nf,
+                        "cr_val": cr5,
+                        "db_best_cr": db_cr5,
+                        "rel_margin": rel_m,
+                    }
 
     active_order = [m for m in sub_order if m in lib_max]
     open_ids = [
@@ -964,6 +1002,120 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             parsed_cache=ss_cache,
             sf0_cache=sf0_cache,
         )
+
+        parent_both_scored: dict[str, dict] = {}
+        pb_cpu_s = 0.0
+        pb_gpu_s = 0.0
+        pb_nonfinite_sf = 0
+        pb_mol_cands: list[tuple[str, list[str], list[dict]]] = []
+        pb_meta: dict[str, tuple[int, dict]] = {}
+        if parent_both:
+            _check_deadline(cfg.deadline, "parent_both_specflux")
+            spec_by_mid = {ms["mid"]: ms for ms in specs}
+            pb_kc: dict[str, tuple[str | None, str | None]] = {}
+            for mid in run_ids:
+                if mid in parent_fired:
+                    continue
+                pb = parent_both.get(mid)
+                ms = spec_by_mid.get(mid)
+                if pb is None or ms is None or not ms["queries"]:
+                    continue
+                cm = Chem.MolFromSmiles(pb["smiles"])
+                if cm is None:
+                    continue
+                Chem.RemoveStereochemistry(cm)
+                cs = Chem.MolToSmiles(cm, isomericSmiles=False)
+                if "." in cs:
+                    continue
+                mk, rk = metric_and_ik14(cs)
+                if not rk or (mk and mk in e180_only) or rk in e180_only:
+                    continue
+                cand_rec = {
+                    "smiles": cs,
+                    "key": mk or rk,
+                    "raw_ik14": rk,
+                }
+                if _is_base_tautomer_dup(cand_rec, sub_lists[mid], pb_kc):
+                    continue
+                cand_mf = rdMolDescriptors.CalcMolFormula(cm)
+                same_base: list[str] = []
+                seen_base: set[str] = set()
+                for s in sub_lists[mid]:
+                    bm = Chem.MolFromSmiles(s)
+                    if bm is None or rdMolDescriptors.CalcMolFormula(bm) != cand_mf:
+                        continue
+                    Chem.RemoveStereochemistry(bm)
+                    bs = Chem.MolToSmiles(bm, isomericSmiles=False)
+                    if bs not in seen_base:
+                        same_base.append(bs)
+                        seen_base.add(bs)
+                        if len(same_base) >= 6:
+                            break
+                if len(same_base) < cfg.min_db_rivals:
+                    continue
+                p_vec = ms["pred_fp"]
+                pnorm = float(np.linalg.norm(p_vec)) + 1e-8
+                lo = bernoulli_log_odds(p_vec)
+                base_fp_bern = -1e9
+                for bs in ms["base_bern_smis"][:6]:
+                    bm = Chem.MolFromSmiles(bs)
+                    if bm is not None:
+                        _, b_bern = score_mol_fp(bm, p_vec, pnorm, lo)
+                        base_fp_bern = max(base_fp_bern, b_bern)
+                if base_fp_bern <= -1e8:
+                    continue
+                _, c_bern = score_mol_fp(cm, p_vec, pnorm, lo)
+                d_bern = float(c_bern - base_fp_bern)
+                if not math.isfinite(d_bern) or d_bern < cfg.d_bern_min:
+                    continue
+                pb_mol_cands.append((mid, same_base + [cs], ms["queries"]))
+                pb_meta[mid] = (
+                    len(same_base),
+                    {
+                        "smiles": cs,
+                        "key": mk or rk,
+                        "raw_ik14": rk,
+                        "op": "parent_both",
+                        "src": "both",
+                        "branch": "C",
+                        "n_seeds": int(pb["count"]),
+                        "n_s98": int(pb["n_folds"]),
+                        "w_inv": 0.0,
+                        "n_db": len(same_base),
+                        "d_bern_max": d_bern,
+                        "cr_val": float(pb["cr_val"]),
+                        "db_best_cr": float(pb["db_best_cr"]),
+                        "rel_margin": float(pb["rel_margin"]),
+                    },
+                )
+            if pb_mol_cands:
+                pb_raw_map, pb_scored_mids, pb_cpu_s, pb_gpu_s = score_molecules_specflux_batched(
+                    sf_pred,
+                    pb_mol_cands,
+                    workers=cfg.workers,
+                    use_missing_token=True,
+                    model_indices=list(range(len(folds_list))),
+                    executor=ss_pool,
+                    parsed_cache=ss_cache,
+                )
+                for mid, (n_base, rec) in pb_meta.items():
+                    if mid not in pb_scored_mids:
+                        continue
+                    arr = pb_raw_map[mid]
+                    nf_cnt = int((~np.isfinite(arr)).sum())
+                    if nf_cnt > 0:
+                        pb_nonfinite_sf += nf_cnt
+                        continue
+                    base_sl = arr[:n_base]
+                    base_valid = base_sl[base_sl > -1e8]
+                    c_val = float(arr[n_base])
+                    if len(base_valid) == 0 or c_val <= -1e8:
+                        continue
+                    sf_d = float(c_val - float(np.max(base_valid)))
+                    if sf_d >= cfg.centroid_sf_min and c_val >= cfg.centroid_sf_raw_min:
+                        rec["sf_raw"] = c_val
+                        rec["sf_delta"] = sf_d
+                        parent_both_scored[mid] = rec
     finally:
         if ss_pool is not None:
             ss_pool.shutdown(wait=True)
@@ -971,6 +1123,13 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "mols": sf5_n,
         "cpu_s": round(sf5_cpu_s, 2),
         "gpu_s": round(sf5_gpu_s, 2),
+    }
+    stages["parent_both_specflux"] = {
+        "candidates": len(pb_mol_cands),
+        "passed": len(parent_both_scored),
+        "nonfinite_sf": pb_nonfinite_sf,
+        "cpu_s": round(pb_cpu_s, 2),
+        "gpu_s": round(pb_gpu_s, 2),
     }
 
     del sf_pred
@@ -1065,6 +1224,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             base_smis=sub_lists[mid],
             key_cache=pick_key_cache,
         )
+        if pick is None and mid in parent_both_scored:
+            pick = dict(parent_both_scored[mid])
         best_any = None
         if pick is None and rows_m:
             for cand in sorted(rows_m, key=lambda r: -float(r["rel_margin"])):
@@ -1158,7 +1319,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         if ins_smi is not None:
             ins_mol = Chem.MolFromSmiles(ins_smi)
             ins_mk, ins_rk = metric_and_ik14(ins_smi)
-            if ins_mol is None or not ins_rk:
+            if ins_mol is None or not ins_rk or "." in ins_smi:
                 raise RuntimeError(f"phase4_specsearch: invalid inserted smiles for {mid}")
             if (ins_mk and ins_mk in e180_only) or ins_rk in e180_only:
                 e180_viol += 1
@@ -1217,7 +1378,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "dup_viol": dup_viol,
         "e180_viol": e180_viol,
         "nonfinite_fp": nonfinite_fp,
-        "nonfinite_sf": nonfinite_sf,
+        "nonfinite_sf": nonfinite_sf + pb_nonfinite_sf,
         "nonfinite_crv2": nonfinite_crv2,
         "config": {
             "lib_tau": cfg.lib_tau,
@@ -1236,6 +1397,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "centroid_sf_min": cfg.centroid_sf_min,
             "centroid_sf_raw_min": cfg.centroid_sf_raw_min,
             "centroid_cr_rel_tau": cfg.centroid_cr_rel_tau,
+            "parent_both_min_count": cfg.parent_both_min_count,
+            "parent_both_min_folds": cfg.parent_both_min_folds,
             "min_db_rivals": cfg.min_db_rivals,
             "r2_tau": cfg.r2_tau,
         },

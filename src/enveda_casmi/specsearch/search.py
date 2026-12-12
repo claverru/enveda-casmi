@@ -284,6 +284,8 @@ def score_molecules_specflux_batched(
     if model_indices is None:
         model_indices = [0]
     results = {mid: np.full(len(smis), -1e9, dtype=np.float64) for mid, smis, _ in mol_cands}
+    if len(results) != len(mol_cands):
+        raise ValueError("score_molecules_specflux_batched: duplicate molecule_id in mol_cands")
     if not mol_cands:
         return results, set(), 0.0, 0.0
 
@@ -291,10 +293,16 @@ def score_molecules_specflux_batched(
     bundle_specs: list[dict] = []
     bundle_meta: list[tuple[str, tuple[int, int, int], float]] = []
     smi_pairs: dict[str, set[tuple[int, int]]] = {}
+    uniq_smis_by_mid: dict[str, list[str]] = {}
+    scatter_idx_by_mid: dict[str, np.ndarray] = {}
 
     for mid, smis, queries in mol_cands:
         if not smis or not queries:
             continue
+        u_smis = list(dict.fromkeys(smis))
+        u_pos = {s: i for i, s in enumerate(u_smis)}
+        uniq_smis_by_mid[mid] = u_smis
+        scatter_idx_by_mid[mid] = np.asarray([u_pos[s] for s in smis], dtype=np.int64)
         cond_groups: dict[tuple[int, int, int], list[dict]] = {}
         for q in queries:
             aid = ADDUCT_TO_ID.get(q["adduct"], -1)
@@ -338,7 +346,7 @@ def score_molecules_specflux_batched(
                 pmz_mean = float(np.mean([float(q["precursor_mz"]) for q in q_chunk]))
                 bundle_specs.append(
                     {
-                        "cands": smis,
+                        "cands": u_smis,
                         "adduct_id": aid,
                         "activation_id": act_id,
                         "instrument_id": inst_id,
@@ -351,7 +359,7 @@ def score_molecules_specflux_batched(
                     }
                 )
                 bundle_meta.append((mid, cond_key, float(n_valid)))
-                for s in smis:
+                for s in u_smis:
                     smi_pairs.setdefault(s, set()).add((aid, act_id))
 
     if not bundle_specs:
@@ -451,13 +459,16 @@ def score_molecules_specflux_batched(
     try:
         smi_to_enc_idx = {smi: i for i, smi in enumerate(enc_smis)}
         per_mol_acc: dict[str, np.ndarray] = {
-            mid: np.zeros(len(smis), dtype=np.float64) for mid, smis, _ in mol_cands
+            mid: np.zeros(len(u_smis), dtype=np.float64)
+            for mid, u_smis in uniq_smis_by_mid.items()
         }
         per_mol_valid: dict[str, np.ndarray] = {
-            mid: np.ones(len(smis), dtype=bool) for mid, smis, _ in mol_cands
+            mid: np.ones(len(u_smis), dtype=bool)
+            for mid, u_smis in uniq_smis_by_mid.items()
         }
         per_mol_nonfinite: dict[str, np.ndarray] = {
-            mid: np.zeros(len(smis), dtype=bool) for mid, smis, _ in mol_cands
+            mid: np.zeros(len(u_smis), dtype=bool)
+            for mid, u_smis in uniq_smis_by_mid.items()
         }
         per_mol_conds: dict[str, set[tuple[int, int, int]]] = {}
 
@@ -502,7 +513,7 @@ def score_molecules_specflux_batched(
                 avg = per_mol_acc[mid] / float(len(cset))
                 out_arr = np.where(per_mol_valid[mid], avg, -1e9)
                 out_arr = np.where(per_mol_nonfinite[mid], np.nan, out_arr)
-                results[mid] = out_arr
+                results[mid] = out_arr[scatter_idx_by_mid[mid]]
                 scored_mids.add(mid)
     finally:
         _sf_inf.resolve_batch_energies = prev_rbe
