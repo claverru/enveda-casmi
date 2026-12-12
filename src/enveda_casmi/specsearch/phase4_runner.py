@@ -615,7 +615,12 @@ class Phase4SpecSearchCLI(CLISettings):
     parent_both_min_folds: int = Field(default=4, ge=1, description="Minimum E-288 distinct folds for Branch C SAFE+DiGress consensus")
     parent_triple_cr_rel_tau: float = Field(default=-1.50, description="Minimum 5-fold CRv2 margin for Branch C+ triple-generator consensus")
     min_db_rivals: int = Field(default=2, ge=1, description="Minimum same-formula same-signature DB rivals")
+    r1_tau: float | None = Field(default=None, description="Optional Branch-A CRv2 margin to promote to Rank 1")
+    r1_cr5_min: float = Field(default=0.0, description="Minimum absolute 5-fold CRv2 logit for Branch-A Rank-1 promotion")
     r2_tau: float | None = Field(default=None, description="Optional Branch-A CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
+    parent_r1_tau: float | None = Field(default=None, description="Optional parent E-288 CRv2 margin to promote live R3 fires to Rank 1")
+    parent_r1_cr5_min: float = Field(default=0.0, description="Minimum absolute 5-fold CRv2 logit for parent Rank-1 promotion")
+    parent_r2_tau: float | None = Field(default=None, description="Optional parent E-288 CRv2 margin to promote live R3 fires to Rank 2")
 
     def cli_cmd(self) -> None:
         status = run_phase4_specsearch(self)
@@ -699,7 +704,19 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             except (ValueError, TypeError):
                 lib_max[mid] = float("nan")
 
+    for _fname, _fval in (
+        ("r1_tau", cfg.r1_tau),
+        ("r1_cr5_min", cfg.r1_cr5_min),
+        ("r2_tau", cfg.r2_tau),
+        ("parent_r1_tau", cfg.parent_r1_tau),
+        ("parent_r1_cr5_min", cfg.parent_r1_cr5_min),
+        ("parent_r2_tau", cfg.parent_r2_tau),
+    ):
+        if _fval is not None and not math.isfinite(float(_fval)):
+            raise ValueError(f"phase4_specsearch: {_fname} must be finite, got {_fval!r}")
+
     parent_fired: set[str] = set()
+    parent_fired_meta: dict[str, dict] = {}
     parent_both: dict[str, dict] = {}
     if cfg.parent_audit_in is not None:
         if not cfg.parent_audit_in.is_file():
@@ -717,6 +734,20 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 if wi > 0 or al > 0:
                     parent_fired.add(mid)
                     parent_both.pop(mid, None)
+                    try:
+                        p_cr5 = float(row["best_cr5"])
+                        p_rel = float(row["best_rel_margin"])
+                    except (KeyError, ValueError, TypeError):
+                        p_cr5 = float("nan")
+                        p_rel = float("nan")
+                    parent_fired_meta[mid] = {
+                        "smiles": str(row.get("best_smiles") or "").strip(),
+                        "src": str(row.get("best_src") or "").strip(),
+                        "cr_val": p_cr5,
+                        "rel_margin": p_rel,
+                        "would_insert": wi,
+                        "applied_live": al,
+                    }
                     continue
                 if cfg.parent_both_min_count <= 0:
                     continue
@@ -761,8 +792,64 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     eligible_ids = [m for m in open_ids if m not in parent_fired]
     run_ids = list(active_order) if is_smoke else list(eligible_ids)
 
+    def _apply_parent_promotions(out_map: dict[str, list[str]]) -> tuple[dict[str, int], int, int, int, int]:
+        promoted_seat: dict[str, int] = {}
+        live_r1 = 0
+        live_r2 = 0
+        would_r1 = 0
+        would_r2 = 0
+        for mid in sub_order:
+            pm = parent_fired_meta.get(mid)
+            if pm is None:
+                continue
+            rel = float(pm["rel_margin"])
+            cr5 = float(pm["cr_val"])
+            target_seat = 3
+            if (
+                cfg.parent_r1_tau is not None
+                and math.isfinite(rel)
+                and math.isfinite(cr5)
+                and rel >= cfg.parent_r1_tau
+                and cr5 >= cfg.parent_r1_cr5_min
+            ):
+                target_seat = 1
+            elif cfg.parent_r2_tau is not None and math.isfinite(rel) and rel >= cfg.parent_r2_tau:
+                target_seat = 2
+            if pm["would_insert"] > 0:
+                if target_seat == 1:
+                    would_r1 += 1
+                elif target_seat == 2:
+                    would_r2 += 1
+            if mid not in open_set or pm["applied_live"] <= 0 or target_seat not in (1, 2):
+                continue
+            smi = pm["smiles"]
+            if not smi or "." in smi:
+                raise RuntimeError(f"phase4_specsearch: invalid parent smiles for {mid}")
+            mk, rk = metric_and_ik14(smi)
+            if not rk or (mk and mk in e180_only) or rk in e180_only:
+                raise RuntimeError(f"phase4_specsearch: e180 parent smiles on {mid}")
+            old = out_map[mid]
+            cur_idx = next((i for i in range(min(3, len(old))) if old[i] == smi), None)
+            if cur_idx is None:
+                raise RuntimeError(f"phase4_specsearch: parent applied_live smiles missing in top-3 for {mid}")
+            target_idx = target_seat - 1
+            if target_idx < cur_idx:
+                rest = old[:cur_idx] + old[cur_idx + 1 :]
+                out_map[mid] = (rest[:target_idx] + [smi] + rest[target_idx:])[:25]
+                promoted_seat[mid] = target_seat
+                if target_seat == 1:
+                    live_r1 += 1
+                else:
+                    live_r2 += 1
+        return promoted_seat, live_r1, live_r2, would_r1, would_r2
+
     if not run_ids:
-        _atomic_copy(cfg.submission_in, cfg.submission_out)
+        out_empty = {m: list(sub_lists[m]) for m in sub_order}
+        p_seat, p_r1, p_r2, pw_r1, pw_r2 = _apply_parent_promotions(out_empty)
+        if p_seat:
+            _write_submission(sub_order, out_empty, cfg.submission_out)
+        else:
+            _atomic_copy(cfg.submission_in, cfg.submission_out)
         status = {
             "ok": True,
             "enabled": True,
@@ -773,6 +860,15 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "run_mols": 0,
             "live_inserted": 0,
             "smoke_would_insert": 0,
+            "parent_promoted_r1": p_r1,
+            "parent_promoted_r2": p_r2,
+            "smoke_parent_would_r1": pw_r1,
+            "smoke_parent_would_r2": pw_r2,
+            "ss_inserted_r1": 0,
+            "ss_inserted_r2": 0,
+            "ss_inserted_r3": 0,
+            "smoke_ss_would_r1": 0,
+            "smoke_ss_would_r2": 0,
             "r12_changed": 0,
             "r1_changed": 0,
             "c1_changed": 0,
@@ -1219,12 +1315,21 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             by_mid.setdefault(g["mid"], []).append(rec)
 
     out_lists = {m: list(sub_lists[m]) for m in sub_order}
+    parent_promoted_seat, parent_promoted_r1, parent_promoted_r2, smoke_parent_would_r1, smoke_parent_would_r2 = (
+        _apply_parent_promotions(out_lists)
+    )
     inserted_smiles: dict[str, str] = {}
     inserted_pos: dict[str, int] = {}
+    inserted_seat: dict[str, int] = {}
     inserted_branch: dict[str, str] = {}
     audit_rows: list[dict] = []
     live_inserted = 0
     smoke_would_insert = 0
+    ss_inserted_r1 = 0
+    ss_inserted_r2 = 0
+    ss_inserted_r3 = 0
+    smoke_ss_would_r1 = 0
+    smoke_ss_would_r2 = 0
 
     pick_key_cache: dict[str, tuple[str | None, str | None]] = {}
     for mid in run_ids:
@@ -1260,24 +1365,37 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         seat = 0
         if would_insert:
             smoke_would_insert += 1
+            planned_seat = 3
+            if pick.get("branch") == "A":
+                if (
+                    cfg.r1_tau is not None
+                    and float(pick["rel_margin"]) >= cfg.r1_tau
+                    and float(pick["cr_val"]) >= cfg.r1_cr5_min
+                ):
+                    planned_seat = 1
+                elif cfg.r2_tau is not None and float(pick["rel_margin"]) >= cfg.r2_tau:
+                    planned_seat = 2
+            if planned_seat == 1:
+                smoke_ss_would_r1 += 1
+            elif planned_seat == 2:
+                smoke_ss_would_r2 += 1
             if is_open:
-                seat = (
-                    2
-                    if (
-                        cfg.r2_tau is not None
-                        and pick.get("branch") == "A"
-                        and float(pick["rel_margin"]) >= cfg.r2_tau
-                    )
-                    else 3
-                )
+                seat = planned_seat
                 old = out_lists[mid]
                 ins_idx = min(seat - 1, len(old))
                 out_lists[mid] = (old[:ins_idx] + [pick["smiles"]] + old[ins_idx:])[:25]
                 inserted_smiles[mid] = str(pick["smiles"])
                 inserted_pos[mid] = ins_idx
+                inserted_seat[mid] = seat
                 inserted_branch[mid] = str(pick.get("branch", ""))
                 applied_live = True
                 live_inserted += 1
+                if seat == 1:
+                    ss_inserted_r1 += 1
+                elif seat == 2:
+                    ss_inserted_r2 += 1
+                else:
+                    ss_inserted_r3 += 1
 
         show = pick if pick is not None else best_any
         audit_rows.append(
@@ -1327,15 +1445,19 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             raise RuntimeError(
                 f"phase4_specsearch: list length mismatch for {mid}: {len(old)} -> {len(new)} (expected {expected_len})"
             )
-        if new[:1] != old[:1]:
+        allowed_r1 = (parent_promoted_seat.get(mid) == 1) or (
+            inserted_branch.get(mid) == "A" and inserted_seat.get(mid) == 1
+        )
+        allowed_r2 = allowed_r1 or (parent_promoted_seat.get(mid) == 2) or (
+            inserted_branch.get(mid) == "A" and inserted_seat.get(mid) == 2
+        )
+        if (not allowed_r1) and new[:1] != old[:1]:
             r1_changed += 1
-        if (
-            cfg.r2_tau is None or inserted_branch.get(mid) != "A"
-        ) and new[: min(2, len(old))] != old[: min(2, len(old))]:
+        if (not allowed_r2) and new[: min(2, len(old))] != old[: min(2, len(old))]:
             r12_changed += 1
         if mid not in open_set and new != old:
             c1_changed += 1
-        if mid in parent_fired and new != old:
+        if mid in parent_fired and mid not in parent_promoted_seat and new != old:
             parent_changed += 1
         if ins_smi is not None:
             ins_mol = Chem.MolFromSmiles(ins_smi)
@@ -1392,6 +1514,15 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "run_mols": len(run_ids),
         "live_inserted": live_inserted,
         "smoke_would_insert": smoke_would_insert,
+        "parent_promoted_r1": parent_promoted_r1,
+        "parent_promoted_r2": parent_promoted_r2,
+        "smoke_parent_would_r1": smoke_parent_would_r1,
+        "smoke_parent_would_r2": smoke_parent_would_r2,
+        "ss_inserted_r1": ss_inserted_r1,
+        "ss_inserted_r2": ss_inserted_r2,
+        "ss_inserted_r3": ss_inserted_r3,
+        "smoke_ss_would_r1": smoke_ss_would_r1,
+        "smoke_ss_would_r2": smoke_ss_would_r2,
         "r1_changed": r1_changed,
         "r12_changed": r12_changed,
         "c1_changed": c1_changed,
@@ -1422,7 +1553,12 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "parent_both_min_folds": cfg.parent_both_min_folds,
             "parent_triple_cr_rel_tau": cfg.parent_triple_cr_rel_tau,
             "min_db_rivals": cfg.min_db_rivals,
+            "r1_tau": cfg.r1_tau,
+            "r1_cr5_min": cfg.r1_cr5_min,
             "r2_tau": cfg.r2_tau,
+            "parent_r1_tau": cfg.parent_r1_tau,
+            "parent_r1_cr5_min": cfg.parent_r1_cr5_min,
+            "parent_r2_tau": cfg.parent_r2_tau,
         },
         "seconds": round(time.perf_counter() - t_start, 2),
         "stages": stages,
