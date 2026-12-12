@@ -613,6 +613,7 @@ class Phase4SpecSearchCLI(CLISettings):
     centroid_cr_rel_tau: float = Field(default=-1.00, description="Minimum 5-fold CRv2 margin for Branch B")
     parent_both_min_count: int = Field(default=8, ge=0, description="Minimum E-288 pooled draw count for Branch C SAFE+DiGress consensus (0 disables)")
     parent_both_min_folds: int = Field(default=4, ge=1, description="Minimum E-288 distinct folds for Branch C SAFE+DiGress consensus")
+    parent_triple_cr_rel_tau: float = Field(default=-1.50, description="Minimum 5-fold CRv2 margin for Branch C+ triple-generator consensus")
     min_db_rivals: int = Field(default=2, ge=1, description="Minimum same-formula same-signature DB rivals")
     r2_tau: float | None = Field(default=None, description="Optional Branch-A CRv2 margin to promote to Rank 2 (None locks Ranks 1-2)")
 
@@ -703,6 +704,11 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     if cfg.parent_audit_in is not None:
         if not cfg.parent_audit_in.is_file():
             raise FileNotFoundError(f"phase4_specsearch: missing parent_audit_in: {cfg.parent_audit_in}")
+        pb_min_rel = (
+            min(cfg.centroid_cr_rel_tau, cfg.parent_triple_cr_rel_tau)
+            if cfg.centroid_min_seeds > 0
+            else cfg.centroid_cr_rel_tau
+        )
         with cfg.parent_audit_in.open(newline="", encoding="utf-8-sig") as f:
             for row in csv.DictReader(f, strict=True):
                 mid = str(row["molecule_id"])
@@ -733,7 +739,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                     and math.isfinite(cr5)
                     and math.isfinite(db_cr5)
                     and math.isfinite(rel_m)
-                    and rel_m >= cfg.centroid_cr_rel_tau
+                    and rel_m >= pb_min_rel
                 ):
                     parent_both[mid] = {
                         "smiles": bsmi,
@@ -960,6 +966,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     t_pool = time.perf_counter()
     ss_cache: dict[str, tuple[object, object]] = {}
     sf0_cache: dict[str, dict[str, float]] = {}
+    d1_centroids: dict[str, set[str]] = {}
     ss_pool = create_specsearch_pool(sf_pred, workers=cfg.workers, rg_index=None)
     stages["pool_init_s"] = round(time.perf_counter() - t_pool, 2)
     try:
@@ -978,6 +985,10 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             parsed_cache=ss_cache,
             min_d_bern=cfg.d_bern_min,
             sf0_cache=sf0_cache,
+            d1_centroids=d1_centroids,
+            centroid_min_seeds=cfg.centroid_min_seeds,
+            centroid_min_s98=cfg.centroid_min_s98,
+            centroid_min_w_inv=cfg.centroid_min_w_inv,
         )
         stages["specsearch_d1"] = ss_stats
 
@@ -1027,6 +1038,13 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 cs = Chem.MolToSmiles(cm, isomericSmiles=False)
                 if "." in cs:
                     continue
+                is_triple = (
+                    cfg.centroid_min_seeds > 0
+                    and cs in d1_centroids.get(mid, ())
+                    and float(pb["rel_margin"]) >= cfg.parent_triple_cr_rel_tau
+                )
+                if not is_triple and float(pb["rel_margin"]) < cfg.centroid_cr_rel_tau:
+                    continue
                 mk, rk = metric_and_ik14(cs)
                 if not rk or (mk and mk in e180_only) or rk in e180_only:
                     continue
@@ -1063,11 +1081,14 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                         _, b_bern = score_mol_fp(bm, p_vec, pnorm, lo)
                         base_fp_bern = max(base_fp_bern, b_bern)
                 if base_fp_bern <= -1e8:
-                    continue
-                _, c_bern = score_mol_fp(cm, p_vec, pnorm, lo)
-                d_bern = float(c_bern - base_fp_bern)
-                if not math.isfinite(d_bern) or d_bern < cfg.d_bern_min:
-                    continue
+                    if not is_triple:
+                        continue
+                    d_bern = -1e9
+                else:
+                    _, c_bern = score_mol_fp(cm, p_vec, pnorm, lo)
+                    d_bern = float(c_bern - base_fp_bern)
+                    if not math.isfinite(d_bern) or (not is_triple and d_bern < cfg.d_bern_min):
+                        continue
                 pb_mol_cands.append((mid, same_base + [cs], ms["queries"]))
                 pb_meta[mid] = (
                     len(same_base),
@@ -1075,7 +1096,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                         "smiles": cs,
                         "key": mk or rk,
                         "raw_ik14": rk,
-                        "op": "parent_both",
+                        "op": "parent_triple" if is_triple else "parent_both",
                         "src": "both",
                         "branch": "C",
                         "n_seeds": int(pb["count"]),
@@ -1399,6 +1420,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "centroid_cr_rel_tau": cfg.centroid_cr_rel_tau,
             "parent_both_min_count": cfg.parent_both_min_count,
             "parent_both_min_folds": cfg.parent_both_min_folds,
+            "parent_triple_cr_rel_tau": cfg.parent_triple_cr_rel_tau,
             "min_db_rivals": cfg.min_db_rivals,
             "r2_tau": cfg.r2_tau,
         },

@@ -101,6 +101,8 @@ def _expand_d1_one(task: dict) -> dict:
 
     pnorm = float(np.linalg.norm(pred_fp)) + 1e-8
     lo = bernoulli_log_odds(pred_fp)
+    pred_fp_list = pred_fp.astype(np.float64).tolist()
+    lo_list = lo.tolist()
     excl_smis = task.get("excl_smis")
     if excl_smis is not None:
         seed_set = set(excl_smis)
@@ -113,7 +115,7 @@ def _expand_d1_one(task: dict) -> dict:
     for bs in base_bern_smis[:6]:
         bm = Chem.MolFromSmiles(bs)
         if bm is not None:
-            _, b_bern = score_mol_fp(bm, pred_fp, pnorm, lo)
+            _, b_bern = score_mol_fp(bm, pred_fp_list, pnorm, lo_list)
             base_fp_bern = max(base_fp_bern, b_bern)
 
     cands: dict[str, dict] = {}
@@ -137,7 +139,7 @@ def _expand_d1_one(task: dict) -> dict:
             if s98_rank is not None:
                 entry["s98_ranks"].add(s98_rank)
             return entry["fp_bern"]
-        cos, bern = score_mol_fp(pm, pred_fp, pnorm, lo)
+        cos, bern = score_mol_fp(pm, pred_fp_list, pnorm, lo_list)
         ranks_s = {s98_rank} if s98_rank is not None else set()
         cands[esmi] = {
             "smiles": esmi,

@@ -14,8 +14,6 @@ PEROXIDE_ALLENE_KETENE = tuple(
     for p in (
         "[#8]-[#8]",
         "[#6]=[#6]=[#6]",
-        "[#6]=[#6]=[#8]",
-        "[#6]=[#6]=[#16]",
         "[#6]=[#6]=[#7]",
         "[#7]=[#7]=[#7]",
     )
@@ -59,9 +57,9 @@ def ring_profile(mol: Chem.Mol) -> tuple[Counter[int], int]:
 
 def has_bredt_violation(mol: Chem.Mol) -> bool:
     info = mol.GetRingInfo()
-    rings = [set(r) for r in info.AtomRings()]
-    if len(rings) < 2:
+    if info.NumRings() < 2:
         return False
+    rings = [set(r) for r in info.AtomRings()]
     bridgeheads: set[int] = set()
     for i in range(len(rings)):
         for j in range(i + 1, len(rings)):
@@ -93,7 +91,7 @@ def passes_mcb_guard(
         return False
     if implausible(mol):
         return False
-    if has_bredt_violation(mol):
+    if (check_rings or seed_bridged > 0) and has_bredt_violation(mol):
         return False
     if not check_rings:
         return True
@@ -131,7 +129,6 @@ def finalize_edit(
         Chem.SanitizeMol(mol)
         _clear_explicit_h(mol)
         mol.UpdatePropertyCache(strict=True)
-        Chem.RemoveStereochemistry(mol)
         if rdMolDescriptors.CalcMolFormula(mol) != target_formula:
             return None
         smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=False)
@@ -842,7 +839,7 @@ def op_formula_delta_complete(
                         oi = em.AddAtom(Chem.Atom(8))
                         em.AddBond(c_idx, oi, Chem.BondType.SINGLE)
                         _set_h(em, oi, 1)
-                        if add_res(em, check_rings=False):
+                        if add_res(em, check_rings=True):
                             return pack()
 
     elif delta_name == "-H2O":

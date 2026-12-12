@@ -538,6 +538,10 @@ def run_specsearch_batch(
     parsed_cache: dict[str, tuple[object, object]] | None = None,
     min_d_bern: float | None = None,
     sf0_cache: dict[str, dict[str, float]] | None = None,
+    d1_centroids: dict[str, set[str]] | None = None,
+    centroid_min_seeds: int = 4,
+    centroid_min_s98: int = 2,
+    centroid_min_w_inv: float = 0.90,
 ) -> tuple[dict[str, list[dict]], dict]:
     t0 = time.perf_counter()
 
@@ -592,6 +596,17 @@ def run_specsearch_batch(
         pass1_d_bern = min(min_d_bern, -14.0) if min_d_bern is not None else None
         for ms, r1 in zip(mol_specs, d1_res, strict=True):
             mid = ms["mid"]
+            if d1_centroids is not None and centroid_min_seeds > 0:
+                c_set = {
+                    str(x["smiles"])
+                    for x in r1["selected"]
+                    if x.get("op") != "rgroup_graft"
+                    and int(x.get("n_seeds", 0)) >= centroid_min_seeds
+                    and int(x.get("n_s98", 0)) >= centroid_min_s98
+                    and float(x.get("w_inv", 0.0)) >= centroid_min_w_inv
+                }
+                if c_set:
+                    d1_centroids[mid] = c_set
             if pass1_d_bern is not None:
                 cand_items = [
                     x

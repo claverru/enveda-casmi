@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 from rdkit import Chem
 from rdkit.Chem import rdFingerprintGenerator
@@ -16,34 +18,51 @@ def r12_atom_blame(mol: Chem.Mol, pred_fp: np.ndarray) -> list[float]:
     ao = rdFingerprintGenerator.AdditionalOutput()
     ao.AllocateBitInfoMap()
     _ = MORGAN_GEN.GetFingerprint(mol, additionalOutput=ao)
-    br = np.zeros(n_at, dtype=np.float64)
-    bc = np.zeros(n_at, dtype=np.float64)
+    adj: list[list[int]] = [[] for _ in range(n_at)]
+    for bo in mol.GetBonds():
+        u = bo.GetBeginAtomIdx()
+        v = bo.GetEndAtomIdx()
+        adj[u].append(v)
+        adj[v].append(u)
+    br = [0.0] * n_at
+    bc = [0] * n_at
+    fp_list = pred_fp.tolist()
     for bit, envs in ao.GetBitInfoMap().items():
-        err = 1.0 - float(pred_fp[bit])
+        err = 1.0 - fp_list[bit]
         for center, rad in envs:
             if rad == 0:
                 continue
             atoms_in = {center}
-            for bidx in Chem.FindAtomEnvironmentOfRadiusN(mol, rad, center):
-                bo = mol.GetBondWithIdx(bidx)
-                atoms_in.add(bo.GetBeginAtomIdx())
-                atoms_in.add(bo.GetEndAtomIdx())
+            n1 = adj[center]
+            atoms_in.update(n1)
+            if rad >= 2:
+                for nb in n1:
+                    atoms_in.update(adj[nb])
             for a in atoms_in:
                 br[a] += err
-                bc[a] += 1.0
-    return (br / np.maximum(bc, 1.0)).tolist()
+                bc[a] += 1
+    return [br[i] / bc[i] if bc[i] > 0 else 0.0 for i in range(n_at)]
 
 
 def score_mol_fp(
     mol: Chem.Mol,
-    pred_fp: np.ndarray,
+    pred_fp: np.ndarray | list[float],
     pnorm: float,
-    log_odds: np.ndarray,
+    log_odds: np.ndarray | list[float],
 ) -> tuple[float, float]:
     fp = MORGAN_GEN.GetFingerprint(mol)
-    on = np.fromiter(fp.GetOnBits(), dtype=np.int64)
-    if len(on) == 0:
+    on = fp.GetOnBits()
+    n_on = len(on)
+    if n_on == 0:
         return 0.0, -1e9
-    cos = float(pred_fp[on].sum()) / (pnorm * float(np.sqrt(len(on))))
-    bern = float(log_odds[on].sum())
+    if isinstance(pred_fp, list) or isinstance(log_odds, list):
+        cos_s = 0.0
+        bern_s = 0.0
+        for b in on:
+            cos_s += pred_fp[b]
+            bern_s += log_odds[b]
+        return float(cos_s) / (pnorm * math.sqrt(n_on)), float(bern_s)
+    on_arr = np.fromiter(on, dtype=np.int64, count=n_on)
+    cos = float(pred_fp[on_arr].sum()) / (pnorm * math.sqrt(n_on))
+    bern = float(log_odds[on_arr].sum())
     return cos, bern
