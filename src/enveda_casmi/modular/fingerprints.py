@@ -111,33 +111,40 @@ def blended_mist_fingerprints(
     return apply_blend(encoder_bits, fingerprints, has_mist), has_mist
 
 
-def mist_fingerprints(
-    model: Mist,
-    spectra: MoleculeSpectra,
-    lists: list,
-    batch: int,
-    device: torch.device,
-) -> np.ndarray:
+@dataclass(frozen=True)
+class MistRows:
+    forms: np.ndarray
+    intensities: np.ndarray
+    adducts: np.ndarray
+    weights: np.ndarray
+    owners: np.ndarray
+    spectra: np.ndarray
+    slots: np.ndarray
+    annotated: np.ndarray
+
+
+def mist_rows(model: Mist, spectra: MoleculeSpectra, lists: list) -> MistRows | None:
     model.require_annotation_rule()
     spectrum_counts = np.bincount(spectra.owners, minlength=len(lists))
     by_molecule = np.argsort(spectra.owners, kind="stable")
     starts = np.concatenate([[0], np.cumsum(spectrum_counts)])
-    rows, formulas, weights, owners = [], [], [], []
+    rows, formulas, weights, owners, slots = [], [], [], [], []
     for molecule, formula_list in enumerate(lists):
         mine = by_molecule[starts[molecule] : starts[molecule + 1]]
         if not len(mine):
             continue
-        for formula, probability in zip(
-            formula_list.formulas, formula_list.probabilities, strict=True
+        for slot, (formula, probability) in enumerate(
+            zip(formula_list.formulas, formula_list.probabilities, strict=True)
         ):
             rows.append(mine)
             formulas.append(np.repeat(formula[None], len(mine), axis=0))
             weights.append(np.full(len(mine), probability / len(mine)))
             owners.append(np.full(len(mine), molecule))
-    found = np.zeros((len(lists), FINAL_BITS), np.float32)
+            slots.append(np.full(len(mine), slot))
     if not rows:
-        return found
+        return None
     rows = np.concatenate(rows)
+    slots = np.concatenate(slots)
     owners = np.concatenate(owners)
     weights = np.concatenate(weights)
     formulas = np.concatenate(formulas)
@@ -151,6 +158,7 @@ def mist_fingerprints(
         spectra.precursors[rows],
         model.settings["merged_fragments"] if model.settings["merged"] else FRAGMENTS,
     )
+    single = annotated[1]
     if model.settings["merged"]:
         keys = np.concatenate([owners[:, None], adducts[:, None], formulas], axis=1)
         _, first, inputs = np.unique(
@@ -162,13 +170,35 @@ def mist_fingerprints(
         )
         weights = np.bincount(inputs, weights)
         owners, adducts = owners[first], adducts[first]
-    probabilities = predict(model, *annotated, adducts, batch, device)
-    probabilities *= weights.astype(np.float32)[:, None]
-    order = np.argsort(owners, kind="stable")
-    owners, probabilities = owners[order], probabilities[order]
+    return MistRows(
+        *annotated, adducts, weights.astype(np.float32), owners, rows, slots, single
+    )
+
+
+def molecule_sums(values: np.ndarray, rows: MistRows, molecules: int) -> np.ndarray:
+    found = np.zeros((molecules, values.shape[1]), np.float32)
+    weighted = values * rows.weights[:, None]
+    order = np.argsort(rows.owners, kind="stable")
+    owners, weighted = rows.owners[order], weighted[order]
     present = np.flatnonzero(np.diff(np.concatenate([[-1], owners])))
-    found[owners[present]] = np.add.reduceat(probabilities, present, axis=0)
+    found[owners[present]] = np.add.reduceat(weighted, present, axis=0)
     return found
+
+
+def mist_fingerprints(
+    model: Mist,
+    spectra: MoleculeSpectra,
+    lists: list,
+    batch: int,
+    device: torch.device,
+) -> np.ndarray:
+    rows = mist_rows(model, spectra, lists)
+    if rows is None:
+        return np.zeros((len(lists), FINAL_BITS), np.float32)
+    probabilities = predict(
+        model, rows.forms, rows.intensities, rows.adducts, batch, device
+    )
+    return molecule_sums(probabilities, rows, len(lists))
 
 
 @torch.inference_mode()

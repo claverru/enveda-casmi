@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 
 import torch
@@ -42,6 +43,10 @@ class ExportRetrievalCLI(CLISettings):
         default=None,
         description="Optional joint checkpoint whose trained predictor.embedding and predictor.strength weights are copied for ranker bit tokens",
     )
+    oof_refiner: Path | None = Field(
+        default=None,
+        description="Optional 5-fold nested oof-refiner.pt copied into the export directory",
+    )
     device: str = Field(default="cuda", description="Torch device")
 
     def cli_cmd(self) -> None:
@@ -49,15 +54,52 @@ class ExportRetrievalCLI(CLISettings):
             self.encoder, map_location="cpu", weights_only=False, mmap=True
         )
         resolved = strip_removed_config(saved["hyper_parameters"]["config"])
+        paths = resolved.get("paths", {})
+        if (
+            paths.get("data_root")
+            and not Path(paths["data_root"]).exists()
+            and Path("data").exists()
+        ):
+            paths["data_root"] = str(Path("data").resolve())
+        if (
+            paths.get("output_root")
+            and not Path(paths["output_root"]).exists()
+            and Path("outputs").exists()
+        ):
+            paths["output_root"] = str((Path("outputs") / "training").resolve())
+        prefix = (
+            "joint.model."
+            if any(name.startswith("joint.model.") for name in saved["state_dict"])
+            else "model."
+        )
+        saved_model = resolved.get("model") or {}
+        cross_residuals = saved_model.get("cross_residuals")
+        if cross_residuals is None:
+            cross_residuals = any(
+                name.startswith(prefix) and ".mixers." in name
+                for name in saved["state_dict"]
+            )
+        cross_own = saved_model.get("cross_own")
+        if cross_own is None:
+            cross_own = any(
+                ".predictor.cross_own." in name for name in saved["state_dict"]
+            )
+        resolved["model"] = resolved["model"] | {
+            "cross_residuals": bool(cross_residuals),
+            "cross_own": bool(cross_own),
+        }
         config = ExperimentConfig.model_validate(
             resolved | {"trainer": resolved["trainer"] | {"num_workers": 0}}
         )
         model = MoleculeModel(config)
+        omitted = (
+            RETRIEVAL_OMITTED_PREFIXES if prefix == "joint.model." else DECODER_PREFIXES
+        )
         encoder_state = {
-            name.removeprefix("model."): value
+            name.removeprefix(prefix): value
             for name, value in saved["state_dict"].items()
-            if name.startswith("model.")
-            and not name.removeprefix("model.").startswith(DECODER_PREFIXES)
+            if name.startswith(prefix)
+            and not name.removeprefix(prefix).startswith(omitted)
             and not name.endswith(REBUILT_BUFFERS)
         }
         loaded = model.load_state_dict(encoder_state, strict=False)
@@ -65,6 +107,7 @@ class ExportRetrievalCLI(CLISettings):
             name
             for name in loaded.missing_keys
             if not name.startswith(DECODER_PREFIXES)
+            and not name.startswith(RETRIEVAL_OMITTED_PREFIXES)
             and not name.endswith(REBUILT_BUFFERS)
         ]
         if missing or loaded.unexpected_keys:
@@ -118,20 +161,27 @@ class ExportRetrievalCLI(CLISettings):
         (self.output / CONFIG).write_text(yaml.safe_dump(resolved, sort_keys=False))
         link_structures(config, self.output)
         copy_code(self.output / "code")
+        manifest_meta = {
+            "checkpoint_sha256": sha256_file(checkpoint_path),
+            "structures": config.structures_dir.name,
+            "spectra": config.spectra_dir.name,
+            "bank_spectra": int((memory.owners >= 0).sum()),
+            "annotation_rule_version": mist.settings["annotation_rule_version"],
+        }
+        manifest_inputs = [
+            str(self.encoder.expanduser().resolve()),
+            str(self.mist.expanduser().resolve()),
+        ]
+        if self.oof_refiner is not None:
+            refiner_dst = self.output / "oof-refiner.pt"
+            shutil.copy2(self.oof_refiner, refiner_dst)
+            manifest_meta["oof_refiner_sha256"] = sha256_file(refiner_dst)
+            manifest_inputs.append(str(self.oof_refiner.expanduser().resolve()))
         write_manifest(
             self.output,
             "retrieval-joint",
-            {
-                "checkpoint_sha256": sha256_file(checkpoint_path),
-                "structures": config.structures_dir.name,
-                "spectra": config.spectra_dir.name,
-                "bank_spectra": int((memory.owners >= 0).sum()),
-                "annotation_rule_version": mist.settings["annotation_rule_version"],
-            },
-            [
-                str(self.encoder.expanduser().resolve()),
-                str(self.mist.expanduser().resolve()),
-            ],
+            manifest_meta,
+            manifest_inputs,
         )
 
 
