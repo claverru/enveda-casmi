@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-TOP_BITS = 64
+TOP_BITS = 128
 OWN_SLOTS = 8
 OWN_SLOT_DIM = 128
 OWN_BIAS_INIT = -4.5
