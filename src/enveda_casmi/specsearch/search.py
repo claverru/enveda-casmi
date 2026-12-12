@@ -525,6 +525,8 @@ def run_specsearch_batch(
     rg_index: RGroupIndex | None = None,
     executor: ProcessPoolExecutor | None = None,
     parsed_cache: dict[str, tuple[object, object]] | None = None,
+    min_d_bern: float | None = None,
+    sf0_cache: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, list[dict]], dict]:
     t0 = time.perf_counter()
 
@@ -574,12 +576,23 @@ def run_specsearch_batch(
         d1_cpu_s = time.perf_counter() - t_d1_cpu
 
         d1_mol_cands: list[tuple[str, list[str], list[dict]]] = []
-        d1_meta_map: dict[str, tuple[int, int, list[dict]]] = {}
+        d1_meta_map: dict[str, tuple[int, int, list[dict], list[str]]] = {}
         all_d1_smis: set[str] = set()
+        pass1_d_bern = min(min_d_bern, -14.0) if min_d_bern is not None else None
         for ms, r1 in zip(mol_specs, d1_res, strict=True):
             mid = ms["mid"]
+            if pass1_d_bern is not None:
+                cand_items = [
+                    x
+                    for x in r1["selected"]
+                    if float(x.get("d_bern_max", 0.0)) >= pass1_d_bern
+                ]
+            else:
+                cand_items = r1["selected"]
+            if not cand_items:
+                d1_meta_map[mid] = (0, 0, [], [])
+                continue
             seed_smis = [s for s, _ in ms["same_seeds"][:6]]
-            cand_items = r1["selected"]
             has_alt = any(c["src"] == "db_delta_pf1" for c in cand_items)
             alt_seed_smis = (
                 [s for s in ms.get("alt_same_seeds", [])[:8] if s not in set(seed_smis)]
@@ -590,7 +603,7 @@ def run_specsearch_batch(
             score_list = seed_smis + alt_seed_smis + cand_smis
             all_d1_smis.update(score_list)
             d1_mol_cands.append((mid, score_list, ms["queries"]))
-            d1_meta_map[mid] = (len(seed_smis), len(alt_seed_smis), cand_items)
+            d1_meta_map[mid] = (len(seed_smis), len(alt_seed_smis), cand_items, score_list)
 
         d1_raw_map, scored_mids, sf_cpu_s, sf_gpu_s = score_molecules_specflux_batched(
             specflux_predictor,
@@ -609,11 +622,13 @@ def run_specsearch_batch(
     final_by_mid: dict[str, list[dict]] = {}
     for ms in mol_specs:
         mid = ms["mid"]
-        n_s, n_alt, cand_items = d1_meta_map[mid]
+        n_s, n_alt, cand_items, score_list = d1_meta_map[mid]
         if mid not in scored_mids or not cand_items:
             final_by_mid[mid] = []
             continue
         raw = d1_raw_map[mid]
+        if sf0_cache is not None:
+            sf0_cache[mid] = {s: float(v) for s, v in zip(score_list, raw, strict=True)}
         pf0_seeds = raw[:n_s]
         pf0_valid = pf0_seeds[np.isfinite(pf0_seeds) & (pf0_seeds > -1e8)]
         if len(pf0_valid) == 0:
@@ -685,6 +700,7 @@ def rescore_finalists_multifold(
     centroid_min_sf1_raw: float = 0.85,
     executor: ProcessPoolExecutor | None = None,
     parsed_cache: dict[str, tuple[object, object]] | None = None,
+    sf0_cache: dict[str, dict[str, float]] | None = None,
 ) -> tuple[int, float, float]:
     mol_cands: list[tuple[str, list[str], list[dict]]] = []
     meta_map: dict[str, tuple[int, int, list[dict]]] = {}
@@ -741,16 +757,64 @@ def rescore_finalists_multifold(
     if not mol_cands:
         return 0, 0.0, 0.0
 
-    raw_map, scored_mids, sf_cpu_s, sf_gpu_s = score_molecules_specflux_batched(
-        specflux_predictor,
-        mol_cands,
-        workers=workers,
-        base_graph_batch=sf_batch_size,
-        use_missing_token=use_missing_token,
-        model_indices=model_indices,
-        executor=executor,
-        parsed_cache=parsed_cache,
+    reuse_f0 = (
+        sf0_cache is not None
+        and 0 in model_indices
+        and all(
+            mid in sf0_cache and all(s in sf0_cache[mid] for s in smis)
+            for mid, smis, _ in mol_cands
+        )
     )
+    if reuse_f0:
+        assert sf0_cache is not None
+        rem_indices = [m for m in model_indices if m != 0]
+        if not rem_indices:
+            raw_map = {
+                mid: np.asarray([sf0_cache[mid][s] for s in smis], dtype=np.float64)
+                for mid, smis, _ in mol_cands
+            }
+            scored_mids = {mid for mid, _, _ in mol_cands}
+            sf_cpu_s = 0.0
+            sf_gpu_s = 0.0
+        else:
+            rem_map, scored_mids, sf_cpu_s, sf_gpu_s = score_molecules_specflux_batched(
+                specflux_predictor,
+                mol_cands,
+                workers=workers,
+                base_graph_batch=sf_batch_size,
+                use_missing_token=use_missing_token,
+                model_indices=rem_indices,
+                executor=executor,
+                parsed_cache=parsed_cache,
+            )
+            raw_map = {}
+            w_rem = float(len(rem_indices))
+            w_tot = float(len(model_indices))
+            w_f0 = w_tot - w_rem
+            for mid, smis, _ in mol_cands:
+                if mid not in scored_mids:
+                    continue
+                f0_arr = np.asarray([sf0_cache[mid][s] for s in smis], dtype=np.float64)
+                rem_arr = rem_map[mid]
+                nf = (~np.isfinite(f0_arr)) | (~np.isfinite(rem_arr))
+                bad = (~nf) & ((f0_arr <= -1e8) | (rem_arr <= -1e8))
+                safe_f0 = np.where(nf | bad, 0.0, f0_arr)
+                safe_rem = np.where(nf | bad, 0.0, rem_arr)
+                comb = (w_f0 * safe_f0 + w_rem * safe_rem) / w_tot
+                comb = np.where(bad, -1e9, comb)
+                comb = np.where(nf, np.nan, comb)
+                raw_map[mid] = comb
+    else:
+        raw_map, scored_mids, sf_cpu_s, sf_gpu_s = score_molecules_specflux_batched(
+            specflux_predictor,
+            mol_cands,
+            workers=workers,
+            base_graph_batch=sf_batch_size,
+            use_missing_token=use_missing_token,
+            model_indices=model_indices,
+            executor=executor,
+            parsed_cache=parsed_cache,
+        )
     for mid, (n_s, n_alt, cands) in meta_map.items():
         if mid not in scored_mids:
             for rec in cands:

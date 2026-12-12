@@ -330,6 +330,7 @@ def _run_one_bench(
 
     prep_s = round(time.perf_counter() - t_prep, 2)
     ctrl_cache: dict[str, tuple[object, object]] = {}
+    ctrl_sf0: dict[str, dict[str, float]] = {}
     ctrl_pool = create_specsearch_pool(sf_pred, workers=args.workers, rg_index=rg_unmasked)
     try:
         ss_out, ss_stats = run_specsearch_batch(
@@ -345,6 +346,8 @@ def _run_one_bench(
             rg_index=rg_unmasked,
             executor=ctrl_pool,
             parsed_cache=ctrl_cache,
+            min_d_bern=args.prefilter_d_bern,
+            sf0_cache=ctrl_sf0,
         )
         sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
             specs,
@@ -363,6 +366,7 @@ def _run_one_bench(
             centroid_min_sf1_raw=max(0.0, args.centroid_sf_raw_min - 0.05),
             executor=ctrl_pool,
             parsed_cache=ctrl_cache,
+            sf0_cache=ctrl_sf0,
         )
     finally:
         if ctrl_pool is not None:

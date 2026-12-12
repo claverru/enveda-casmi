@@ -642,6 +642,7 @@ class Stage1BenchCLI(CLISettings):
 
         b133_prep_s = round(time.perf_counter() - t_b_prep, 2)
         b133_cache: dict[str, tuple[object, object]] = {}
+        b133_sf0: dict[str, dict[str, float]] = {}
         b133_pool = create_specsearch_pool(sf_pred, workers=self.workers, rg_index=rg_b133)
         try:
             b133_ss, b133_stats = run_specsearch_batch(
@@ -657,6 +658,8 @@ class Stage1BenchCLI(CLISettings):
                 rg_index=rg_b133,
                 executor=b133_pool,
                 parsed_cache=b133_cache,
+                min_d_bern=self.min_d_bern,
+                sf0_cache=b133_sf0,
             )
 
             b133_tz_specs = [ms for ms in b133_specs if ms["tag"] in ("in86_tz_np", "out86_tz")]
@@ -680,6 +683,7 @@ class Stage1BenchCLI(CLISettings):
                 centroid_min_sf1_raw=max(0.0, self.centroid_sf_raw_min - 0.05),
                 executor=b133_pool,
                 parsed_cache=b133_cache,
+                sf0_cache=b133_sf0,
             )
         finally:
             if b133_pool is not None:
@@ -839,6 +843,7 @@ class Stage1BenchCLI(CLISettings):
         s98_prep_s = round(time.perf_counter() - t_s_prep, 2)
         t_s98_pool = time.perf_counter()
         s98_cache: dict[str, tuple[object, object]] = {}
+        s98_sf0: dict[str, dict[str, float]] = {}
         s98_pool = create_specsearch_pool(sf_pred, workers=self.workers, rg_index=rg_unmasked)
         s98_pool_init_s = round(time.perf_counter() - t_s98_pool, 2)
         try:
@@ -855,6 +860,8 @@ class Stage1BenchCLI(CLISettings):
                 rg_index=rg_unmasked,
                 executor=s98_pool,
                 parsed_cache=s98_cache,
+                min_d_bern=self.min_d_bern,
+                sf0_cache=s98_sf0,
             )
             s98_open_specs = [ms for ms in s98_specs if lib_max_s98.get(ms["mid"], 0.0) < 0.90]
             s98_sf5_n, s98_sf5_cpu_s, s98_sf5_gpu_s = rescore_finalists_multifold(
@@ -874,6 +881,7 @@ class Stage1BenchCLI(CLISettings):
                 centroid_min_sf1_raw=max(0.0, self.centroid_sf_raw_min - 0.05),
                 executor=s98_pool,
                 parsed_cache=s98_cache,
+                sf0_cache=s98_sf0,
             )
         finally:
             if s98_pool is not None:

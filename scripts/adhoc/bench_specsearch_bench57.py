@@ -814,6 +814,7 @@ class Bench57SpecSearch(CLISettings):
                             specs[k]["alt_graft_pfs"] = specs[k]["alt_graft_pfs_avail"]
 
             b57_cache: dict[str, tuple[object, object]] = {}
+            b57_sf0: dict[str, dict[str, float]] = {}
             b57_pool = create_specsearch_pool(sf_pred, workers=self.workers, rg_index=rg_idx)
             try:
                 ss_out, ss_stats = run_specsearch_batch(
@@ -829,6 +830,8 @@ class Bench57SpecSearch(CLISettings):
                     rg_index=rg_idx,
                     executor=b57_pool,
                     parsed_cache=b57_cache,
+                    min_d_bern=self.d_bern_min,
+                    sf0_cache=b57_sf0,
                 )
                 sf5_n, sf5_cpu_s, sf5_gpu_s = rescore_finalists_multifold(
                     specs,
@@ -846,6 +849,7 @@ class Bench57SpecSearch(CLISettings):
                     centroid_min_sf1_raw=max(0.0, self.centroid_sf_raw_min - 0.05),
                     executor=b57_pool,
                     parsed_cache=b57_cache,
+                    sf0_cache=b57_sf0,
                 )
             finally:
                 if b57_pool is not None:

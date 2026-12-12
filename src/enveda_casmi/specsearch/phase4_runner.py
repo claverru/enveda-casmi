@@ -921,6 +921,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     sf_pred = SpecFluxPredictor.load(sf_paths, device=device, use_fp16=True)
     t_pool = time.perf_counter()
     ss_cache: dict[str, tuple[object, object]] = {}
+    sf0_cache: dict[str, dict[str, float]] = {}
     ss_pool = create_specsearch_pool(sf_pred, workers=cfg.workers, rg_index=None)
     stages["pool_init_s"] = round(time.perf_counter() - t_pool, 2)
     try:
@@ -937,6 +938,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             rg_index=None,
             executor=ss_pool,
             parsed_cache=ss_cache,
+            min_d_bern=cfg.d_bern_min,
+            sf0_cache=sf0_cache,
         )
         stages["specsearch_d1"] = ss_stats
 
@@ -959,6 +962,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             centroid_min_sf1_raw=max(0.0, cfg.centroid_sf_raw_min - 0.05),
             executor=ss_pool,
             parsed_cache=ss_cache,
+            sf0_cache=sf0_cache,
         )
     finally:
         if ss_pool is not None:
