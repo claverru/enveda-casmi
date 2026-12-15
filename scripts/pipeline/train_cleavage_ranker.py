@@ -41,6 +41,7 @@ from enveda_casmi.training.runs import (
     configure_process,
     cooldown_start,
     keep_metrics,
+    resumed_step,
     run_trainer,
 )
 
@@ -124,6 +125,9 @@ class Fit(BaseModel):
     cooldown_from: Path | None = Field(
         default=None, description="constant-best.ckpt of a run; run only the cooldown"
     )
+    resume_from: Path | None = Field(
+        default=None, description="last.ckpt of a constant run; resume constant phase"
+    )
     workers: int = Field(default=24, gt=0, description="List-building processes")
     seed: int = Field(default=0, description="Sampler and initialisation seed")
 
@@ -173,7 +177,12 @@ class Fit(BaseModel):
         )
 
     def constant(self, run_dir: Path, module: CleavageRankerModule) -> Path:
-        train, validation = self.loaders(self.seed)
+        seed = (
+            self.seed + resumed_step(self.resume_from)
+            if self.resume_from
+            else self.seed
+        )
+        train, validation = self.loaders(seed)
         stop = EarlyStopping(
             monitor="val/loss",
             mode="min",
@@ -184,7 +193,12 @@ class Fit(BaseModel):
         trainer = self.trainer(
             run_dir, -1, [self.checkpoint(run_dir, "constant-best"), stop]
         )
-        trainer.fit(module, train, validation)
+        trainer.fit(
+            module,
+            train,
+            validation,
+            ckpt_path=str(self.resume_from) if self.resume_from else None,
+        )
         return run_dir / "checkpoints" / "constant-best.ckpt"
 
     def cooldown(self, run_dir: Path, module, source: Path) -> Path:
@@ -234,7 +248,10 @@ class Fit(BaseModel):
         configure_process(THREADS)
         L.seed_everything(self.seed, workers=True)
         run_dir = self.output_root / self.run_id
-        run_dir.mkdir(parents=True, exist_ok=self.cooldown_from is not None)
+        run_dir.mkdir(
+            parents=True,
+            exist_ok=self.cooldown_from is not None or self.resume_from is not None,
+        )
         (run_dir / "config.yaml").write_text(
             yaml.safe_dump(self.settings(), sort_keys=False)
         )
@@ -253,6 +270,8 @@ class Fit(BaseModel):
         configure_compiler()
         module = CleavageRankerModule(self.settings())
         module.model.compile_graph()
+        if self.resume_from is not None:
+            keep_metrics(run_dir)
         source = self.cooldown_from or self.constant(run_dir, module)
         cooled = self.cooldown(run_dir, module, source)
         self.export(run_dir, [source, cooled])

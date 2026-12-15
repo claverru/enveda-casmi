@@ -8,12 +8,6 @@ import numpy as np
 import polars as pl
 import pytorch_lightning as L
 import torch
-from enveda_casmi.modular.fp_union import (
-    base_logits,
-    dual_space,
-    mist_states,
-    molecule_slice,
-)
 from pydantic import Field
 from pydantic_settings import CliApp
 from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
@@ -24,6 +18,12 @@ from enveda_casmi.cli import CLISettings, describe
 from enveda_casmi.config import RULE_VERSIONS, load_config
 from enveda_casmi.data.dataset import FINGERPRINTS, SIDE_STRUCTURES
 from enveda_casmi.mist.model import Mist
+from enveda_casmi.modular.fp_union import (
+    base_logits,
+    dual_space,
+    mist_states,
+    molecule_slice,
+)
 from enveda_casmi.modular.joint import JointModel, load_memory
 from enveda_casmi.provenance import manifest_rule_version, require_inputs
 from enveda_casmi.training.lightning import (
@@ -32,7 +32,7 @@ from enveda_casmi.training.lightning import (
     natural_product_structures,
 )
 from enveda_casmi.training.runs import configure_process
-from enveda_casmi.training.splits import fold_blocks, fold_role_table
+from enveda_casmi.training.splits import fold_blocks, fold_roles
 
 sys.path.insert(0, str(Path(__file__).parent))
 from eval_fp_max import (
@@ -58,7 +58,6 @@ MERGED = 16
 FRAGMENTS = 64
 PER_GROUP = 4
 BATCH_SIZE = 256
-MICRO_BATCH = 128
 LEARNING_RATE = 8e-5
 MIN_LR_RATIO = 0.05
 WARMUP = 500
@@ -133,9 +132,6 @@ class MistNpCLI(CLISettings):
     workers: int = Field(default=4, description="Loader workers")
     seed: int = Field(default=20261209, description="Seed")
     threads: int = Field(default=4, description="Torch CPU threads")
-    fold: int = Field(
-        default=0, ge=0, description="Validation fold held out (0..fold_count-1)"
-    )
 
     def cli_cmd(self) -> None:
         run(self)
@@ -154,11 +150,12 @@ def augment_strong(intensities: torch.Tensor) -> torch.Tensor:
     return torch.where(dropped, 0.0, values)
 
 
+augmented_strong = torch.compile(augment_strong)
+
+
+@torch.compile
 def weighted_calibrated_loss(
-    outputs: list[torch.Tensor],
-    target: torch.Tensor,
-    sample_weight: torch.Tensor,
-    w_sum: torch.Tensor | None = None,
+    outputs: list[torch.Tensor], target: torch.Tensor, sample_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     final = outputs[-1].float()
     cos = cosine_distance(final, target)
@@ -183,24 +180,22 @@ def weighted_calibrated_loss(
         + ITERATIVE_WEIGHT * iterative
     )
     w = sample_weight.float()
-    denom = w.sum().clamp_min(1e-8) if w_sum is None else w_sum
-    total = (per_row * w).sum() / denom
+    total = (per_row * w).sum() / w.sum().clamp_min(1e-8)
     return total, bce_row.mean()
 
 
 def leak_free_rows(
-    annotations: Path, config, suites: FpSuites, fold: int
+    annotations: Path, config, suites: FpSuites
 ) -> tuple[pl.DataFrame, dict]:
     rows = pl.read_parquet(annotations / "rows.parquet")
-    roles_all = fold_role_table(config, fold)
-    roles = roles_all.filter(pl.col("source") == LABELLED_SOURCE)
+    roles = fold_roles(config, 0).filter(pl.col("source") == LABELLED_SOURCE)
     labelled_count = roles.height
     held_ids = roles.filter(pl.col("role") == HOLD_OUT_ROLE)["structure"]
     held_overlap = rows.filter(
         pl.col("structure").is_in(held_ids.cast(rows["structure"].dtype).implode())
     ).height
     if held_overlap:
-        raise ValueError(f"{annotations} overlaps fold-{fold} hold-out on {held_overlap}")
+        raise ValueError(f"{annotations} overlaps fold-0 hold-out on {held_overlap}")
     side_table = pl.read_parquet(
         config.multiplex_dir / SIDE_STRUCTURES / "structures.parquet",
         columns=["structure", "metric_key"],
@@ -226,16 +221,6 @@ def leak_free_rows(
         kept_structs.cast({"structure": roles["structure"].dtype}), on="structure"
     )
     kept_side = side_table.join(kept_structs, on="structure")
-    fold_held_blocks = set(
-        fold_blocks(roles_all.filter(pl.col("role") == HOLD_OUT_ROLE)).to_list()
-    )
-    fold_block_overlap = int(fold_blocks(kept_roles).is_in(fold_held_blocks).sum()) + int(
-        kept_side["metric_key"].str.slice(0, 14).is_in(fold_held_blocks).sum()
-    )
-    if fold_block_overlap:
-        raise ValueError(
-            f"leaked {fold_block_overlap} fold-{fold} hold-out blocks after filtering"
-        )
     remaining_blocks = int(fold_blocks(kept_roles).is_in(suites.banned).sum()) + int(
         kept_side["metric_key"].str.slice(0, 14).is_in(suites.banned).sum()
     )
@@ -434,7 +419,6 @@ def sp_rate(name: str) -> float:
 class MistNpModule(L.LightningModule):
     def __init__(self, cli: MistNpCLI, steps: int, per_pass: int):
         super().__init__()
-        self.automatic_optimization = False
         self.cli = cli
         self.steps = steps
         self.per_pass = per_pass
@@ -461,6 +445,7 @@ class MistNpModule(L.LightningModule):
             for name, param in self.model.named_parameters()
             if param.requires_grad
         }
+        self._compiled = None
         self.suites = None
         self.cached = None
         self.masked = 0
@@ -515,6 +500,9 @@ class MistNpModule(L.LightningModule):
             if name in backup:
                 param.copy_(backup[name])
 
+    def on_fit_start(self) -> None:
+        self._compiled = [torch.compile(self.model)]
+
     def on_train_start(self) -> None:
         self.started = time.perf_counter()
         self.sync_reads()
@@ -526,45 +514,20 @@ class MistNpModule(L.LightningModule):
     def on_train_epoch_start(self) -> None:
         self.trainer.train_dataloader.sampler.set_epoch(self.current_epoch)
 
-    def training_step(self, batch: dict, index: int) -> None:
-        opt = self.optimizers()
-        sched = self.lr_schedulers()
-        opt.zero_grad(set_to_none=True)
-        forms = batch["forms"]
-        intensities = batch["intensities"]
-        adducts = batch["adducts"]
+    def training_step(self, batch: dict, index: int) -> torch.Tensor:
+        outputs = self._compiled[0](
+            batch["forms"],
+            augmented_strong(batch["intensities"]),
+            batch["adducts"],
+        )
         targets = unpacked(batch["targets"])
-        weights = batch["weight"]
-        w_sum = weights.float().sum().clamp_min(1e-8)
-        total_loss = 0.0
-        total_bce = 0.0
-        n = len(forms)
-        for start in range(0, n, MICRO_BATCH):
-            stop = min(start + MICRO_BATCH, n)
-            with torch.autocast(self.device.type, dtype=torch.bfloat16):
-                outputs = self.model(
-                    forms[start:stop],
-                    augment_strong(intensities[start:stop]),
-                    adducts[start:stop],
-                )
-                part_loss, part_bce = weighted_calibrated_loss(
-                    outputs, targets[start:stop], weights[start:stop], w_sum
-                )
-            if not torch.isfinite(part_loss):
-                raise RuntimeError(f"non-finite loss at step {self.global_step}")
-            self.manual_backward(part_loss)
-            total_loss += float(part_loss.detach())
-            total_bce += float(part_bce.detach()) * (stop - start) / n
-        norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), GRADIENT_CLIP)
-        if not torch.isfinite(norm):
-            raise RuntimeError(f"non-finite gradient norm at step {self.global_step}")
-        opt.step()
-        self.apply_l2_sp()
-        sched.step()
-        self.update_ema()
+        loss, bce = weighted_calibrated_loss(outputs, targets, batch["weight"])
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"non-finite loss at step {self.global_step}")
         if index % 50 == 0:
-            self.log("train/loss", total_loss, prog_bar=True)
-            self.log("train/bce", total_bce)
+            self.log("train/loss", loss.detach(), prog_bar=True)
+            self.log("train/bce", bce.detach())
+        return loss
 
     @torch.no_grad()
     def apply_l2_sp(self) -> None:
@@ -740,14 +703,6 @@ class MistNpModule(L.LightningModule):
 
     def on_train_end(self) -> None:
         self.mist_read()
-        backup = self.swap_ema()
-        try:
-            self.trainer.save_checkpoint(
-                self.cli.output / "checkpoints" / "final_ema.ckpt",
-                weights_only=True,
-            )
-        finally:
-            self.restore_raw(backup)
         elapsed = time.perf_counter() - self.started
         steps = self.trainer.global_step
         train_seconds = max(elapsed - self.read_seconds, 1e-3)
@@ -817,18 +772,13 @@ def run(cli: MistNpCLI) -> None:
     configure_process(cli.threads)
     L.seed_everything(cli.seed, workers=True)
     config = load_config(cli.config)
-    joint_cfg = checkpoint_config(cli.joint / "joint.pt")
-    if joint_cfg.validation.fold != cli.fold:
-        raise ValueError(
-            f"{cli.joint} was trained for fold {joint_cfg.validation.fold}, not {cli.fold}"
-        )
-    validate_manifest_fold(cli.annotations, cli.fold)
+    validate_manifest_fold(cli.annotations, 0)
     if manifest_rule_version(cli.annotations) != RULE_VERSIONS["mist-annotations"]:
         raise ValueError("annotation cache rule version mismatch")
     require_inputs(cli.annotations, config.roles_dir, config.multiplex_dir)
     cli.output.mkdir(parents=True, exist_ok=True)
-    suites = FpSuites(config, fold=cli.fold)
-    rows, leak_stats = leak_free_rows(cli.annotations, config, suites, cli.fold)
+    suites = FpSuites(config)
+    rows, leak_stats = leak_free_rows(cli.annotations, config, suites)
     weight_lut = build_weight_lut(rows)
     pass_list = []
     shares = None
@@ -851,7 +801,6 @@ def run(cli: MistNpCLI) -> None:
         done = int(saved["global_step"])
         del saved
     stats = {
-        "fold": cli.fold,
         "leak_check": leak_stats,
         "shares": shares,
         "batches_per_pass": per_pass,

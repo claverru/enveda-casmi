@@ -149,7 +149,7 @@ def _worker(
         else:
             os.environ["CUDA_VISIBLE_DEVICES"] = str(part)
     graph_workers = max(1, graph_workers)
-    graph_pool(graph_workers, "fork")
+    graph_pool(graph_workers)
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/casmi-inductor-cache")
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     torch.set_float32_matmul_precision("high")
@@ -174,7 +174,7 @@ def _worker(
     if parts == 1:
         my_groups = all_groups
     else:
-        my_groups = all_groups.sort(["neutral_mass", "group"]).gather_every(parts, offset=part)
+        my_groups = all_groups.filter(pl.col("group") % parts == part)
     my_slices = list(my_groups.iter_slices(MOLECULE_BATCH)) if my_groups.height else []
     my_indices = my_groups["group"].to_numpy()
 
@@ -214,6 +214,7 @@ def _worker(
                     "novo_smiles": [],
                     "novo_counts": [],
                     "samples": [],
+                    "novo_parsed": {},
                     "bit_embedding": bit_embedding(joint) if part == 0 else None,
                 },
                 part_out,
@@ -286,13 +287,19 @@ def _worker(
                 samples,
                 base_config,
                 random,
-                need_fingerprints=False,
+                packed_descriptors=True,
                 tight_chunks=tight_chunks,
                 workers=graph_workers,
             )
         t_samp = time.perf_counter() - t_samp0
 
         ranked = [rank_by_count(item.candidates, GUESSES) for item in results]
+        novo_parsed = {
+            c.smiles: (c.key, c.bits[0], c.bits[1])
+            for part_c in ranked
+            for c in part_c
+            if c.bits is not None
+        }
         top_form = np.array(
             [formula_hash(item.formulas[0]) if len(item.formulas) else 0 for item in lists],
             dtype=np.int64,
@@ -309,6 +316,7 @@ def _worker(
                 "novo_smiles": [[c.smiles for c in part_c] for part_c in ranked],
                 "novo_counts": [[c.count for c in part_c] for part_c in ranked],
                 "samples": [item.samples for item in results],
+                "novo_parsed": novo_parsed,
                 "bit_embedding": bit_embedding(joint) if part == 0 else None,
             },
             part_out,
@@ -331,7 +339,7 @@ class FastJointCLI(CLISettings):
     works: tuple[Path, ...] = Field(description="Output work directories per unit")
     data_root: Path | None = Field(default=None, description="Directory of test.parquet")
     samples: int = Field(default=64, description="Decoder samples per molecule")
-    tight_chunks: bool = Field(default=True, description="Tight atom padding chunks")
+    tight_chunks: bool = Field(default=False, description="Tight atom padding chunks")
     graph_workers: int = Field(default=2, description="GraphReader fork workers per GPU")
     verify_sha: bool = Field(default=False, description="Verify checkpoint sha256")
     parts: int | None = Field(default=None, description="Override GPU worker count")
@@ -417,6 +425,10 @@ class FastJointCLI(CLISettings):
                 np.save(pack / TOP_FORMULAS, top_out)
                 bit_emb = next(d["bit_embedding"] for d in loaded if d["bit_embedding"] is not None)
                 np.savez(pack / BIT_EMBEDDING, **bit_emb)
+                merged_parsed: dict = {}
+                for d in loaded:
+                    merged_parsed.update(d["novo_parsed"])
+                torch.save(merged_parsed, pack / "novo-parsed.pt")
 
                 pl.DataFrame(
                     {

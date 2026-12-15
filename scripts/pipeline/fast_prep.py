@@ -94,7 +94,6 @@ from enveda_casmi.data.dataset import (
     FORMULAS,
     GRAPH_CODES,
     GRAPH_EXTRAS,
-    KEYS,
     BitGaps,
     CompactGraphs,
     decode_gaps_gpu,
@@ -392,7 +391,7 @@ class FastPrepCLI(CLISettings):
     retrieval_dir: Path = Field(default=Path("data/prepared/retrieval-v1-62af54aa18f0"), description="Retrieval cache")
     pool_keys: Path | None = Field(
         default=None,
-        description="Metric-key codes of the structure pool in pool order (claverru/casmi-pool-keys-v2 keys.parquet); defaults to the pool's when present",
+        description="Metric-key codes of the structure pool in pool order (claverru/casmi-pool-keys-v2 keys.parquet)",
     )
     structures: Path = Field(default=STRUCTURES_DIR, description="Structures bundle directory")
     members: Path = Field(default=MEMBERS, description="Database members parquet")
@@ -406,11 +405,7 @@ class FastPrepCLI(CLISettings):
             raise FileNotFoundError(
                 f"{self.pool_keys} is missing: mount claverru/casmi-pool-keys-v2 and pass --pool-keys"
             )
-        keys_path = (
-            self.pool_keys
-            if self.pool_keys is not None
-            else (self.pool / KEYS if (self.pool / KEYS).is_file() else None)
-        )
+        keys_path = self.pool_keys
         t0 = time.perf_counter()
         torch.set_float32_matmul_precision("high")
         torch.set_num_threads(self.threads)
@@ -835,7 +830,7 @@ class FastPrepCLI(CLISettings):
         canon_cache: dict[str, tuple[str, str] | None] = {}
         ranked_lists = [[[] for _ in range(n_mols)] for _ in range(n_units)]
 
-        def _score_and_collect_winners(rc=react_cache) -> tuple[list[str], set[str]]:
+        def _score_and_collect_initial(rc=react_cache) -> list[str]:
             winning: list[str] = []
             seen_win: set[str] = set()
             for u in range(n_units):
@@ -858,13 +853,39 @@ class FastPrepCLI(CLISettings):
                             seen_smi[psmi] = (bern, pcos)
                     if not seen_smi:
                         continue
-                    ranked = sorted(seen_smi.items(), key=lambda kv: -kv[1][0])[: DERIV_TOP_K + 8]
+                    ranked = sorted(seen_smi.items(), key=lambda kv: -kv[1][0])
                     ranked_lists[u][qi] = ranked
-                    for psmi, _ in ranked:
+                    for psmi, _ in ranked[: DERIV_TOP_K + 8]:
                         if psmi not in seen_win:
                             seen_win.add(psmi)
                             winning.append(psmi)
-            return winning, seen_win
+            return winning
+
+        def _collect_topup_psmis(cc=canon_cache) -> list[str]:
+            more: list[str] = []
+            seen_more: set[str] = set()
+            for u in range(n_units):
+                for qi in range(n_mols):
+                    ranked = ranked_lists[u][qi]
+                    if len(ranked) <= DERIV_TOP_K:
+                        continue
+                    seen_k: set[str] = set()
+                    needed = 0
+                    for psmi, _ in ranked:
+                        if psmi in cc:
+                            c_val = cc[psmi]
+                            if c_val is not None:
+                                seen_k.add(c_val[1])
+                                if len(seen_k) >= DERIV_TOP_K:
+                                    break
+                        else:
+                            if psmi not in seen_more:
+                                seen_more.add(psmi)
+                                more.append(psmi)
+                            needed += 1
+                            if needed >= DERIV_TOP_K - len(seen_k) + 8:
+                                break
+            return more
 
         if unique_react_pairs:
             if self.workers > 1:
@@ -874,20 +895,22 @@ class FastPrepCLI(CLISettings):
                     for res in rpool_mp.map(_react_batch, chunks):
                         for k_pair, plist_out in res:
                             react_cache[k_pair] = plist_out
-                    winning_psmis, _ = _score_and_collect_winners()
-                    if winning_psmis:
-                        c_chunks = [winning_psmis[i : i + 64] for i in range(0, len(winning_psmis), 64)]
+                    batch_psmis = _score_and_collect_initial()
+                    while batch_psmis:
+                        c_chunks = [batch_psmis[i : i + 64] for i in range(0, len(batch_psmis), 64)]
                         for res in rpool_mp.map(_canon_batch, c_chunks):
                             for psmi, c_val in res:
                                 canon_cache[psmi] = c_val
+                        batch_psmis = _collect_topup_psmis()
             else:
                 _init_react_worker()
                 for k_pair, plist_out in _react_batch(unique_react_pairs):
                     react_cache[k_pair] = plist_out
-                winning_psmis, _ = _score_and_collect_winners()
-                if winning_psmis:
-                    for psmi, c_val in _canon_batch(winning_psmis):
+                batch_psmis = _score_and_collect_initial()
+                while batch_psmis:
+                    for psmi, c_val in _canon_batch(batch_psmis):
                         canon_cache[psmi] = c_val
+                    batch_psmis = _collect_topup_psmis()
 
         for u, w in enumerate(self.works):
             smiles_col = [[] for _ in range(n_mols)]
@@ -944,9 +967,14 @@ class FastPrepCLI(CLISettings):
             }
         )
         parsed: dict = {}
-        if all_texts:
+        for w in self.works:
+            np_path = w / PACKS / PACK / "novo-parsed.pt"
+            if np_path.is_file():
+                parsed.update(torch.load(np_path, map_location="cpu", weights_only=False))
+        missing_texts = [t for t in all_texts if t not in parsed]
+        if missing_texts:
             if self.workers > 1:
-                t_chunks = [all_texts[i : i + 64] for i in range(0, len(all_texts), 64)]
+                t_chunks = [missing_texts[i : i + 8] for i in range(0, len(missing_texts), 8)]
                 with multiprocessing.get_context("spawn").Pool(
                     self.workers, initializer=_init_parse_worker, initargs=(local.fingerprint,)
                 ) as ppool:
@@ -955,7 +983,7 @@ class FastPrepCLI(CLISettings):
                             parsed[t] = val
             else:
                 _init_parse_worker(local.fingerprint)
-                for t, val in _parse_text_batch(all_texts):
+                for t, val in _parse_text_batch(missing_texts):
                     parsed[t] = val
         timings["candidates_parse"] = round(time.perf_counter() - t_c0, 2)
 

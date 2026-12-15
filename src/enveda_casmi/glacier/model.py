@@ -481,6 +481,8 @@ def batch_to(batch: dict, device: torch.device) -> dict:
     }
     moved["graphormer_input"] = {
         key: value.to(device, non_blocking=True)
+        if isinstance(value, torch.Tensor)
+        else value
         for key, value in batch["graphormer_input"].items()
     }
     return moved

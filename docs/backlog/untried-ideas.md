@@ -138,6 +138,14 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   30% per-sample bit dropout.
 - **Forward-model refinement.** FRIGID rose 20.15 to 25.27 top-10 on NPLIB1; DiffMS 8.34 to 13.33 top-1 at 10x
   compute. Our fine-tuned GLACIER is the natural selector.
+- **Test-time spectrum-guided 2-round de novo refinement (`E-290`, added 2026-12-09).** Distinct from the Nov 4 blind
+  re-noising audit below: on open queries (`lib_max < .85`), Round 1 draws from current frozen decoders (`GraphDenoiser` +
+  stock/`b3a2` `MS-GPT`) or adapted `E-288`/`E-289`, scores the combined same-formula pool with `CleavageRanker v2` +
+  `GLACIER`, then feeds the top 3-4 MS/MS-confirmed winners' Murcko scaffolds and blended Morgan FPs
+  (`alpha * pred_fp + (1 - alpha) * winner_fp`) into Round-2 scaffold inpainting / `<scaffold>.` SAFE-prefix sampling
+  (+ optional 1-step local edits). Motivated by the 73pp oracle-vs-noisy-FP gap (`ms_gpt_mlm.pt` 123/133 oracle vs 26/133
+  fold-0 FP; `GraphDenoiser` 16-18/19 oracle vs 0/19 on `out86_tz`) and `CleavageRanker v2`'s 23/28 (82%) #1 accuracy on
+  fold-0 Class-3 hits (`E-287`). Untested locally; `$0` training.
 - **Repeated refinement.** Demoted by the audit: for small molecules not found, the best candidate's median Tanimoto
   to the truth is .335 and none reach .7, so there is little close enough to refine; a corrector re-noising variant
   was worse (38.3% against 47.7% found from t=20).
@@ -191,3 +199,17 @@ found at best: the gains there come from training the decoder. Since retrieval, 
   now about .90 and formula gains have not raised found. MS2 isotope pairs are no help.
 - **Higher halogen limits.** `candidate_formulas` caps Br and I at 3 (`HETERO_LIMITS`), excluding 30 natural
   products; raising them to about 6 is a recall gain.
+
+### Upstream fingerprints
+
+- **FP-Max: Joint Encoder + Merged-64 MIST pure-FP fine-tuning with calibrated union head (`E-293`, added 2026-12-09).**
+  Warm-start Encoder + Merged-64 MIST (rule v2) from `joint-definitive-fold0/dataset/joint.pt`, drop `denoiser`/`diffusion`
+  completely (zero decoder gradient), and train both towers together through a `CalibratedUnionHead` (logit-space Platt
+  scale + per-bit residual + context-gated `alpha` over adduct/mass/fragment-coverage/kNN-sim/formula-entropy) on the
+  4-candidate formula mix with `cos + 0.25*soft_tan + 0.5*BCE` + auxiliary branch/formula/retrieval losses, `25%` kNN bank
+  dropout, modality dropout (`15%`/`15%`), and real-spectra-only reweighting (`enveda-180` non-NP `0.25x`, COCONUT `4x`,
+  `N==0` `x2.5`, non-`[M+H]+` `x1.5`, `>450 Da` `x1.5`). Evidence: joint co-training cut Encoder OOD isomer RR by `-4.8 pts`
+  (`.4717 -> .4233`, `outputs/experiments/mist-calibration/clean-fold0*.log`), static Platt (`a=.550, b=-.601, w_mist=.85`)
+  cut BCE `.0354 -> .0264` and lifted isomer RR to `.6646`, and fold-0 bank-masked novel COCONUT sits at `cos .59-.61`
+  (`N==0` `.559-.584`, `out86_tz` `.492`) vs `82.8%`-Enamine non-COCONUT `.77-.79`. Fold-0 pilot (~1.5-2h 3090, `$0`) gated
+  against both raw `0.5/0.5` and a Phase-0 static Platt control plus frozen `E-288`/`E-289` decoder hits before 5-fold scale.

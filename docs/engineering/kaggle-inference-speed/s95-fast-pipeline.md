@@ -40,19 +40,21 @@ Five-unit inference runs sequentially through four cross-unit scripts under `scr
 1. **[`scripts/pipeline/fast_joint.py`](../../../scripts/pipeline/fast_joint.py)** — Persistent multi-unit de novo + merged encode across `parts = device_count()` spawned GPU workers:
    - Loads and compiles `GraphDenoiser` (`compile_denoiser`) once per worker, swapping weights (`_swap_joint_weights`) and `memory_embeddings` across units 0..4 without reloading Graphormer/CUDA or rebuilding `graph_pool("fork")` before CUDA init.
    - Replaces arbitrary `log2(N)` bond-matrix squaring in [`src/enveda_casmi/modeling/graph.py`](../../../src/enveda_casmi/modeling/graph.py) with fixed 4-squaring `cube` (`(1 + adj)^16`, covering diameter up to 128) and merges `joint.formula(..., return_queries=True)` with formula encode.
-   - Uses `tight_chunks` (`max_pad=8`) inside `sample_structures` ([`src/enveda_casmi/inference/generation.py`](../../../src/enveda_casmi/inference/generation.py), [`src/enveda_casmi/modular/structures.py`](../../../src/enveda_casmi/modular/structures.py)).
-   - Preserves original `all_groups` molecule order when `parts == 1` (`probs max_diff = 0.000122`, `spectral_ids = 40/40` on 40 molecules); for `parts > 1`, sorts `all_groups` by `["neutral_mass", "group"]` and stripes `gather_every(parts, offset=part)` to eliminate GPU imbalance, then restores exact order with `np.argsort(all_idx)`.
+   - Pre-parses `novo` SMILES during `GraphReader.describe(..., packed_descriptors=True)` into `packs/joint/novo-parsed.pt`, avoiding duplicate tautomer canonicalization and Morgan hashing in `fast_prep.py` (`candidates_parse`).
+   - Preserves original `all_groups` order with `pl.col("group") % parts == part` (for all `parts`) and `tight_chunks=False` (matching `joint_novo.py` de novo RNG/padding parity; previously `parts > 1` mass-sorted striping + `tight_chunks=True` shifted `probabilities` up to `0.0011` and diverged the `novo` candidate set).
    - Serializes unit checkpoint and bank-memory reads across spawned workers via `fcntl.flock` (`mem-lock-init`, `mem-lock-{u}`), cutting unit-0 cold FUSE read contention on Kaggle from `85.36 s` per worker to `4.63 s / 9.03 s`.
 
 2. **[`scripts/pipeline/fast_prep.py`](../../../scripts/pipeline/fast_prep.py)** — Shared five-unit pool pre-ranking, zero-shot derivatives, candidate parsing, and priors:
    - Computes pool masses, pool/extra retrieval (`BitGaps` `decode_gaps_gpu` GPU decoder: 50× faster than CPU bit unpacking), and `np.searchsorted` COCONUT parent mass filtering once across all 5 units in batched float32 matmuls (`torch.set_float32_matmul_precision("high")`), avoiding redundant 8 GiB `CompactGraphs` copies ([`src/enveda_casmi/inference/retrieval.py`](../../../src/enveda_casmi/inference/retrieval.py)).
    - Streams `MemberNames` sequentially in 64 MiB chunks (`_read_member_names_seq`, sorted/deduplicated via `np.unique`), avoiding 100k+ random mmap seeks over `/kaggle/input`.
    - Unpacks candidate derivative parent fingerprints in GPU chunks (`16_384`), expands RDKit SMARTS reactions + tautomer canonicalization over the unique union across units (`spawn` pool), and parses deduplicated `novo + deriv` SMILES once (`imap_unordered`, chunk 64).
-   - Evaluates depositor, adduct, and `npx_v2`/`e180_only_non_np` priors once on the five-unit unique key union (`union_keys_df`), plus optional `pool_key_priors` when `--pool-keys` or pool `keys.parquet` is present.
+   - Evaluates depositor, adduct, and `npx_v2`/`e180_only_non_np` priors once on the five-unit unique key union (`union_keys_df`), and applies `pool_key_priors` only when `--pool-keys` is explicitly passed.
+   - Uses iterative tautomer canonicalization top-up in `deriv_expand` (instead of cutting before canonicalization) and skips SMILES already cached in `novo-parsed.pt` (`imap_unordered` chunk 8).
 
 3. **[`scripts/pipeline/fast_glacier.py`](../../../scripts/pipeline/fast_glacier.py)** + **[`src/enveda_casmi/crossencoder/wide_match_gpu.py`](../../../src/enveda_casmi/crossencoder/wide_match_gpu.py)** — Streaming union GLACIER + fused GPU wide match:
    - Single-pass SMILES featurization (`featurize_safe` in [`src/enveda_casmi/glacier/features.py`](../../../src/enveda_casmi/glacier/features.py)) overlapped asynchronously (`mp_pool.map_async` returning numpy arrays to avoid PyTorch shared-memory FD exhaustion) over the unique `(smiles, condition_class)` union across all 5 units, ordered by heavy-atom count and bounded by `chunk_max_mb=400`.
-   - Bit-exact `glacier/model.py` optimizations (`0` diff verified vs unmodified `model.py` across 10 batches): `_dedup_rows` deduplicates `(owner, breakpoint_mask)` before `reachability`, `patterns` keeps only canonical lowest-index component representatives, and `breakpoints` evaluates `linsat_sum` only on rows matching each `wanted == k` (`k in 1..3`) slot cardinality.
+   - Deduplicates `GraphAttnBias` and edge/spatial collation across the `3` collision-energy spectra per `(smiles, condition_class)` pair (`conditioned_collate_repeated`, `attn_bias_repeat`), runs at `--batch-pairs 42` (`126` spectra/batch, matching `predict_ranker.py --glacier-batch 128` breakpoint padding), and falls back to per-pair evaluation updating `pair_rows` to `-1` if `featurize_safe` returns `None` or `predict_tensors` raises `ValueError`.
+   - Bit-exact `glacier/model.py` optimizations (`0` diff verified vs unmodified `model.py` and for `3×` `GraphAttnBias` deduplication on CPU): `_dedup_rows` deduplicates `(owner, breakpoint_mask)` before `reachability`, `patterns` keeps only canonical lowest-index component representatives, and `breakpoints` evaluates `linsat_sum` only on rows matching each `wanted == k` (`k in 1..3`) slot cardinality.
    - Streams directly to memmapped 48-peak `predicted-wide-tokens/` (`_strongest_gpu`), never writing the 300-peak `predicted-wide/` store to disk, and computes `wide_0..15` (`wide_match_gpu.py`, `float64` verified `0.0` max abs diff vs CPU `wide_match.py`) on GPU before freeing chunk tensors.
 
 4. **[`scripts/pipeline/fast_score.py`](../../../scripts/pipeline/fast_score.py)** — Multi-GPU spawned scoring, shared molecular network graph, and in-memory RRF merge:
@@ -78,15 +80,26 @@ Five-unit inference runs sequentially through four cross-unit scripts under `scr
      - `fast_glacier.py` P0-2: dispatch via `handed(...)` inside `try ... finally` so worker exceptions cannot deadlock bounded queues.
      - `fast_prep.py` P0-3: switch `deriv_expand` and `candidates` pools to `"spawn"` (never `fork` after CUDA/Rayon/threads); keep `generation.py:graph_pool` default `"spawn"`.
 
+## Parity & root-cause fixes (S98 fast vs original S98)
+
+Kaggle `2 × T4` stage-swap isolation (`diag-s98-parity`, `diag-s98-stress`, `diag-s98-verify-s1`, `diag-s98-verify-s2`) identified why earlier fast S98 runs (`S114`–`S116`) diverged from unmodified `S98`:
+1. **`fast_joint` `parts=2` mass-sorted striping & `tight_chunks=True`**: changed molecule batch grouping (`probabilities` shift up to `0.0011`, flipping rank-ordered candidate sets) and diverged the `novo` diffusion RNG stream. Restoring `group % parts` + `tight_chunks=False` restored exact `SLICE=10` candidate parity across all 5 units (`miss=0, extra=0` over `1,431–1,452` candidates/unit).
+2. **`fast_glacier` precision (`fp32` instead of `bf16`) & `--batch-pairs 21` (`63` spectra vs `128`)**: `breakpoints()` discrete `argmax`/`topk` responds to batch padding length (`linsat_sum` over padded nodes) and `bf16` vs `fp32` numerics (`bp=21` shifted `85.6%` of `wide_tokens` pairs vs `orig`). Switching back to `bf16/bf16/fp32` at `--batch-pairs 42` (`126` spectra/batch) plus `3×` `GraphAttnBias` deduplication cut per-unit median logit drift by ~50×.
+
+Verified 5-unit `SLICE=10` parity (`diag-s98-verify-s1` vs original `S98`) and 50 Fold-0 OOD ground-truth benchmark (`diag-s98-verify-s2`, Unit 0):
+- **`exact` (`bf16/bf16/fp32` GLACIER `bp=42`, `fp32` Ranker)**: `u0..u4` median `|Δlogit| = 0.00038–0.00097` (`t25 = 24.90–25.00`), 5-unit RRF merged Top-1 `10/10` / exact Top-25 `7/10` / mean Top-25 overlap `25.00/25`; 50-OOD `MRR@25 = 0.79400` (`0.79400` unmodified), `fast_glacier = 70.8 s` wall (`48.0 s` GPU) on S1 and `62.2 s` (`40.4 s` GPU) on S2.
+- **`exact_fast` (`bf16/bf16/fp32` GLACIER `bp=42`, `fp16` Ranker)**: `u0..u4` median `|Δlogit| = 0.00156–0.00193`, 5-unit RRF merged Top-1 `10/10` / exact Top-25 `7/10` / overlap `24.90/25`; 50-OOD `MRR@25 = 0.79400`; cuts `fast_score` `score_s` ~1.5–1.9× (`35.41 s -> 22.90 s` on S1, `9.33 s -> 5.00 s` on S2).
+- **`fp16` (`fp16/fp16/fp32` GLACIER `bp=42`, `fp16` Ranker)**: `u0..u4` median `|Δlogit| = 0.0199–0.0230`, overlap `24.60/25`; 50-OOD `MRR@25 = 0.79333` (`-0.00067`); cuts `fast_glacier` GPU time ~2–2.8× (`48.00 s -> 17.05 s` on S1, `40.35 s -> 21.48 s` on S2).
+
 ## Generating the ready-to-submit S95 notebook
 
 ```bash
 uv run --locked python -m scripts.adhoc.build_fast_s95_notebook \
-  --fast-mode fp16 \
+  --fast-mode exact \
   --rrf-k 1.0 \
   --slice-n 20
 ```
 
 - Writes `outputs/experiments/fast-inference/s95-fast-notebook/` (`inference.ipynb` + `kernel-metadata.json`), mounting the exact S95 datasets with the `tar.xz`+`base85` code overlay from `src/enveda_casmi/` and `scripts/pipeline/` in Cell 0.
-- Toggle `FAST_MODE = "fp16"` (~47 min) vs `"fp32"` (~59 min) and `RRF_K = 1.0` (S95) vs `0.0` (S98) at the top of Cell 0.
+- Toggle `FAST_MODE = "exact"` (`bf16` GLACIER + `fp32` Ranker), `"exact_fast"` (`bf16` GLACIER + `fp16` Ranker), or `"fp16"` (`fp16/fp16/fp32` GLACIER + `fp16` Ranker) and `RRF_K = 1.0` (S95) vs `0.0` (S98) at the top of Cell 0.
 - Artifact outputs are stored locally under `outputs/experiments/fast-inference/` (`kaggle-bench/out-v2/`, `kaggle-bench/out-exact-v2/`, `kaggle-v2-vs-exact-parity.json`, `glacier-fp16-modes-local.json`, `milestone-*.json`).

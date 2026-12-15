@@ -53,7 +53,7 @@ from enveda_casmi.glacier.features import featurize_safe
 from enveda_casmi.glacier.model import batch_to, handed, heavy_atoms, replicas
 from enveda_casmi.glacier.training import (
     ConditionedGlacier,
-    conditioned_collate,
+    conditioned_collate_repeated,
 )
 
 PACK = "joint"
@@ -137,7 +137,7 @@ class FastGlacierCLI(CLISettings):
 
     works: tuple[Path, ...] = Field(description="Work directories per unit")
     glaciers: tuple[Path, ...] = Field(description="GLACIER checkpoints per unit")
-    batch_pairs: int = Field(default=21, description="Structure-condition pairs per batch")
+    batch_pairs: int = Field(default=42, description="Structure-condition pairs per batch")
     workers: int = Field(default=4, description="CPU featurization worker processes")
     threads: int = Field(default=4, description="Torch threads")
     amp_dtype: str = Field(default="bf16", description="Intensities autocast: bf16, fp16, fp32")
@@ -342,6 +342,9 @@ class FastGlacierCLI(CLISettings):
                         "slot_feats": slot_feats,
                         "slot_feats_flat": slot_feats_flat,
                         "smiles_to_pairs": smiles_to_pairs,
+                        "p_sids": p_sids,
+                        "p_clss": p_clss,
+                        "failed_prs": [],
                     }
                 )
 
@@ -415,13 +418,15 @@ class FastGlacierCLI(CLISettings):
                     s2p = meta["smiles_to_pairs"]
                     valid_items: list[tuple[int, int, str, int]] = []
                     for smi in chunk_texts:
-                        if smi not in feat_map:
-                            continue
                         pairs_list = s2p.get(smi)
-                        if pairs_list:
-                            sz = atom_map[smi]
-                            for pr, cl in pairs_list:
-                                valid_items.append((sz, pr, smi, cl))
+                        if not pairs_list:
+                            continue
+                        if smi not in feat_map:
+                            meta["failed_prs"].extend(pr for pr, _ in pairs_list)
+                            continue
+                        sz = atom_map[smi]
+                        for pr, cl in pairs_list:
+                            valid_items.append((sz, pr, smi, cl))
                     if not valid_items:
                         continue
                     valid_items.sort(key=lambda x: (x[0], x[2], x[3], x[1]))
@@ -448,7 +453,7 @@ class FastGlacierCLI(CLISettings):
                     slot_feats_flat = meta["slot_feats_flat"]
 
                     def collate_group(grp: list[tuple[int, int, str, int]], fm=feat_map):
-                        items_g = [fm[x[2]] for x in grp for _ in WIDE_ENERGIES]
+                        unique_items = [fm[x[2]] for x in grp]
                         energies_g = [e for _ in grp for e in WIDE_ENERGIES]
                         adducts_g = [
                             adduct_names[x[3] // len(inst_names)]
@@ -461,7 +466,13 @@ class FastGlacierCLI(CLISettings):
                             for _ in WIDE_ENERGIES
                         ]
                         pr_arr = np.array([x[1] for x in grp], dtype=np.int64)
-                        return pr_arr, conditioned_collate(items_g, energies_g, adducts_g, insts_g)
+                        return pr_arr, conditioned_collate_repeated(
+                            unique_items,
+                            energies_g,
+                            adducts_g,
+                            insts_g,
+                            len(WIDE_ENERGIES),
+                        ), grp
 
                     def gpu_worker(
                         rep: ConditionedGlacier,
@@ -475,23 +486,46 @@ class FastGlacierCLI(CLISettings):
                         mzm=mz_mm,
                         hm=h_mm,
                         sff=slot_feats_flat,
+                        failed_prs=meta["failed_prs"],
+                        cg=collate_group,
                     ):
                         if target_dev.type == "cuda":
                             torch.cuda.set_device(target_dev)
                         qm_d, qh_d, ql_d = q_devs[target_dev]
                         tcols_d = token_cols_devs[target_dev]
                         while (item := inbox.get()) is not None:
-                            pr_arr, cpu_batch = item
-                            mzs_t, h_t = rep.predict_tensors(
-                                batch_to(cpu_batch, target_dev),
-                                amp_dtype=cast_dtype,
-                                slot_amp_dtype=slot_dtype,
-                                emb_amp_dtype=emb_dtype,
-                            )
-                            top_mz, top_h = _strongest_gpu(mzs_t, h_t, WIDE_EACH)
+                            pr_arr, cpu_batch, grp = item
                             n_p = len(pr_arr)
-                            mz_300 = top_mz.reshape(n_p, WIDE_PEAKS).float()
-                            h_300_f16 = top_h.reshape(n_p, WIDE_PEAKS).to(torch.float16)
+                            bad_rows: set[int] = set()
+                            try:
+                                mzs_t, h_t = rep.predict_tensors(
+                                    batch_to(cpu_batch, target_dev),
+                                    amp_dtype=cast_dtype,
+                                    slot_amp_dtype=slot_dtype,
+                                    emb_amp_dtype=emb_dtype,
+                                )
+                                top_mz, top_h = _strongest_gpu(mzs_t, h_t, WIDE_EACH)
+                                mz_300 = top_mz.reshape(n_p, WIDE_PEAKS).float()
+                                h_300_f16 = top_h.reshape(n_p, WIDE_PEAKS).to(torch.float16)
+                            except ValueError:
+                                mz_300 = torch.zeros((n_p, WIDE_PEAKS), dtype=torch.float32, device=target_dev)
+                                h_300_f16 = torch.zeros((n_p, WIDE_PEAKS), dtype=torch.float16, device=target_dev)
+                                for b_j, entry in enumerate(grp):
+                                    _, s_batch, _ = cg([entry])
+                                    try:
+                                        sm, sh = rep.predict_tensors(
+                                            batch_to(s_batch, target_dev),
+                                            amp_dtype=cast_dtype,
+                                            slot_amp_dtype=slot_dtype,
+                                            emb_amp_dtype=emb_dtype,
+                                        )
+                                        tmz, th = _strongest_gpu(sm, sh, WIDE_EACH)
+                                        mz_300[b_j] = tmz.reshape(WIDE_PEAKS).float()
+                                        h_300_f16[b_j] = th.reshape(WIDE_PEAKS).to(torch.float16)
+                                    except ValueError:
+                                        bad_rows.add(b_j)
+                                        with wl:
+                                            failed_prs.append(entry[1])
 
                             mz_tok = mz_300[:, tcols_d].cpu().numpy()
                             h_tok = h_300_f16[:, tcols_d].cpu().numpy()
@@ -500,6 +534,8 @@ class FastGlacierCLI(CLISettings):
                             q_idxs = []
                             f_idxs = []
                             for b_i, pr in enumerate(pr_arr.tolist()):
+                                if b_i in bad_rows:
+                                    continue
                                 lo = pb[pr]
                                 hi = pb[pr + 1]
                                 if hi > lo:
@@ -575,6 +611,11 @@ class FastGlacierCLI(CLISettings):
                 meta["mz_mm"].flush()
                 meta["h_mm"].flush()
                 del meta["mz_mm"], meta["h_mm"]
+                if meta["failed_prs"]:
+                    pr_tbl = np.load(meta["staged"] / PAIR_ROWS)
+                    failed = np.asarray(meta["failed_prs"], dtype=np.int64)
+                    pr_tbl[meta["p_sids"][failed], meta["p_clss"][failed]] = -1
+                    np.save(meta["staged"] / PAIR_ROWS, pr_tbl)
                 meta["staged"].rename(meta["wt_dir"])
 
                 cands_df = meta["cands_df"]

@@ -37,7 +37,8 @@ class GraphAttnBias(nn.Module):
     def forward(self, data: dict) -> torch.Tensor:
         attn_bias, spatial_pos, x = data["attn_bias"], data["spatial_pos"], data["x"]
         edge_input = data["edge_input"]
-        n_graph, n_node = x.shape[:2]
+        repeat = int(data.get("attn_bias_repeat", 1))
+        n_graph, n_node = attn_bias.shape[0], x.shape[1]
         bias = attn_bias.clone().unsqueeze(1).repeat(1, self.num_heads, 1, 1)
         spatial = self.spatial_pos_encoder(spatial_pos).permute(0, 3, 1, 2)
         bias[:, :, 1:, 1:] = bias[:, :, 1:, 1:] + spatial
@@ -65,7 +66,8 @@ class GraphAttnBias(nn.Module):
             0, 3, 1, 2
         )
         bias[:, :, 1:, 1:] = bias[:, :, 1:, 1:] + edge_input
-        return bias + attn_bias.unsqueeze(1)
+        out = bias + attn_bias.unsqueeze(1)
+        return out.repeat_interleave(repeat, dim=0) if repeat > 1 else out
 
 
 class MultiheadAttention(nn.Module):

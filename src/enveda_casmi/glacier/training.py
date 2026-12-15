@@ -205,6 +205,44 @@ def load_finetuned(
     return model.to(device).eval().requires_grad_(False)
 
 
+def conditioned_collate_repeated(
+    unique_items: list[dict],
+    energies: list[float],
+    adducts: list[str],
+    instruments: list[str],
+    repeat: int,
+) -> dict:
+    batch = collate(unique_items, [0.0] * len(unique_items), "Orbitrap")
+    graph = batch["graphormer_input"]
+    graph["x"] = graph["x"].repeat_interleave(repeat, dim=0)
+    graph["degree"] = graph["degree"].repeat_interleave(repeat, dim=0)
+    graph["attn_bias_repeat"] = repeat
+    batch["num_atoms"] = batch["num_atoms"].repeat_interleave(repeat, dim=0)
+    batch["masses"] = batch["masses"].repeat_interleave(repeat, dim=0)
+    batch["root_form_vecs"] = batch["root_form_vecs"].repeat_interleave(repeat, dim=0)
+    batch["atom_form_vecs"] = torch.cat(
+        [item["atom_form_vecs"] for item in unique_items for _ in range(repeat)]
+    )
+    batch["adj_matrices"] = batch["adj_matrices"].repeat_interleave(repeat, dim=0)
+    batch["atom_hs"] = batch["atom_hs"].repeat_interleave(repeat, dim=0)
+    batch["total_hs"] = batch["total_hs"].repeat_interleave(repeat, dim=0)
+    batch["collision_engs"] = torch.tensor(energies, dtype=torch.float32)
+    batch["adducts"] = torch.tensor(
+        [ADDUCT_POSITIONS[name] for name in adducts], dtype=torch.long
+    )
+    batch["instruments"] = torch.tensor(
+        [INSTRUMENT_IDS[name] for name in instruments], dtype=torch.long
+    )
+    batch["adduct_mass_shifts"] = torch.tensor(
+        [
+            [ADDUCT_MASSES[name], ELECTRON_MASS * (1 if name.endswith("-") else -1)]
+            for name in adducts
+        ],
+        dtype=torch.float32,
+    )
+    return batch
+
+
 def rows_collate(
     energies: list[float],
     adducts: list[str],

@@ -19,7 +19,7 @@ def draw_structures(
     samples: int,
     config: ExperimentConfig,
     random: np.random.Generator,
-    need_fingerprints: bool = True,
+    packed_descriptors: bool = False,
     tight_chunks: bool = False,
     workers: int | None = None,
 ) -> GraphReader:
@@ -32,7 +32,7 @@ def draw_structures(
     reader = GraphReader(
         collectors,
         config.fingerprint,
-        need_fingerprints=need_fingerprints,
+        packed_descriptors=packed_descriptors,
         workers=workers,
     )
     if drawn:
@@ -58,7 +58,7 @@ def sample_structures(
     samples: int,
     config: ExperimentConfig,
     random: np.random.Generator,
-    need_fingerprints: bool = True,
+    packed_descriptors: bool = False,
     tight_chunks: bool = False,
     workers: int | None = None,
 ) -> list[Generation]:
@@ -69,7 +69,7 @@ def sample_structures(
         samples,
         config,
         random,
-        need_fingerprints=need_fingerprints,
+        packed_descriptors=packed_descriptors,
         tight_chunks=tight_chunks,
         workers=workers,
     ).results()

@@ -173,6 +173,7 @@ def _fused_edge_attn_kernel(
     mask_ptr,
     out_e_ptr,
     out_n_ptr,
+    lse_ptr,
     batch_size,
     size,
     dim: tl.constexpr,
@@ -226,9 +227,194 @@ def _fused_edge_attn_kernel(
         acc = acc * alpha + p * v
         m_max = new_max
     out_n = acc / l_sum
+    lse = m_max + tl.log(l_sum)
     tl.store(
         out_n_ptr + (b * size + i) * dim + d,
         out_n.to(out_n_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
+    tl.store(
+        lse_ptr + (b * size + i) * dim + d,
+        lse,
+        mask=d_mask,
+    )
+
+
+@triton.jit
+def _fused_edge_attn_bwd_dqma_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    m_ptr,
+    a_ptr,
+    scale_ptr,
+    mask_ptr,
+    out_n_ptr,
+    lse_ptr,
+    d_out_e_ptr,
+    d_out_n_ptr,
+    d_q_ptr,
+    d_m_ptr,
+    d_a_ptr,
+    d_scale_part_ptr,
+    d_shift_part_ptr,
+    size,
+    dim: tl.constexpr,
+    inv_sqrt_hd: tl.constexpr,
+    masked_val: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    pid_bi = tl.program_id(0).to(tl.int64)
+    pid_d = tl.program_id(1)
+    b = pid_bi // size
+    i = pid_bi % size
+    d = pid_d * block_d + tl.arange(0, block_d)
+    d_mask = d < dim
+    mi = tl.load(mask_ptr + b * size + i).to(tl.int1)
+    q_raw = tl.load(q_ptr + (b * size + i) * dim + d, mask=d_mask, other=0.0).to(
+        tl.float32
+    )
+    q_s = q_raw * inv_sqrt_hd
+    sc = tl.load(scale_ptr + b * dim + d, mask=d_mask, other=0.0).to(tl.float32) + 1.0
+    out_n = tl.load(out_n_ptr + (b * size + i) * dim + d, mask=d_mask, other=0.0).to(
+        tl.float32
+    )
+    d_out_n = tl.load(
+        d_out_n_ptr + (b * size + i) * dim + d, mask=d_mask, other=0.0
+    ).to(tl.float32)
+    lse = tl.load(lse_ptr + (b * size + i) * dim + d, mask=d_mask, other=0.0)
+    dot_i = d_out_n * out_n
+    d_q_acc = tl.zeros([block_d], dtype=tl.float32)
+    d_sc_acc = tl.zeros([block_d], dtype=tl.float32)
+    d_sh_acc = tl.zeros([block_d], dtype=tl.float32)
+    base_bi = (b * size + i) * size * dim
+    base_b = b * size * dim
+    for j in range(size):
+        mj = tl.load(mask_ptr + b * size + j).to(tl.int1)
+        pair = mi & mj
+        k = tl.load(k_ptr + base_b + j * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptr + base_b + j * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptr + base_bi + j * dim + d, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        a = tl.load(a_ptr + base_bi + j * dim + d, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        d_oe = tl.load(d_out_e_ptr + base_bi + j * dim + d, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        m_eff = tl.where(pair, m, 0.0)
+        a_eff = tl.where(pair, a, 0.0)
+        qk = q_s * k
+        s = qk * (m_eff + 1.0) + a_eff
+        s_m = tl.where(mj, s, masked_val)
+        p = tl.exp(s_m - lse)
+        d_s_attn = tl.where(mj, p * (d_out_n * v - dot_i), 0.0)
+        d_s = d_s_attn + sc * d_oe
+        d_sc_acc += d_oe * s
+        d_sh_acc += d_oe
+        d_q_acc += d_s * k * (m_eff + 1.0)
+        d_m_val = tl.where(pair, d_s * qk, 0.0)
+        d_a_val = tl.where(pair, d_s, 0.0)
+        tl.store(
+            d_m_ptr + base_bi + j * dim + d,
+            d_m_val.to(d_m_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
+        tl.store(
+            d_a_ptr + base_bi + j * dim + d,
+            d_a_val.to(d_a_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
+    d_q_val = d_q_acc * inv_sqrt_hd
+    tl.store(
+        d_q_ptr + (b * size + i) * dim + d,
+        d_q_val.to(d_q_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
+    tl.store(
+        d_scale_part_ptr + (b * size + i) * dim + d,
+        d_sc_acc,
+        mask=d_mask,
+    )
+    tl.store(
+        d_shift_part_ptr + (b * size + i) * dim + d,
+        d_sh_acc,
+        mask=d_mask,
+    )
+
+
+@triton.jit
+def _fused_edge_attn_bwd_dkv_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    m_ptr,
+    a_ptr,
+    scale_ptr,
+    mask_ptr,
+    out_n_ptr,
+    lse_ptr,
+    d_out_e_ptr,
+    d_out_n_ptr,
+    d_k_ptr,
+    d_v_ptr,
+    size,
+    dim: tl.constexpr,
+    inv_sqrt_hd: tl.constexpr,
+    masked_val: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    pid_bj = tl.program_id(0).to(tl.int64)
+    pid_d = tl.program_id(1)
+    b = pid_bj // size
+    j = pid_bj % size
+    d = pid_d * block_d + tl.arange(0, block_d)
+    d_mask = d < dim
+    mj = tl.load(mask_ptr + b * size + j).to(tl.int1)
+    k = tl.load(k_ptr + (b * size + j) * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+    v = tl.load(v_ptr + (b * size + j) * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+    sc = tl.load(scale_ptr + b * dim + d, mask=d_mask, other=0.0).to(tl.float32) + 1.0
+    d_k_acc = tl.zeros([block_d], dtype=tl.float32)
+    d_v_acc = tl.zeros([block_d], dtype=tl.float32)
+    base_b = b * size * dim
+    base_be = b * size * size * dim
+    for i in range(size):
+        mi = tl.load(mask_ptr + b * size + i).to(tl.int1)
+        pair = mi & mj
+        q_s = (
+            tl.load(q_ptr + base_b + i * dim + d, mask=d_mask, other=0.0).to(tl.float32)
+            * inv_sqrt_hd
+        )
+        out_n = tl.load(out_n_ptr + base_b + i * dim + d, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        d_out_n = tl.load(
+            d_out_n_ptr + base_b + i * dim + d, mask=d_mask, other=0.0
+        ).to(tl.float32)
+        lse = tl.load(lse_ptr + base_b + i * dim + d, mask=d_mask, other=0.0)
+        off_ij = base_be + (i * size + j) * dim + d
+        m = tl.load(m_ptr + off_ij, mask=d_mask, other=0.0).to(tl.float32)
+        a = tl.load(a_ptr + off_ij, mask=d_mask, other=0.0).to(tl.float32)
+        d_oe = tl.load(d_out_e_ptr + off_ij, mask=d_mask, other=0.0).to(tl.float32)
+        m_eff = tl.where(pair, m, 0.0)
+        a_eff = tl.where(pair, a, 0.0)
+        s = (q_s * k) * (m_eff + 1.0) + a_eff
+        s_m = tl.where(mj, s, masked_val)
+        p = tl.exp(s_m - lse)
+        dot_i = d_out_n * out_n
+        d_s_attn = tl.where(mj, p * (d_out_n * v - dot_i), 0.0)
+        d_s = d_s_attn + sc * d_oe
+        d_k_acc += d_s * q_s * (m_eff + 1.0)
+        d_v_acc += p * d_out_n
+    tl.store(
+        d_k_ptr + (b * size + j) * dim + d,
+        d_k_acc.to(d_k_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
+    tl.store(
+        d_v_ptr + (b * size + j) * dim + d,
+        d_v_acc.to(d_v_ptr.dtype.element_ty),
         mask=d_mask,
     )
 
@@ -244,10 +430,11 @@ def fused_edge_attn(
     shift: torch.Tensor,
     mask: torch.Tensor,
     head_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, size, dim = q.shape
     out_e = torch.empty((batch_size, size, size, dim), device=q.device, dtype=q.dtype)
     out_n = torch.empty((batch_size, size, dim), device=q.device, dtype=q.dtype)
+    lse = torch.empty((batch_size, size, dim), device=q.device, dtype=torch.float32)
     block_d = 128
     grid = (batch_size * size, triton.cdiv(dim, block_d))
     _fused_edge_attn_kernel[grid](
@@ -261,6 +448,7 @@ def fused_edge_attn(
         mask.contiguous(),
         out_e,
         out_n,
+        lse,
         batch_size,
         size,
         dim,
@@ -269,7 +457,7 @@ def fused_edge_attn(
         block_d=block_d,
         num_warps=4,
     )
-    return out_e, out_n
+    return out_e, out_n, lse
 
 
 @fused_edge_attn.register_fake
@@ -278,7 +466,144 @@ def _(q, k, v, m, a, scale, shift, mask, head_dim):
     return (
         torch.empty((batch_size, size, size, dim), device=q.device, dtype=q.dtype),
         torch.empty((batch_size, size, dim), device=q.device, dtype=q.dtype),
+        torch.empty((batch_size, size, dim), device=q.device, dtype=torch.float32),
     )
+
+
+@torch.library.custom_op("enveda::fused_edge_attn_bwd", mutates_args=())
+def fused_edge_attn_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    m: torch.Tensor,
+    a: torch.Tensor,
+    scale: torch.Tensor,
+    mask: torch.Tensor,
+    out_n: torch.Tensor,
+    lse: torch.Tensor,
+    d_out_e: torch.Tensor,
+    d_out_n: torch.Tensor,
+    head_dim: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    batch_size, size, dim = q.shape
+    qc = q.contiguous()
+    kc = k.contiguous()
+    vc = v.contiguous()
+    mc = m.contiguous()
+    ac = a.contiguous()
+    scc = scale.contiguous()
+    maskc = mask.contiguous()
+    out_nc = out_n.contiguous()
+    lsec = lse.contiguous()
+    d_oec = d_out_e.contiguous()
+    d_onc = d_out_n.contiguous()
+    d_q = torch.empty_like(qc)
+    d_k = torch.empty_like(kc)
+    d_v = torch.empty_like(vc)
+    d_m = torch.empty_like(mc)
+    d_a = torch.empty_like(ac)
+    d_scale_part = torch.empty(
+        (batch_size, size, dim), device=q.device, dtype=torch.float32
+    )
+    d_shift_part = torch.empty(
+        (batch_size, size, dim), device=q.device, dtype=torch.float32
+    )
+    block_d = 128
+    grid = (batch_size * size, triton.cdiv(dim, block_d))
+    inv_sqrt_hd = 1.0 / math.sqrt(head_dim)
+    _fused_edge_attn_bwd_dqma_kernel[grid](
+        qc,
+        kc,
+        vc,
+        mc,
+        ac,
+        scc,
+        maskc,
+        out_nc,
+        lsec,
+        d_oec,
+        d_onc,
+        d_q,
+        d_m,
+        d_a,
+        d_scale_part,
+        d_shift_part,
+        size,
+        dim,
+        inv_sqrt_hd,
+        float(MASKED_SCORE),
+        block_d=block_d,
+        num_warps=4,
+    )
+    _fused_edge_attn_bwd_dkv_kernel[grid](
+        qc,
+        kc,
+        vc,
+        mc,
+        ac,
+        scc,
+        maskc,
+        out_nc,
+        lsec,
+        d_oec,
+        d_onc,
+        d_k,
+        d_v,
+        size,
+        dim,
+        inv_sqrt_hd,
+        float(MASKED_SCORE),
+        block_d=block_d,
+        num_warps=4,
+    )
+    d_scale = d_scale_part.sum(dim=1).to(scale.dtype)
+    d_shift = d_shift_part.sum(dim=1).to(scale.dtype)
+    return d_q, d_k, d_v, d_m, d_a, d_scale, d_shift
+
+
+@fused_edge_attn_bwd.register_fake
+def _(q, k, v, m, a, scale, mask, out_n, lse, d_out_e, d_out_n, head_dim):
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(m),
+        torch.empty_like(a),
+        torch.empty_like(scale),
+        torch.empty_like(scale),
+    )
+
+
+def _fused_edge_attn_setup(ctx, inputs, output):
+    q, k, v, m, a, scale, _, mask, head_dim = inputs
+    _, out_n, lse = output
+    ctx.save_for_backward(q, k, v, m, a, scale, mask, out_n, lse)
+    ctx.head_dim = head_dim
+
+
+def _fused_edge_attn_backward(ctx, d_out_e, d_out_n, _d_lse):
+    q, k, v, m, a, scale, mask, out_n, lse = ctx.saved_tensors
+    if d_out_e is None:
+        d_out_e = torch.zeros_like(m)
+    if d_out_n is None:
+        d_out_n = torch.zeros_like(out_n)
+    d_q, d_k, d_v, d_m, d_a, d_scale, d_shift = fused_edge_attn_bwd(
+        q, k, v, m, a, scale, mask, out_n, lse, d_out_e, d_out_n, ctx.head_dim
+    )
+    return d_q, d_k, d_v, d_m, d_a, d_scale, d_shift, None, None
+
+
+fused_edge_attn.register_autograd(
+    _fused_edge_attn_backward, setup_context=_fused_edge_attn_setup
+)
 
 
 def summarise(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -377,12 +702,11 @@ class GraphLayer(nn.Module):
         k_proj = self.key(key_in) * node_mask
         v_proj = self.value(value_in) * node_mask
         if (
-            not torch.is_grad_enabled()
-            and q_proj.is_cuda
+            q_proj.is_cuda
             and q_proj.dtype in (torch.float16, torch.bfloat16)
         ):
             dtype = q_proj.dtype
-            new_edges, attended = fused_edge_attn(
+            new_edges, attended, _ = fused_edge_attn(
                 q_proj,
                 k_proj.to(dtype),
                 v_proj.to(dtype),

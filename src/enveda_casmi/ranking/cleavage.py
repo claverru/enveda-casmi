@@ -1,9 +1,15 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from rdkit import Chem, RDLogger
 
-from enveda_casmi.chemistry import ADDUCTS, OTHER_ADDUCT, graph_hydrogens, graph_of
+from enveda_casmi.chemistry import (
+    ADDUCTS,
+    ELEMENTS,
+    OTHER_ADDUCT,
+    graph_hydrogens,
+    graph_of,
+)
 from enveda_casmi.config import GraphConfig
 from enveda_casmi.formulas import EXACT_MASSES
 
@@ -26,8 +32,11 @@ HYDROGEN_SHIFTS = np.arange(-2, 3)
 BRIDGE, RING_PAIR, BRIDGE_PAIR = 0, 1, 2
 CUT_KINDS = 3
 UNEXPLAINED_ORDER = 3
+POINTWISE_PHYSICS = 12
 PHYSICS = 14
 GRAPH_SCALARS = 9
+TOP_K = 3
+CARBON_INDEX = ELEMENTS.index("C")
 PPM_CLIP = 5.0
 MASS_SCALE = 500.0
 LABEL_SALT = np.uint64(0x9E3779B97F4A7C15)
@@ -69,6 +78,9 @@ class Cleavage:
     ions: np.ndarray
     ion_fragments: np.ndarray
     ion_shifts: np.ndarray
+    bcost: np.ndarray | None = None
+    frag_ends_128: np.ndarray | None = None
+    frag_scalars_128: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -240,7 +252,7 @@ def cleave(graph: Graph) -> Cleavage:
     masses = members.astype(np.float64) @ atom_masses
     neutral = (masses[:, None] + HYDROGEN_SHIFTS * HYDROGEN).ravel()
     ion_order = np.argsort(neutral, kind="stable")
-    return Cleavage(
+    found = Cleavage(
         graph=graph,
         ring=~bridge,
         members=members,
@@ -250,6 +262,17 @@ def cleave(graph: Graph) -> Cleavage:
         ions=neutral[ion_order],
         ion_fragments=(ion_order // len(HYDROGEN_SHIFTS)).astype(np.int32),
         ion_shifts=HYDROGEN_SHIFTS[ion_order % len(HYDROGEN_SHIFTS)].astype(np.int8),
+    )
+    chosen = np.arange(min(len(masses), FRAGMENTS))
+    return replace(
+        found,
+        bcost=bond_lability_costs(found),
+        frag_ends_128=cut_endpoints(found, chosen)
+        if len(chosen)
+        else np.empty((0, 2, 2), np.int64),
+        frag_scalars_128=fragment_scalars(found, chosen)
+        if len(chosen)
+        else np.empty((0, GRAPH_SCALARS), np.float32),
     )
 
 
@@ -338,6 +361,8 @@ def match(cleavage: Cleavage, peaks: Peaks) -> Match:
 
 
 def fragment_scalars(cleavage: Cleavage, fragments: np.ndarray) -> np.ndarray:
+    if len(cleavage.masses) == 0 or len(fragments) == 0:
+        return np.zeros((len(fragments), GRAPH_SCALARS), np.float32)
     valid = fragments >= 0
     picked = np.where(valid, fragments, 0)
     kinds = cleavage.kinds[picked]
@@ -357,6 +382,8 @@ def fragment_scalars(cleavage: Cleavage, fragments: np.ndarray) -> np.ndarray:
 
 
 def cut_endpoints(cleavage: Cleavage, fragments: np.ndarray) -> np.ndarray:
+    if len(cleavage.masses) == 0 or len(fragments) == 0:
+        return np.full((len(fragments), 2, 2), NO_CUT, np.int64)
     valid = fragments >= 0
     cuts = cleavage.cuts[np.where(valid, fragments, 0)].astype(np.int64)
     cut_valid = (cuts >= 0) & valid[:, None]
@@ -367,26 +394,171 @@ def cut_endpoints(cleavage: Cleavage, fragments: np.ndarray) -> np.ndarray:
     return np.where(cut_valid[..., None], ends, NO_CUT)
 
 
+def pointwise_physics(cleavage: Cleavage, found: Match) -> np.ndarray:
+    peaks = len(found.explained)
+    rows = np.zeros((peaks, POINTWISE_PHYSICS), np.float32)
+    scalars = fragment_scalars(cleavage, found.fragments)
+    rows[:, 0] = found.explained
+    rows[:, 1:4] = scalars[:, :3]
+    rows[:, 4] = found.hydrogen_shifts / 2.0
+    rows[:, 5] = np.where(
+        found.explained, np.clip(found.ppm / PPM, -PPM_CLIP, PPM_CLIP), PPM_CLIP
+    )
+    rows[:, 6] = np.log1p(found.multiplicity)
+    rows[:, 7] = scalars[:, 3]
+    rows[:, 8:10] = scalars[:, 4:6]
+    rows[:, 10:12] = scalars[:, 6:8]
+    return rows
+
+
+@dataclass(frozen=True)
+class MatchTopK:
+    explained: np.ndarray
+    fragments: np.ndarray
+    hydrogen_shifts: np.ndarray
+    ppm: np.ndarray
+    multiplicity: np.ndarray
+
+
+def bond_lability_costs(cleavage: Cleavage) -> np.ndarray:
+    bonds = cleavage.graph.bonds
+    if not len(bonds):
+        return np.zeros(len(cleavage.cuts), np.int16)
+    atoms = cleavage.graph.atoms
+    both_c = (atoms[bonds[:, 0]] == CARBON_INDEX) & (
+        atoms[bonds[:, 1]] == CARBON_INDEX
+    )
+    per_bond = 2 * (bonds[:, 2] != 1).astype(np.int16) + both_c.astype(np.int16)
+    cuts = cleavage.cuts.astype(np.int64)
+    valid = cuts >= 0
+    safe = np.where(valid, cuts, 0)
+    return np.where(valid, per_bond[safe], 0).sum(axis=1).astype(np.int16)
+
+
+def match_topk_and_hits(
+    cleavage: Cleavage, peaks: Peaks, k: int = TOP_K
+) -> tuple[MatchTopK, np.ndarray, np.ndarray]:
+    count = len(peaks.mzs)
+    n_frags = len(cleavage.masses)
+    observed = np.zeros(n_frags, np.float32)
+    hits = np.zeros(n_frags, bool)
+    known = ~np.isnan(peaks.shifts)
+    targets = np.where(known, peaks.mzs[:, None] - np.nan_to_num(peaks.shifts), -1e9)
+    width = tolerance(peaks.mzs)[:, None]
+    low = np.searchsorted(cleavage.ions, targets - width, "left")
+    high = np.searchsorted(cleavage.ions, targets + width, "right")
+    sizes = (high - low).ravel()
+    explained = np.zeros((count, k), bool)
+    fragments = np.full((count, k), -1, np.int64)
+    hydrogen_shifts = np.zeros((count, k), np.int8)
+    ppm = np.zeros((count, k), np.float32)
+    multiplicity = np.zeros(count, np.int32)
+    total = int(sizes.sum())
+    if total:
+        cells = np.repeat(np.arange(sizes.size), sizes)
+        starts = np.repeat(low.ravel(), sizes)
+        offsets = np.arange(total) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+        positions = starts + offsets
+        rows = cells // 2
+        frags = cleavage.ion_fragments[positions]
+        hits[frags] = True
+        np.maximum.at(observed, frags, peaks.scores[rows])
+        shift = np.nan_to_num(peaks.shifts).ravel()[cells]
+        theory = cleavage.ions[positions] + shift
+        error = (peaks.mzs[rows] - theory) / theory * 1e6
+        hydro = cleavage.ion_shifts[positions]
+        dedup_order = np.lexsort((np.abs(error), np.abs(hydro), frags, rows))
+        d_rows = rows[dedup_order]
+        d_frags = frags[dedup_order]
+        keep_u = np.r_[True, (d_rows[1:] != d_rows[:-1]) | (d_frags[1:] != d_frags[:-1])]
+        u_idx = dedup_order[keep_u]
+        u_rows = rows[u_idx]
+        u_frags = frags[u_idx]
+        u_hydro = hydro[u_idx]
+        u_error = error[u_idx]
+        multiplicity = np.bincount(u_rows, minlength=count).astype(np.int32)
+        u_kinds = cleavage.kinds[u_frags]
+        bcost = (
+            cleavage.bcost
+            if cleavage.bcost is not None
+            else bond_lability_costs(cleavage)
+        )
+        u_bcost = bcost[u_frags]
+        rank_order = np.lexsort(
+            (np.abs(u_error), u_kinds, u_bcost, np.abs(u_hydro), u_rows)
+        )
+        r_rows = u_rows[rank_order]
+        r_frags = u_frags[rank_order].tolist()
+        r_hydro = u_hydro[rank_order].tolist()
+        r_error = u_error[rank_order].tolist()
+        r_kinds = u_kinds[rank_order].tolist()
+        r_rows_list = r_rows.tolist()
+        breaks = np.flatnonzero(np.r_[True, r_rows[1:] != r_rows[:-1]]).tolist()
+        ends = [*breaks[1:], len(r_rows_list)]
+        for st, en in zip(breaks, ends, strict=True):
+            row = r_rows_list[st]
+            seen_kinds = 0
+            picked_local = []
+            rest_local = []
+            for pos in range(st, en):
+                bit = 1 << r_kinds[pos]
+                if not (seen_kinds & bit):
+                    seen_kinds |= bit
+                    picked_local.append(pos)
+                    if len(picked_local) == k:
+                        break
+                else:
+                    rest_local.append(pos)
+            if len(picked_local) < k and rest_local:
+                picked_local.extend(rest_local[: k - len(picked_local)])
+            for slot, pos in enumerate(picked_local):
+                explained[row, slot] = True
+                fragments[row, slot] = r_frags[pos]
+                hydrogen_shifts[row, slot] = r_hydro[pos]
+                ppm[row, slot] = r_error[pos]
+    return MatchTopK(explained, fragments, hydrogen_shifts, ppm, multiplicity), hits, observed
+
+
+def match_topk(cleavage: Cleavage, peaks: Peaks, k: int = TOP_K) -> MatchTopK:
+    return match_topk_and_hits(cleavage, peaks, k)[0]
+
+
+def pointwise_physics_and_scalars_topk(
+    cleavage: Cleavage, found: MatchTopK
+) -> tuple[np.ndarray, np.ndarray]:
+    peaks, k = found.explained.shape
+    rows = np.zeros((peaks, k, POINTWISE_PHYSICS), np.float32)
+    rows[:, :, 5] = PPM_CLIP
+    rows[:, :, 6] = np.log1p(found.multiplicity)[:, None]
+    scalars = np.zeros((peaks, k, GRAPH_SCALARS), np.float32)
+    if found.explained.any():
+        er, ek = np.nonzero(found.explained)
+        exp_scalars = fragment_scalars(cleavage, found.fragments[er, ek])
+        scalars[er, ek] = exp_scalars
+        rows[er, ek, 0] = 1.0
+        rows[er, ek, 1:4] = exp_scalars[:, :3]
+        rows[er, ek, 4] = found.hydrogen_shifts[er, ek] / 2.0
+        rows[er, ek, 5] = np.clip(found.ppm[er, ek] / PPM, -PPM_CLIP, PPM_CLIP)
+        rows[er, ek, 7] = exp_scalars[:, 3]
+        rows[er, ek, 8:10] = exp_scalars[:, 4:6]
+        rows[er, ek, 10:12] = exp_scalars[:, 6:8]
+    return rows, scalars
+
+
+def pointwise_physics_topk(cleavage: Cleavage, found: MatchTopK) -> np.ndarray:
+    return pointwise_physics_and_scalars_topk(cleavage, found)[0]
+
+
 def list_physics(cleavages: list[Cleavage], matches: list[Match]) -> np.ndarray:
     count, peaks = len(matches), len(matches[0].explained) if matches else 0
     physics = np.zeros((count, peaks, PHYSICS), np.float32)
     explained = np.stack([item.explained for item in matches])
     orders = np.full((count, peaks), UNEXPLAINED_ORDER, np.int64)
     for slot, (cleavage, found) in enumerate(zip(cleavages, matches, strict=True)):
-        scalars = fragment_scalars(cleavage, found.fragments)
-        rows = physics[slot]
-        rows[:, 0] = found.explained
-        rows[:, 1:4] = scalars[:, :3]
-        rows[:, 4] = found.hydrogen_shifts / 2.0
-        rows[:, 5] = np.where(
-            found.explained, np.clip(found.ppm / PPM, -PPM_CLIP, PPM_CLIP), PPM_CLIP
-        )
-        rows[:, 6] = np.log1p(found.multiplicity)
-        rows[:, 7] = scalars[:, 3]
-        rows[:, 8:10] = scalars[:, 4:6]
-        rows[:, 10:12] = scalars[:, 6:8]
-        kinds = cleavage.kinds[np.where(found.explained, found.fragments, 0)]
-        orders[slot] = np.where(found.explained, kinds, UNEXPLAINED_ORDER)
+        physics[slot, :, :POINTWISE_PHYSICS] = pointwise_physics(cleavage, found)
+        if len(cleavage.kinds):
+            kinds = cleavage.kinds[np.where(found.explained, found.fragments, 0)]
+            orders[slot] = np.where(found.explained, kinds, UNEXPLAINED_ORDER)
     physics[:, :, 12] = explained.mean(axis=0) if count else 0.0
     best = orders.min(axis=0)
     anyone = best < UNEXPLAINED_ORDER

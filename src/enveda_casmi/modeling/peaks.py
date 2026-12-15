@@ -18,8 +18,14 @@ SIGNAL_INPUTS = 2
 PRECURSOR_STRENGTH = 1.1
 
 
+_MZ_INVERSES_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
 def encode_mz(values: torch.Tensor) -> torch.Tensor:
-    inverses = torch.tensor(MZ_INVERSES, device=values.device, dtype=torch.float64)
+    inverses = _MZ_INVERSES_CACHE.get(values.device)
+    if inverses is None:
+        inverses = torch.tensor(MZ_INVERSES, device=values.device, dtype=torch.float64)
+        _MZ_INVERSES_CACHE[values.device] = inverses
     turns = values.double().unsqueeze(-1) * inverses
     phases = (2 * math.pi) * (turns - turns.floor()).float()
     return torch.cat([phases.sin(), phases.cos()], dim=-1).to(values.dtype)

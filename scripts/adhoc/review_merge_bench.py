@@ -27,6 +27,34 @@ def position(found: list[str], keys: set[str]) -> int | None:
     return next((place for place, item in enumerate(found, 1) if item in keys), None)
 
 
+def vote(base: list[str], scored: list[dict[str, float]], constant: int) -> list[str]:
+    base = list(dict.fromkeys(base))
+    ranks = [
+        {
+            key: place
+            for place, key in enumerate(sorted(table, key=table.get, reverse=True), 1)
+        }
+        for table in scored
+    ]
+    means = {key: [table[key] for table in ranks if key in table] for key in base}
+    order = sorted(
+        (key for key in base if means[key]),
+        key=lambda key: sum(means[key]) / len(means[key]),
+    )
+    ours = {key: place for place, key in enumerate(order, 1)}
+    kept = [key for key in base if means[key]]
+    fused = iter(
+        key
+        for _, key in sorted(
+            enumerate(kept, 1),
+            key=lambda item: (
+                -(1 / (constant + item[0]) + 1 / (constant + ours[item[1]]))
+            ),
+        )
+    )
+    return [next(fused) if means[key] else key for key in base]
+
+
 class ReviewCLI(CLISettings):
     model_config = describe(
         "CPU only: review the team-merge bench. Per stratum, which of our sources lists "
@@ -35,7 +63,10 @@ class ReviewCLI(CLISettings):
         "rank 2 when enough units agree and it is outside the baseline's top 2) and "
         "override (our leader to rank 1 when every unit scores it above the baseline's "
         "leader), with fires, delta, the delta if our leader were never right, and "
-        "whether the baseline's leader is among our scored rows"
+        "whether the baseline's leader is among our scored rows; last, equal vote (the "
+        "baseline's rows that our units scored, reordered among their own seats by "
+        "reciprocal rank fusion of its order and our units' mean rank; unscored rows "
+        "keep their seat and no candidate is added)"
     )
 
     root: Path = Field(
@@ -49,6 +80,7 @@ class ReviewCLI(CLISettings):
         default=Path("s98-bench-main"), description="Our run under the root"
     )
     votes: int = Field(default=4, description="Units that must share our leader")
+    constant: int = Field(default=10, description="Equal vote's fusion constant")
 
     def lists(self, path: Path, keys: dict[str, str]) -> dict[str, list[str]]:
         frame = pl.read_csv(
@@ -137,9 +169,16 @@ class ReviewCLI(CLISettings):
                 first in table and leader in table and table[leader] > table[first]
                 for table in scored
             )
+            voted = vote(base, scored, self.constant)
             rows.append(
                 {
                     "molecule_id": molecule,
+                    "vote_rank": position(voted, truth),
+                    "vote_changed": bool(voted) and voted[0] != first,
+                    "vote_scored": sum(
+                        any(key in table for table in scored) for key in set(base)
+                    ),
+                    "vote_rows": len(set(base)),
                     "base_rank": position(base, truth),
                     "ours_rank": position(mine.get(molecule, []), truth),
                     "votes": votes,
@@ -225,6 +264,22 @@ class ReviewCLI(CLISettings):
                     f"his leader unscored by us {(fired['his_leader_scored'] == 0).sum()}, "
                     f"our leader de novo only {fired['leader_novo_only'].sum()}"
                 )
+
+        print(f"\nequal vote, constant {self.constant}")
+        gain = reciprocal("vote_rank") - reciprocal("base_rank")
+        for subset, condition in SUBSETS.items():
+            part = frame.filter(condition)
+            changed = part.filter(pl.col("vote_changed"))
+            print(
+                f"  {subset:24s} {part.height:3d} molecules "
+                f"scored {part['vote_scored'].sum() / part['vote_rows'].sum():.2f} "
+                f"delta {part.select(gain.mean()).item():+.4f} "
+                f"W/L {part.select((gain > 1e-9).sum()).item()}/"
+                f"{part.select((gain < -1e-9).sum()).item()} | "
+                f"leader changed {changed.height}, "
+                f"W/L {changed.select((gain > 1e-9).sum()).item()}/"
+                f"{changed.select((gain < -1e-9).sum()).item()}"
+            )
 
 
 if __name__ == "__main__":

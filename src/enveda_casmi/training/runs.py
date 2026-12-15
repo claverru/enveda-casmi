@@ -111,6 +111,7 @@ def configure_compiler() -> None:
     torch.fx.experimental._config.use_duck_shape = False
     torch._inductor.config.shape_padding = False
     torch._inductor.config.triton.coalesce_tiling_analysis = False
+    torch._inductor.config.triton.mix_order_reduction = False
 
 
 def compile_denoiser(model: nn.Module) -> None:

@@ -7,7 +7,7 @@
 <script src="__PLOTLY__"></script>
 <style>
 :root { color-scheme: dark; --bg: #1a1a19; --card: #262624; --ink: #ffffff; --ink2: #c3c2b7; --grid: #383835;
-  --other: #75746e; --s1: #3987e5; --s2: #d95926; --lead: #c9a3f5; --bad: #e66767; --up: #3cc68f; --down: #f07a7a; --tint: #23324a; }
+  --other: #75746e; --s1: #3987e5; --s2: #d95926; --lead: #c9a3f5; --team: #e0b63e; --bad: #e66767; --up: #3cc68f; --down: #f07a7a; --tint: #23324a; }
 * { box-sizing: border-box; }
 body { margin: 0 auto; max-width: 1280px; padding: 12px 16px 40px; background: var(--bg); color: var(--ink);
   font: 14px/1.45 system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
@@ -56,6 +56,7 @@ tr.detail code { font-size: 11.5px; overflow-wrap: anywhere; }
   border: 1px solid var(--grid); color: var(--ink2); margin-left: 6px; vertical-align: 1px; white-space: nowrap; }
 .chip.failed { color: var(--down); border-color: var(--down); }
 .chip.pending { color: var(--s2); border-color: var(--s2); }
+.chip.team { color: var(--team); border-color: var(--team); }
 .filters { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 0 0 8px; font-size: 13px; color: var(--ink2); }
 .filters label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
 footer { margin-top: 28px; }
@@ -85,7 +86,7 @@ footer { margin-top: 28px; }
   <h2>Kaggle time per submission <span class="note">· submit to score is the hidden-test rerun plus queueing, from our polling notes; limit 9 h</span></h2>
   <div class="card chart"><div id="times"></div></div>
   <h2>All submissions <span class="note">· click a row for details</span></h2>
-  <div class="filters"><label><input type="checkbox" id="show-diagnostics"> Diagnostics and failed runs</label></div>
+  <div class="filters"><label><input type="checkbox" id="show-team"> Teammates</label><label><input type="checkbox" id="show-diagnostics"> Diagnostics and failed runs</label></div>
   <div class="card table"><table>
     <thead><tr><th>#</th><th class="hide">Submitted (UTC) <span class="sub">(to score)</span></th><th class="num">Public ↑</th><th class="num">Δ parent ↑</th>
       <th class="hide">Builds on</th><th>What it adds</th></tr></thead>
@@ -117,7 +118,9 @@ const LIMIT_MINUTES = 540;
 const narrow = matchMedia("(max-width: 640px)");
 
 const entries = DATA.entries.map((e, i) => ({...e, index: i,
-  id: e.number == null ? "?" : e.kind === "failed" ? e.number + " v1" : String(e.number)}));
+  id: e.number == null ? (e.team ? e.by : "?") : e.kind === "failed" ? e.number + " v1" : String(e.number)}));
+entries.forEach(e => e.tag = e.number == null ? e.id : "#" + e.id);
+const ours = e => e.kind === "main" && !e.team;
 const byNumber = new Map(entries.filter(e => e.kind !== "failed" && e.number != null).map(e => [e.number, e]));
 entries.forEach(e => {
   const parent = e.parent != null ? byNumber.get(e.parent) : null;
@@ -125,14 +128,15 @@ entries.forEach(e => {
   e.gain = parent && e.score != null && parent.score != null ? e.score - parent.score : null;
   e.pending = e.status === "pending";
 });
-let best = null;
+let best = null, teamBest = null;
 entries.forEach(e => {
-  if (e.kind === "main" && e.score != null && (best == null || e.score > best.score)) best = e;
+  if (ours(e) && e.score != null && (best == null || e.score > best.score)) best = e;
+  if (e.kind === "main" && e.score != null && (teamBest == null || e.score > teamBest.score)) teamBest = e;
   e.bestSoFar = best ? best.score : null;
 });
 const board = DATA.board;
 const notebook = board.notebook;
-const ceiling = Math.max(board.leader, best.score, notebook ? notebook.score : 0) + 0.03;
+const ceiling = Math.max(board.leader, teamBest.score, notebook ? notebook.score : 0) + 0.03;
 const notebookLine = () => notebook ? [{type: "line", xref: "paper", x0: 0, x1: 1, y0: notebook.score, y1: notebook.score,
   line: {color: css("--s2"), width: 1.2, dash: "dot"}}] : [];
 const notebookLabel = (x, xanchor) => notebook ? [{xref: "paper", x, y: notebook.score, xanchor, yanchor: "bottom", showarrow: false,
@@ -140,17 +144,19 @@ const notebookLabel = (x, xanchor) => notebook ? [{xref: "paper", x, y: notebook
   font: {size: 11.5, color: css("--s2")}}] : [];
 
 document.getElementById("generated").textContent =
-  "Updated " + DATA.generated + " · " + entries.filter(e => e.score != null).length + " scored submissions";
+  "Updated " + DATA.generated + " · " + entries.filter(e => e.score != null && !e.team).length + " scored submissions ours, "
+  + entries.filter(e => e.score != null && e.team).length + " by teammates";
 
 function tiles() {
   const latest = entries[entries.length - 1];
   const share = board.rank ? Math.round(100 * board.rank / board.teams) : null;
   const items = [
-    ["Best public score", fmt(best.score), "#" + best.id + " · " + best.title],
+    ["Best team score", fmt(teamBest.score), teamBest.tag + " · " + teamBest.title
+      + (teamBest === best ? "" : " · ours " + fmt(best.score) + " " + best.tag)],
     ["Leaderboard rank", board.rank ? board.rank.toLocaleString() : "–",
       "of " + board.teams.toLocaleString() + " teams" + (share ? " · top " + share + "%" : "")],
-    ["Gap to the leader", signed(best.score - board.leader), fmt(board.leader) + " · " + board.leaderName],
-    [latest.pending ? "Waiting for a score" : "Latest submission", "#" + latest.id,
+    ["Gap to the leader", signed(teamBest.score - board.leader), fmt(board.leader) + " · " + board.leaderName],
+    [latest.pending ? "Waiting for a score" : "Latest submission", latest.tag,
       latest.title + (latest.pending ? " · submitted " + latest.submitted.slice(5, 16) + " UTC" : " · " + fmt(latest.score))],
   ];
   document.getElementById("tiles").innerHTML = items.map(([label, value, fact]) =>
@@ -170,12 +176,12 @@ function base(height) {
 const CONFIG = {displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"]};
 
 function hover(e) {
-  const gain = e.parentEntry ? `${signed(e.gain)} vs #${e.parentEntry.id}` : "first submission";
-  return `<b>#${esc(e.id)} · ${esc(e.title)}</b><br>public ${fmt(e.score)} · ${gain}<br>${e.submitted.slice(0, 16)} UTC<br><br>${wrap(e.adds)}`;
+  const gain = e.parentEntry ? `${signed(e.gain)} vs ${e.parentEntry.tag}` : e.team ? "teammate submission" : "first submission";
+  return `<b>${esc(e.tag)} · ${esc(e.title)}</b><br>public ${fmt(e.score)} · ${gain}<br>${e.submitted.slice(0, 16)} UTC<br><br>${wrap(e.adds)}`;
 }
 
 function evolution() {
-  const scored = entries.filter(e => e.score != null && e.kind === "main");
+  const scored = entries.filter(e => e.score != null && ours(e));
   const at = new Map(scored.map((e, i) => [e, i]));
   const main = scored;
   const links = {x: [], y: []};
@@ -200,42 +206,53 @@ function evolution() {
   const ink2 = css("--ink2");
   const reference = (y, color) => ({type: "line", xref: "paper", x0: 0, x1: 1, y0: y, y1: y,
     line: {color, width: 1.2, dash: "dash"}});
-  layout.shapes = [reference(board.leader, css("--lead")), reference(board.median, css("--other")), ...notebookLine()];
+  const team = teamBest === best ? [] : [teamBest];
+  layout.shapes = [reference(board.leader, css("--lead")), reference(board.median, css("--other")), ...notebookLine(),
+    ...team.map(e => reference(e.score, css("--team")))];
   layout.annotations = [
     {xref: "paper", x: 0, y: board.leader, text: `Leader ${fmt(board.leader)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: css("--lead")}},
     {xref: "paper", x: 0, y: board.median, text: `Median team ${fmt(board.median)}`, showarrow: false, xanchor: "left", yanchor: "bottom", font: {size: 11.5, color: ink2}},
     {x: at.get(best), y: best.score, text: `<b>${fmt(best.score)}</b>`, showarrow: false, yshift: 16, font: {size: 12.5, color: css("--ink")}},
     ...notebookLabel(0, "left"),
+    ...team.map(e => ({xref: "paper", x: 1, y: e.score, text: `Team best ${fmt(e.score)} · ${esc(e.by)}`, showarrow: false,
+      xanchor: "right", yanchor: "bottom", font: {size: 11.5, color: css("--team")}})),
   ];
   Plotly.react("evolution", traces, layout, CONFIG);
 }
 
 function record() {
-  const records = [];
-  entries.forEach(e => { if (e.kind === "main" && e.score != null && (!records.length || e.score > records[records.length - 1].score)) records.push(e); });
   const when = e => e.submitted.slice(0, 16);
   const now = DATA.generated.slice(0, 16);
-  const traces = [
-    {x: records.map(when).concat(now), y: records.map(e => e.score).concat(best.score), mode: "lines",
-      line: {color: css("--s1"), width: 2, shape: "hv"}, hoverinfo: "skip"},
-    {x: records.map(when), y: records.map(e => e.score), mode: "markers+text", customdata: records.map(e => e.index),
-      text: records.map((e, i) => i === records.length - 1 || (i > 0 && e.score - records[i - 1].score >= 0.01) ? "#" + e.id : ""), textposition: "top left", textfont: {size: 11, color: css("--ink2")},
-      marker: {size: 10, color: css("--s1"), line: {color: css("--bg"), width: 2}},
-      hovertemplate: records.map(e => hover(e) + "<extra></extra>")},
-  ];
+  const series = (keep, name, color, labels) => {
+    const records = [];
+    entries.forEach(e => { if (keep(e) && e.score != null && (!records.length || e.score > records[records.length - 1].score)) records.push(e); });
+    return [
+      {x: records.map(when).concat(now), y: records.map(e => e.score).concat(records[records.length - 1].score), mode: "lines", name,
+        line: {color, width: 2, shape: "hv"}, hoverinfo: "skip"},
+      {x: records.map(when), y: records.map(e => e.score), mode: labels ? "markers+text" : "markers", customdata: records.map(e => e.index), showlegend: false,
+        text: records.map((e, i) => i === records.length - 1 || (i > 0 && e.score - records[i - 1].score >= 0.01) ? e.tag : ""), textposition: "top left", textfont: {size: 11, color: css("--ink2")},
+        marker: {size: 10, color: records.map(e => e.team ? css("--team") : css("--s1")), line: {color: css("--bg"), width: 2}},
+        hovertemplate: records.map(e => hover(e) + "<extra></extra>")},
+    ];
+  };
+  const traces = [...series(e => e.kind === "main", "Team (teammates' records in yellow)", css("--team"), true),
+    ...series(ours, "Ours", css("--s1"), false)];
+  const first = Math.min(...traces.filter(t => t.mode !== "lines").map(t => Math.min(...t.y)));
   const layout = base(narrow.matches ? 340 : 400);
-  layout.margin = {l: 48, r: 16, t: 12, b: 48};
-  layout.xaxis = {...layout.xaxis, type: "date", showgrid: false, tickformat: "%b %d", dtick: 86400000};
-  layout.yaxis = {...layout.yaxis, range: [records[0].score - 0.03, ceiling]};
+  layout.showlegend = true;
+  layout.legend = {orientation: "h", x: 0, y: 1.1, font: {color: css("--ink2")}};
+  layout.margin = {l: 48, r: 16, t: 32, b: 48};
+  layout.xaxis = {...layout.xaxis, type: "date", showgrid: false, tickformat: "%b %d", dtick: narrow.matches ? 7 * 86400000 : 2 * 86400000};
+  layout.yaxis = {...layout.yaxis, range: [first - 0.03, ceiling]};
   layout.shapes = [{type: "line", xref: "paper", x0: 0, x1: 1, y0: board.leader, y1: board.leader,
     line: {color: css("--lead"), width: 1.2, dash: "dash"}}, ...notebookLine()];
-  layout.annotations = [...notebookLabel(1, "right"), {xref: "paper", x: 1, y: board.leader, text: `Leader today ${fmt(board.leader)}`, showarrow: false,
+  layout.annotations = [...notebookLabel(0, "left"), {xref: "paper", x: 1, y: board.leader, text: `Leader today ${fmt(board.leader)}`, showarrow: false,
     xanchor: "right", yanchor: "bottom", font: {size: 11.5, color: css("--lead")}}];
   Plotly.react("record", traces, layout, CONFIG);
 }
 
 function gains() {
-  const items = entries.filter(e => e.kind === "main" && e.gain != null);
+  const items = entries.filter(e => ours(e) && e.gain != null);
   const up = css("--up"), down = css("--down");
   const traces = [{type: "bar", x: items.map(e => "#" + e.id), y: items.map(e => e.gain), customdata: items.map(e => e.index),
     marker: {color: items.map(e => e.gain >= 0 ? up : down), cornerradius: 4},
@@ -243,7 +260,7 @@ function gains() {
     textfont: {color: css("--ink2"), size: 11.5},
     hovertemplate: items.map(e => `<b>#${esc(e.id)} vs #${esc(e.parentEntry.id)}</b> · ${signed(e.gain)}<br>${wrap(e.adds, 52)}<extra></extra>`)}];
   const layout = base(300);
-  layout.yaxis = {...layout.yaxis, tickformat: "+.2f", zeroline: true, zerolinecolor: css("--other")};
+  layout.yaxis = {...layout.yaxis, tickformat: ".2f", zeroline: true, zerolinecolor: css("--other")};
   layout.xaxis = {...layout.xaxis, showgrid: false, type: "category"};
   layout.margin = {l: 52, r: 8, t: 20, b: 36};
   layout.bargap = 0.3;
@@ -259,7 +276,7 @@ function standing() {
   layout.margin = {l: 48, r: 12, t: 20, b: 36};
   layout.xaxis = {...layout.xaxis, range: [0, Math.max(board.leader, 0.5) + 0.02], tickformat: ".1f", showgrid: false};
   layout.yaxis = {...layout.yaxis, tickformat: ",d"};
-  const marks = [[best.score, css("--s1"), `us ${fmt(best.score)}` + (board.rank ? ` · #${board.rank.toLocaleString()}` : "")],
+  const marks = [[board.ours ?? teamBest.score, css("--s1"), `us ${fmt(board.ours ?? teamBest.score)}` + (board.rank ? ` · #${board.rank.toLocaleString()}` : "")],
     [board.leader, css("--lead"), `leader ${fmt(board.leader)}`]]
     .concat(notebook ? [[notebook.score, css("--s2"), `best public notebook ${fmt(notebook.score)}`]] : []);
   layout.shapes = marks.map(([x, color, , dash]) => ({type: "line", x0: x, x1: x, yref: "paper", y0: 0, y1: 1, line: {color, width: 2, dash: dash || "solid"}}));
@@ -269,7 +286,7 @@ function standing() {
 }
 
 function times() {
-  const items = entries.filter(e => e.kind === "main" && (e.score_minutes != null || e.run_minutes != null));
+  const items = entries.filter(e => ours(e) && (e.score_minutes != null || e.run_minutes != null));
   const x = items.map(e => "#" + e.id);
   const score = items.map(e => e.score_minutes == null ? null : e.score_minutes / 60);
   const run = items.map(e => e.run_minutes == null ? null : e.run_minutes / 60);
@@ -301,15 +318,17 @@ function times() {
 
 function rows() {
   const showAll = document.getElementById("show-diagnostics").checked;
+  const showTeam = document.getElementById("show-team").checked;
   const body = document.getElementById("rows");
-  body.innerHTML = entries.slice().reverse().filter(e => showAll || e.kind === "main").map(e => {
+  body.innerHTML = entries.slice().reverse().filter(e => (showAll || e.kind === "main") && (showTeam || !e.team)).map(e => {
     const chip = e.kind === "failed" ? '<span class="chip failed">✕ failed</span>'
       : e.pending ? '<span class="chip pending">pending</span>'
       : e.kind !== "main" ? `<span class="chip">${esc(e.kind)}</span>`
+      : e.team ? `<span class="chip team">${esc(e.by)}</span>`
       : e.auto ? '<span class="chip">from Kaggle, not annotated</span>' : "";
     const gainClass = e.gain == null ? "flat" : e.gain > 0.0005 ? "up" : e.gain < -0.0005 ? "down" : "flat";
-    const parent = e.parentEntry ? `#${esc(e.parentEntry.id)} <span class="sub">${esc(e.parentEntry.title)}</span>` : "–";
-    return `<tr class="row${e === best ? " best" : ""}" data-index="${e.index}">
+    const parent = e.parentEntry ? `${esc(e.parentEntry.tag)} <span class="sub">${esc(e.parentEntry.title)}</span>` : "–";
+    return `<tr class="row${e === teamBest ? " best" : ""}" data-index="${e.index}">
       <td class="id">${esc(e.id)}</td><td class="when hide">${esc(e.submitted.slice(5, 16))}${e.score_minutes == null ? "" : e.kind === "failed" ? ` <span class="down">(✕ ${duration(e.score_minutes)})</span>` : ` (${duration(e.score_minutes, e.score_bound)})`}</td>
       <td class="num">${fmt(e.score)}</td><td class="num ${gainClass}">${signed(e.gain)}</td>
       <td class="hide">${parent}</td>
@@ -338,6 +357,7 @@ document.getElementById("rows").addEventListener("click", event => {
   if (row) toggle(row.dataset.index);
 });
 document.getElementById("show-diagnostics").addEventListener("change", rows);
+document.getElementById("show-team").addEventListener("change", rows);
 
 function draw() {
   tiles(); evolution(); record(); gains(); standing(); times();
@@ -345,7 +365,7 @@ function draw() {
     const index = event.points[0].customdata;
     if (index == null) return;
     if (!document.querySelector(`tr.row[data-index="${index}"]`)) {
-      document.getElementById("show-diagnostics").checked = true; rows();
+      document.getElementById(entries[index].team ? "show-team" : "show-diagnostics").checked = true; rows();
     }
     toggle(index, true).scrollIntoView({behavior: "smooth", block: "center"});
   }); });

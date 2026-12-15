@@ -73,15 +73,59 @@ def make_notebook(cells: list[str]) -> str:
     return json.dumps(nb, indent=1)
 
 
-def build_cells(fast_mode: str, rrf_k: float, slice_n: int, overlay_b64: str) -> list[str]:
+def build_cells(
+    fast_mode: str,
+    rrf_k: float,
+    slice_n: int,
+    overlay_b64: str,
+    forward_rerank: bool = False,
+    w_ice: float = 0.15,
+    w_fiora: float = 0.15,
+    tau: float = 0.03,
+    lock_mode: str = "none",
+    top_n: int = 25,
+    rerank_shas: dict[str, str] | None = None,
+    np67m: dict | None = None,
+) -> list[str]:
     orig_nb = json.loads((BASE_NB / "inference.ipynb").read_text())
     cell0 = "".join(orig_nb["cells"][0]["source"])
     if "SLICE = 10\n" not in cell0:
         raise ValueError("Expected SLICE = 10 in base notebook cell 0")
     cell0 = cell0.replace(
         "SLICE = 10\n",
-        f"SLICE = {slice_n}\nFAST_MODE = {fast_mode!r}\nRRF_K = {rrf_k}\n",
+        f"SLICE = {slice_n}\nFAST_MODE = {fast_mode!r}\nRRF_K = {rrf_k}\nFORWARD_RERANK = {forward_rerank!r}\n",
     )
+    if forward_rerank:
+        shas = rerank_shas or {}
+        cell0 += (
+            f"\nRERANK_W_ICE = {w_ice}\nRERANK_W_FIORA = {w_fiora}\n"
+            f"RERANK_TAU = {tau}\nRERANK_LOCK = {lock_mode!r}\nRERANK_TOP_N = {top_n}\n"
+            f"RERANK_SHAS = {shas!r}\n"
+            "rerank_dir = single('forward-rerank-v2')\n"
+            "_rm = manifest(rerank_dir)\n"
+            "for _rel, _exp in RERANK_SHAS.items():\n"
+            "    assert hashlib.sha256((rerank_dir / _rel).read_bytes()).hexdigest() == _exp, _rel\n"
+            "assert _rm['ice_released_sha256'] == RERANK_SHAS['iceberg-released.pt']\n"
+            "assert _rm['ice_finetuned_sha256'] == RERANK_SHAS['iceberg-finetuned.pt']\n"
+            "assert _rm['fiora_state_sha256'] == RERANK_SHAS['fiora_OS_v1.0.0_state.pt']\n"
+            "assert _rm['fiora_params_sha256'] == RERANK_SHAS['fiora_OS_v1.0.0_params.json']\n"
+            "subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-index', '--no-deps', *map(str, sorted((rerank_dir / 'wheels').glob('*.whl')))], check=True)\n"
+        )
+    if np67m is not None:
+        cell0 += (
+            f"\nNP67M = True\nNP67M_KEEP = {np67m['keep']}\nNP67M_ROWS = {np67m['rows']}\n"
+            f"NP67M_BUDGET_S = {np67m['budget_s']}\nNP67M_BYTES = {np67m['bytes']!r}\n"
+            "np67m_dirs = sorted({p.parent for p in Path('/kaggle/input').rglob('np_mass.npy') if len(p.relative_to('/kaggle/input').parts) <= 5})\n"
+            "assert len(np67m_dirs) == 1, np67m_dirs\n"
+            "np67m_src = np67m_dirs[0]\n"
+            "for _name, _size in NP67M_BYTES.items():\n"
+            "    assert (np67m_src / _name).stat().st_size == _size, _name\n"
+            "pool_keys_dir = single('pool-keys')\n"
+            f"assert manifest(pool_keys_dir)['keys_sha256'] == {np67m['keys_sha256']!r}\n"
+            f"assert (pool_keys_dir / 'keys.parquet').stat().st_size == {np67m['keys_bytes']}\n"
+        )
+    else:
+        cell0 += "\nNP67M = False\n"
     cell0 += (
         f"\nOVERLAY_B64 = {overlay_b64!r}\n"
         "import base64 as _b64, io as _io, tarfile as _tf\n"
@@ -126,8 +170,10 @@ print("visible slice" if sliced_mode else "all molecules", signature[:12], "FAST
 
 if FAST_MODE == "fp16":
     g_amp, g_slot, g_emb, s_amp = "fp16", "fp16", "fp32", "fp16"
-elif FAST_MODE == "fp32":
-    g_amp, g_slot, g_emb, s_amp = "fp32", "fp32", "fp32", "fp32"
+elif FAST_MODE == "exact_fast":
+    g_amp, g_slot, g_emb, s_amp = "bf16", "bf16", "fp32", "fp16"
+elif FAST_MODE == "exact":
+    g_amp, g_slot, g_emb, s_amp = "bf16", "bf16", "fp32", "fp32"
 else:
     raise ValueError(f"Unsupported FAST_MODE: {FAST_MODE}")
 
@@ -194,7 +240,7 @@ run_stage("fast_glacier", [
     sys.executable, "-m", "scripts.pipeline.fast_glacier",
     "--works", works_s, "--glaciers", glaciers_s,
     "--amp-dtype", g_amp, "--slot-amp-dtype", g_slot, "--emb-amp-dtype", g_emb,
-    "--batch-pairs", "21", "--workers", "4", "--threads", "4",
+    "--batch-pairs", "42", "--workers", "4", "--threads", "4",
 ], report)
 
 run_stage("fast_score", [
@@ -206,6 +252,79 @@ run_stage("fast_score", [
     "--amp-dtype", s_amp, "--threads", "4",
     *([ "--member-temperature", str(TEMPERATURE) ] if TEMPERATURE is not None else []),
 ], report)
+
+if FORWARD_RERANK:
+    rerank_tmp = Path("/tmp/reranked-submission.csv")
+    rerank_tmp.unlink(missing_ok=True)
+    try:
+        run_stage("fast_isomer_rerank", [
+            sys.executable, "-m", "scripts.pipeline.fast_isomer_rerank",
+            "--data-root", str(active_root),
+            "--input-sub", str(merged),
+            "--output-sub", str(rerank_tmp),
+            "--scored-dir", str(RESULT),
+            "--rerank-dir", str(rerank_dir),
+            "--works", works_s,
+            "--w-ice", str(RERANK_W_ICE),
+            "--w-fiora", str(RERANK_W_FIORA),
+            "--tau", str(RERANK_TAU),
+            "--lock-mode", RERANK_LOCK,
+            "--top-n", str(RERANK_TOP_N),
+            "--ice-batch", "64",
+            "--ice-atoms", "1536",
+            "--fiora-batch", "64",
+            "--workers", "4",
+            "--parts", str(parts),
+        ], report)
+        validate_submission(pl.read_csv(rerank_tmp), pl.read_csv(active_root / "sample_submission.csv"))
+        shutil.move(rerank_tmp, merged)
+        print("forward rerank applied", flush=True)
+    except Exception as _exc:
+        import traceback
+        traceback.print_exc()
+        rerank_tmp.unlink(missing_ok=True)
+        report["fast_isomer_rerank_failed"] = str(_exc)
+        (RESULT / "timings.json").write_text(json.dumps(report, indent=1))
+
+if NP67M:
+    np67m_tmp = Path("/tmp/np67m-submission.csv")
+    np67m_tmp.unlink(missing_ok=True)
+    try:
+        t_copy = time.perf_counter()
+        np67m_local = Path("/tmp/np67m")
+        np67m_local.mkdir(exist_ok=True)
+        for _name in NP67M_BYTES:
+            shutil.copyfile(np67m_src / _name, np67m_local / _name)
+        report["np67m_copy_s"] = round(time.perf_counter() - t_copy, 2)
+        run_stage("fast_np67m", [
+            sys.executable, "-m", "scripts.pipeline.fast_np67m",
+            "--data-root", str(active_root),
+            "--train", str(data_root / "train.parquet"),
+            "--input-sub", str(merged),
+            "--output-sub", str(np67m_tmp),
+            "--works", works_s,
+            "--store", str(np67m_local),
+            "--pool-keys", str(pool_keys_dir / "keys.parquet"),
+            "--keep", str(NP67M_KEEP),
+            "--rows", str(NP67M_ROWS),
+            "--workers", "4",
+            "--budget-s", str(NP67M_BUDGET_S),
+            "--report", str(RESULT / "np67m.parquet"),
+        ], report)
+        _before = pl.read_csv(merged)
+        _after = pl.read_csv(np67m_tmp)
+        validate_submission(_after, pl.read_csv(active_root / "sample_submission.csv"))
+        _locked = {m: s.split(";")[:NP67M_KEEP] for m, s in _before.iter_rows()}
+        assert all(s.split(";")[:NP67M_KEEP] == _locked[m] for m, s in _after.iter_rows()), "np67m moved a locked rank"
+        shutil.move(np67m_tmp, merged)
+        print("np67m applied", flush=True)
+    except Exception as _exc:
+        import traceback
+        traceback.print_exc()
+        np67m_tmp.unlink(missing_ok=True)
+        report["fast_np67m_failed"] = str(_exc)
+        (RESULT / "timings.json").write_text(json.dumps(report, indent=1))
+    shutil.rmtree("/tmp/np67m", ignore_errors=True)
 
 shutil.copyfile(works[0] / "molecules.parquet", RESULT / "molecules.parquet")
 for w in works:
@@ -235,22 +354,75 @@ class BuildS95FastCLI(CLISettings):
     model_config = describe("Generate ready-to-submit S95 fast-inference Kaggle notebook")
 
     output: Path = Field(default=DEFAULT_OUT, description="Output notebook directory")
-    fast_mode: str = Field(default="fp16", description="Default FAST_MODE constant: fp16 or fp32")
+    fast_mode: str = Field(default="exact", description="Default FAST_MODE constant: exact, exact_fast, or fp16")
     rrf_k: float = Field(default=1.0, description="Default RRF_K constant (1.0 S95, 0.0 S98)")
     slice_n: int = Field(default=20, description="Visible commit slice molecule count")
     slug: str = Field(default="claverru/casmi-inference-s95-fast", description="Kaggle kernel id")
     title: str = Field(default="Casmi Inference S95 Fast", description="Kaggle kernel title")
+    forward_rerank: bool = Field(default=False, description="Enable ICEBERG + FIORA OS same-formula rerank")
+    rerank_dataset: str = Field(default="claverru/casmi-forward-rerank-v2", description="Forward rerank dataset id")
+    rerank_manifest: Path = Field(default=Path("outputs/kaggle/forward-rerank-v2/dataset/manifest.json"))
+    rerank_w_ice: float = Field(default=0.15)
+    rerank_w_fiora: float = Field(default=0.15)
+    rerank_tau: float = Field(default=0.03)
+    rerank_lock: str = Field(default="none")
+    rerank_top_n: int = Field(default=25)
+    np67m: bool = Field(default=False, description="Insert np67m natural-product candidates after the locked ranks")
+    np67m_dataset: str = Field(default="centralyds/casmi-np67m", description="np67m store dataset id")
+    np67m_store: Path = Field(default=Path("data/external/np67m"), description="Local copy of the np67m store")
+    pool_keys_dataset: str = Field(default="claverru/casmi-pool-keys-v2", description="Pool keys dataset id")
+    pool_keys_dir: Path = Field(default=Path("outputs/kaggle/pool-keys-v2/dataset"), description="Local pool keys dataset")
+    np67m_keep: int = Field(default=2, description="Locked top ranks left in place")
+    np67m_rows: int = Field(default=1, description="np67m rows inserted after the locked ranks")
+    np67m_budget_s: float = Field(default=1200.0, description="np67m wall-clock budget")
 
     def cli_cmd(self) -> None:
-        if self.fast_mode not in ("fp16", "fp32"):
+        if self.fast_mode not in ("exact", "exact_fast", "fp16"):
             raise ValueError(f"Unsupported fast_mode: {self.fast_mode}")
+        rerank_shas: dict[str, str] | None = None
+        if self.forward_rerank:
+            rm = json.loads(self.rerank_manifest.read_text())
+            rerank_shas = {
+                "iceberg-released.pt": rm["ice_released_sha256"],
+                "iceberg-finetuned.pt": rm["ice_finetuned_sha256"],
+                "fiora_OS_v1.0.0_state.pt": rm["fiora_state_sha256"],
+                "fiora_OS_v1.0.0_params.json": rm["fiora_params_sha256"],
+                **{f"wheels/{k}": v for k, v in rm["wheel_sha256"].items()},
+            }
+        np67m = None
+        if self.np67m:
+            np67m = {
+                "keep": self.np67m_keep,
+                "rows": self.np67m_rows,
+                "budget_s": self.np67m_budget_s,
+                "bytes": {n: (self.np67m_store / n).stat().st_size for n in ("np_mass.npy", "np_off.npy", "np_smiles.npy", "np_cnt.npy")},
+                "keys_sha256": json.loads((self.pool_keys_dir / "manifest.json").read_text())["keys_sha256"],
+                "keys_bytes": (self.pool_keys_dir / "keys.parquet").stat().st_size,
+            }
         b64, changed = build_overlay_b64()
-        cells = build_cells(self.fast_mode, self.rrf_k, self.slice_n, b64)
+        cells = build_cells(
+            self.fast_mode,
+            self.rrf_k,
+            self.slice_n,
+            b64,
+            forward_rerank=self.forward_rerank,
+            w_ice=self.rerank_w_ice,
+            w_fiora=self.rerank_w_fiora,
+            tau=self.rerank_tau,
+            lock_mode=self.rerank_lock,
+            top_n=self.rerank_top_n,
+            rerank_shas=rerank_shas,
+            np67m=np67m,
+        )
         self.output.mkdir(parents=True, exist_ok=True)
         meta = json.loads((BASE_NB / "kernel-metadata.json").read_text())
         meta["id"] = self.slug
         meta["title"] = self.title
         meta["code_file"] = "inference.ipynb"
+        if self.forward_rerank and self.rerank_dataset not in meta["dataset_sources"]:
+            meta["dataset_sources"].append(self.rerank_dataset)
+        if self.np67m:
+            meta["dataset_sources"] += [d for d in (self.pool_keys_dataset, self.np67m_dataset) if d not in meta["dataset_sources"]]
         (self.output / "kernel-metadata.json").write_text(json.dumps(meta, indent=1))
         (self.output / "inference.ipynb").write_text(make_notebook(cells))
         print(f"Built {self.output} ({len(changed)} overlay files, {len(b64)} base85 bytes)")

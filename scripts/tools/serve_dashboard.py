@@ -84,7 +84,29 @@ def clock_gap(ledger: str, kaggle: str) -> float | None:
     return gap if abs(hours) <= 2 and gap <= MATCH_SECONDS else None
 
 
+def all_submissions(api) -> list:
+    from kagglesdk.competitions.types.competition_api_service import (
+        ApiListSubmissionsRequest,
+    )
+
+    items, token = [], ""
+    with api.build_kaggle_client() as client:
+        while True:
+            request = ApiListSubmissionsRequest()
+            request.competition_name = COMPETITION
+            request.page_size = 200
+            request.page_token = token
+            response = client.competitions.competition_api_client.list_submissions(
+                request
+            )
+            items += response.submissions
+            token = response.next_page_token
+            if not token:
+                return items
+
+
 def kaggle_state(api) -> tuple[list[dict], dict]:
+    user = api.get_config_value(api.CONFIG_NAME_USER)
     submissions = [
         {
             "submitted": stamp(item.date),
@@ -93,8 +115,10 @@ def kaggle_state(api) -> tuple[list[dict], dict]:
             "description": item.description,
             "error": item.error_description or "",
             "ref": str(item.ref),
+            "by": item.submitted_by,
+            "team": item.submitted_by != user,
         }
-        for item in api.competition_submissions(COMPETITION, page_size=100)
+        for item in all_submissions(api)
     ]
     with TemporaryDirectory() as folder:
         api.competition_leaderboard_download(COMPETITION, folder, quiet=True)
@@ -109,7 +133,6 @@ def kaggle_state(api) -> tuple[list[dict], dict]:
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         traceback.print_exc()
         notebook = None
-    user = api.get_config_value(api.CONFIG_NAME_USER)
     ours = board.filter(
         pl.col("TeamMemberUserNames").str.split(",").list.contains(user)
     )
@@ -199,7 +222,8 @@ def payload(api, timings: Path) -> dict:
         (gap, i, j)
         for i, entry in enumerate(ledger)
         for j, item in enumerate(submissions)
-        if (gap := clock_gap(entry["submitted"], item["submitted"])) is not None
+        if not item["team"]
+        and (gap := clock_gap(entry["submitted"], item["submitted"])) is not None
     )
     matched = {}
     for _, i, j in pairs:
@@ -226,13 +250,16 @@ def payload(api, timings: Path) -> dict:
         if j in matched.values():
             continue
         failed = item["status"] == "error" or bool(item["error"])
-        number += not failed
-        title, _, adds = (item["description"] or "Unnamed submission").partition(": ")
-        parent = re.search(r"\bsub (\d+)\b", adds)
+        text = item["description"] or "Unnamed submission"
+        probe = re.search(r"\b(probe|diagnostic)", text, re.IGNORECASE) is not None
+        title, _, adds = text.partition(": ")
+        parent = None if item["team"] else re.search(r"\bsub (\d+)\b", adds)
+        if not item["team"]:
+            number += not failed
         entries.append(
             {
-                "number": number + failed,
-                "kind": "failed" if failed else "main",
+                "number": None if item["team"] else number + failed,
+                "kind": "failed" if failed else "diagnostic" if probe else "main",
                 "auto": True,
                 "title": title[:80],
                 "adds": adds or title,

@@ -9,12 +9,12 @@ import polars as pl
 import torch
 from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import AllChem
+from rdkit.Chem.MolStandardize import rdMolStandardize
 from torch.utils.data import Dataset, Sampler
 from tqdm import tqdm
 
 from enveda_casmi.chemistry import (
     ELEMENTS,
-    canonical_tautomer,
     molecule_from_graph,
     molecule_key,
     morgan_generator,
@@ -661,6 +661,17 @@ def heavy_signature(graph) -> tuple:
     )
 
 
+def _fast_tautomers() -> rdMolStandardize.TautomerEnumerator:
+    te = rdMolStandardize.TautomerEnumerator()
+    te.SetMaxTautomers(32)
+    te.SetMaxTransforms(64)
+    return te
+
+
+FAST_TAUTOMERS = _fast_tautomers()
+TAUTOMER_COMPLETED = rdMolStandardize.TautomerEnumeratorStatus.Completed
+
+
 def regioisomers(
     smiles: str,
     pairs,
@@ -683,19 +694,29 @@ def regioisomers(
         tries += 1
         addition = additions[int(generator.integers(len(additions)))]
         product = one_product(addition, stripped, generator)
-        product = None if product is None else canonical_tautomer(product)
         if product is not None:
-            text = Chem.MolToSmiles(product)
-            graph = smiles_graph(text)
-            key = None if graph is None else molecule_key(product)
-            if (
-                key is not None
-                and key not in blocked
-                and key not in seen
-                and heavy_signature(graph) == signature
-            ):
-                seen.add(key)
-                found.append((key, text))
+            raw_key = molecule_key(product)
+            if raw_key is not None and raw_key not in blocked and raw_key not in seen:
+                try:
+                    Chem.RemoveStereochemistry(product)
+                    enum = FAST_TAUTOMERS.Enumerate(product)
+                    if enum.status != TAUTOMER_COMPLETED:
+                        product = None
+                    else:
+                        best_mol = max(
+                            enum.tautomers, key=FAST_TAUTOMERS.ScoreTautomer
+                        )
+                        product = best_mol
+                except (ValueError, RuntimeError, TypeError):
+                    product = None
+                if product is not None:
+                    key = molecule_key(product)
+                    if key is not None and key not in blocked and key not in seen:
+                        text = Chem.MolToSmiles(product)
+                        graph = smiles_graph(text)
+                        if graph is not None and heavy_signature(graph) == signature:
+                            seen.add(key)
+                            found.append((key, text))
         if len(found) >= count or tries >= DERIVATIVE_TRIES:
             break
     return found
@@ -969,13 +990,18 @@ class Lists(Dataset):
 
 def candidate_fragments(cleavage: Cleavage, peaks) -> dict[str, np.ndarray]:
     hits, observed = fragment_hits(cleavage, peaks)
-    chosen = np.arange(min(len(hits), FRAGMENTS))
+    listed = min(len(hits), FRAGMENTS)
+    chosen = np.arange(listed)
     return {
-        "members": cleavage.members[chosen],
-        "ends": cut_endpoints(cleavage, chosen),
-        "scalars": fragment_scalars(cleavage, chosen),
-        "hit": hits[chosen],
-        "observed": observed[chosen],
+        "members": cleavage.members[:listed],
+        "ends": cleavage.frag_ends_128
+        if cleavage.frag_ends_128 is not None
+        else cut_endpoints(cleavage, chosen),
+        "scalars": cleavage.frag_scalars_128
+        if cleavage.frag_scalars_128 is not None
+        else fragment_scalars(cleavage, chosen),
+        "hit": hits[:listed],
+        "observed": observed[:listed],
     }
 
 

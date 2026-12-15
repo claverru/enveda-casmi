@@ -276,6 +276,163 @@ def _score_groups_crv2(
     return scores, nonfinite, round(time.perf_counter() - t0, 2), round(infer_s, 2)
 
 
+def _resolve_pc_weights(weights: Path, expected_sha: str = "") -> list[Path]:
+    if weights.is_dir():
+        paths = sorted(p for p in weights.glob("*.pt") if p.is_file())
+        if not paths:
+            raise FileNotFoundError(f"phase4_specsearch: no .pt files in {weights}")
+    elif weights.is_file():
+        paths = [weights]
+    else:
+        raise FileNotFoundError(f"phase4_specsearch: missing pc_weights: {weights}")
+    if expected_sha:
+        sha_map = {p.name: _sha256_file(p) for p in paths}
+        if "=" in expected_sha:
+            want: dict[str, str] = {}
+            for tok in expected_sha.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                k, v = tok.split("=", 1)
+                want[k.strip()] = v.strip()
+            if set(want.keys()) != set(sha_map.keys()):
+                raise RuntimeError(
+                    f"phase4_specsearch: pc weights set mismatch: {sorted(sha_map.keys())} != {sorted(want.keys())}"
+                )
+            for k, v in want.items():
+                if sha_map[k] != v:
+                    raise RuntimeError(
+                        f"phase4_specsearch: pc weights sha mismatch for {k}: {sha_map[k]} != {v}"
+                    )
+        else:
+            if len(paths) != 1:
+                raise RuntimeError("phase4_specsearch: single pc_expected_sha for multi-fold weights")
+            only = paths[0].name
+            if sha_map[only] != expected_sha:
+                raise RuntimeError(
+                    f"phase4_specsearch: pc weights sha mismatch: {sha_map[only]} != {expected_sha}"
+                )
+    return paths
+
+
+def _score_tasks_pc(
+    tasks: list[tuple[tuple, list, dict]],
+    weights: Path,
+    experiment: Path,
+    device,
+    expected_sha: str = "",
+    batch_size: int = 2,
+    deadline: float | None = None,
+) -> tuple[dict[tuple, list[float]], int, float, float, int]:
+    import torch
+
+    from enveda_casmi.ranking.contrastive import ContrastiveSettings, PointwiseCleavageScorer
+    from enveda_casmi.ranking.contrastive_data import assemble_pointwise, collate_eval
+    from enveda_casmi.ranking.model import listed
+
+    paths = _resolve_pc_weights(weights, expected_sha)
+    if not tasks:
+        return {}, 0, 0.0, 0.0, len(paths)
+    t0 = time.perf_counter()
+    models = []
+    for p in paths:
+        saved = torch.load(p, map_location="cpu", weights_only=False)
+        opts = ContrastiveSettings.model_validate(saved["settings"]["model"]).model_copy(
+            update={"experiment": experiment}
+        )
+        model = PointwiseCleavageScorer(opts, pretrained=False, graph_config=saved.get("graph_config"))
+        model.load_state_dict(saved["state_dict"], strict=True)
+        models.append(model.to(device).eval())
+        del saved
+
+    out: dict[tuple, list[float]] = {}
+    nonfinite = 0
+    n_folds = float(len(models))
+    t_inf = time.perf_counter()
+    with torch.inference_mode():
+        for start in range(0, len(tasks), max(1, batch_size)):
+            _check_deadline(deadline, "pointwise_cleavage")
+            chunk = tasks[start : start + max(1, batch_size)]
+            items = [assemble_pointwise(clvs, sp, 0, False) for _, clvs, sp in chunk]
+            batch = {
+                k: (v.to(device) if torch.is_tensor(v) else v)
+                for k, v in collate_eval(items).items()
+            }
+            n_items, slots = batch["candidate_valid"].shape
+            rows = batch["valid_rows"]
+            owner = batch["valid_owner"]
+            grid_sum = np.zeros((n_items, slots), dtype=np.float64)
+            for model in models:
+                spec = model.encode_spectra(batch)
+                _, atoms, edges, z_m = model.encode_graphs(
+                    batch["atoms"], batch["bonds"], batch["hydrogens"], batch["atom_mask"]
+                )
+                flat_sc, _, _ = model.score_from_encoded(spec, owner, batch, atoms, edges, z_m)
+                grid_f = listed(flat_sc, rows, n_items, slots).float().cpu().numpy()
+                for idx, (_, clvs, _) in enumerate(chunk):
+                    arr_f = grid_f[idx, : len(clvs)]
+                    if not np.all(np.isfinite(arr_f)):
+                        nonfinite += int((~np.isfinite(arr_f)).sum())
+                grid_sum += grid_f.astype(np.float64)
+            grid_mean = grid_sum / n_folds
+            for idx, (key, clvs, _) in enumerate(chunk):
+                arr = grid_mean[idx, : len(clvs)]
+                if nonfinite == 0 and not np.all(np.isfinite(arr)):
+                    nonfinite += int((~np.isfinite(arr)).sum())
+                out[key] = arr.astype(np.float64).tolist()
+    infer_s = time.perf_counter() - t_inf
+    del models
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return out, nonfinite, round(time.perf_counter() - t0, 2), round(infer_s, 2), len(paths)
+
+
+def _build_pc_single_group(
+    cand_smi: str,
+    base_smis: list[str],
+    clv_cache: dict[str, object],
+    exclude_cand: bool = False,
+) -> tuple[list, int] | None:
+    from enveda_casmi.ranking.cleavage import cleavage_of
+    from enveda_casmi.ranking.dataset import heavy_signature
+
+    if cand_smi not in clv_cache:
+        clv_cache[cand_smi] = cleavage_of(cand_smi)
+    cand_cl = clv_cache[cand_smi]
+    if cand_cl is None:
+        return None
+    csig = heavy_signature(cand_cl.graph)
+    cand_rk = None
+    if exclude_cand:
+        cm = Chem.MolFromSmiles(cand_smi)
+        if cm is not None:
+            try:
+                cand_rk = Chem.MolToInchiKey(cm)[:14]
+            except (ValueError, RuntimeError, TypeError):
+                cand_rk = None
+    db_clvs = []
+    for bs in base_smis[:25]:
+        if exclude_cand and bs == cand_smi:
+            continue
+        if exclude_cand and cand_rk:
+            bm = Chem.MolFromSmiles(bs)
+            if bm is not None:
+                try:
+                    if Chem.MolToInchiKey(bm)[:14] == cand_rk:
+                        continue
+                except (ValueError, RuntimeError, TypeError):
+                    pass
+        if bs not in clv_cache:
+            clv_cache[bs] = cleavage_of(bs)
+        bcl = clv_cache[bs]
+        if bcl is not None and heavy_signature(bcl.graph) == csig:
+            db_clvs.append(bcl)
+    if not db_clvs:
+        return None
+    return db_clvs + [cand_cl], len(db_clvs)
+
+
 def _build_joint_groups(
     mids: list[str],
     base_lists: dict[str, list[str]],
@@ -484,11 +641,19 @@ def _pick_best_candidate(
     centroid_cr_rel_tau: float = -1.00,
     base_smis: list[str] | None = None,
     key_cache: dict[str, tuple[str | None, str | None]] | None = None,
+    pc_rank_w: float = 0.0,
+    pc_rel_min: float | None = None,
 ) -> dict | None:
     def rank_key(r: dict) -> tuple:
+        pc_term = (
+            pc_rank_w * float(r["pc_rel"])
+            if (pc_rank_w != 0.0 and r.get("pc_rel") is not None and math.isfinite(float(r["pc_rel"])))
+            else 0.0
+        )
         return (
             -(
                 float(r["rel_margin"])
+                + pc_term
                 + 6.0 * float(r["sf_delta"])
                 + 0.1 * float(r["d_bern_max"])
             ),
@@ -496,6 +661,12 @@ def _pick_best_candidate(
             -int(r.get("n_seeds", 0)),
             str(r["smiles"]),
         )
+
+    def pc_ok(c: dict) -> bool:
+        if pc_rel_min is None:
+            return True
+        v = c.get("pc_rel")
+        return v is not None and math.isfinite(float(v)) and float(v) >= pc_rel_min
 
     kc = key_cache if key_cache is not None else {}
 
@@ -518,6 +689,7 @@ def _pick_best_candidate(
         and float(c["sf_raw"]) >= sf_raw_min
         and float(c["d_bern_max"]) >= d_bern_min
         and float(c["rel_margin"]) >= cr_rel_tau
+        and pc_ok(c)
     ]
     if pool_a:
         got = first_novel(pool_a, "A")
@@ -537,6 +709,7 @@ def _pick_best_candidate(
             and float(c["sf_raw"]) >= centroid_sf_raw_min
             and float(c["d_bern_max"]) >= d_bern_min
             and float(c["rel_margin"]) >= centroid_cr_rel_tau
+            and pc_ok(c)
         ]
         if pool_b:
             got = first_novel(pool_b, "B")
@@ -621,6 +794,11 @@ class Phase4SpecSearchCLI(CLISettings):
     parent_r1_tau: float | None = Field(default=None, description="Optional parent E-288 CRv2 margin to promote live R3 fires to Rank 1")
     parent_r1_cr5_min: float = Field(default=0.0, description="Minimum absolute 5-fold CRv2 logit for parent Rank-1 promotion")
     parent_r2_tau: float | None = Field(default=None, description="Optional parent E-288 CRv2 margin to promote live R3 fires to Rank 2")
+    pc_weights: Path | None = Field(default=None, description="Optional PointwiseCleavageScorer weights path")
+    pc_expected_sha: str = Field(default="", description="Optional expected sha256 for pc_weights")
+    pc_rank_w: float = Field(default=0.25, description="Weight on pc_rel inside SpecSearch rank_key when pc_weights is set")
+    pc_rel_min: float | None = Field(default=None, description="Minimum pc_rel margin for SpecSearch and parent R1/R2 promotions")
+    pc_batch_size: int = Field(default=2, ge=1, le=16, description="Batch size for PointwiseCleavageScorer")
 
     def cli_cmd(self) -> None:
         status = run_phase4_specsearch(self)
@@ -711,9 +889,14 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         ("parent_r1_tau", cfg.parent_r1_tau),
         ("parent_r1_cr5_min", cfg.parent_r1_cr5_min),
         ("parent_r2_tau", cfg.parent_r2_tau),
+        ("pc_rank_w", cfg.pc_rank_w),
+        ("pc_rel_min", cfg.pc_rel_min),
     ):
         if _fval is not None and not math.isfinite(float(_fval)):
             raise ValueError(f"phase4_specsearch: {_fname} must be finite, got {_fval!r}")
+    pc_n_folds = 0
+    if cfg.pc_weights is not None:
+        pc_n_folds = len(_resolve_pc_weights(cfg.pc_weights, cfg.pc_expected_sha))
 
     parent_fired: set[str] = set()
     parent_fired_meta: dict[str, dict] = {}
@@ -792,29 +975,46 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     eligible_ids = [m for m in open_ids if m not in parent_fired]
     run_ids = list(active_order) if is_smoke else list(eligible_ids)
 
-    def _apply_parent_promotions(out_map: dict[str, list[str]]) -> tuple[dict[str, int], int, int, int, int]:
+    def _parent_target_seat(pm: dict) -> int:
+        rel = float(pm["rel_margin"])
+        cr5 = float(pm["cr_val"])
+        if (
+            cfg.parent_r1_tau is not None
+            and math.isfinite(rel)
+            and math.isfinite(cr5)
+            and rel >= cfg.parent_r1_tau
+            and cr5 >= cfg.parent_r1_cr5_min
+        ):
+            return 1
+        if cfg.parent_r2_tau is not None and math.isfinite(rel) and rel >= cfg.parent_r2_tau:
+            return 2
+        return 3
+
+    def _apply_parent_promotions(
+        out_map: dict[str, list[str]],
+        parent_pc_rel: dict[str, float] | None = None,
+    ) -> tuple[dict[str, int], int, int, int, int, int, int]:
         promoted_seat: dict[str, int] = {}
         live_r1 = 0
         live_r2 = 0
         would_r1 = 0
         would_r2 = 0
+        vetoed_r1 = 0
+        vetoed_r2 = 0
         for mid in sub_order:
             pm = parent_fired_meta.get(mid)
             if pm is None:
                 continue
-            rel = float(pm["rel_margin"])
-            cr5 = float(pm["cr_val"])
-            target_seat = 3
-            if (
-                cfg.parent_r1_tau is not None
-                and math.isfinite(rel)
-                and math.isfinite(cr5)
-                and rel >= cfg.parent_r1_tau
-                and cr5 >= cfg.parent_r1_cr5_min
-            ):
-                target_seat = 1
-            elif cfg.parent_r2_tau is not None and math.isfinite(rel) and rel >= cfg.parent_r2_tau:
-                target_seat = 2
+            target_seat = _parent_target_seat(pm)
+            if target_seat in (1, 2) and cfg.pc_weights is not None and cfg.pc_rel_min is not None:
+                pcr = None if parent_pc_rel is None else parent_pc_rel.get(mid)
+                if pcr is None or not math.isfinite(float(pcr)) or float(pcr) < cfg.pc_rel_min:
+                    if mid in open_set and pm["applied_live"] > 0:
+                        if target_seat == 1:
+                            vetoed_r1 += 1
+                        else:
+                            vetoed_r2 += 1
+                    target_seat = 3
             if pm["would_insert"] > 0:
                 if target_seat == 1:
                     would_r1 += 1
@@ -841,11 +1041,53 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                     live_r1 += 1
                 else:
                     live_r2 += 1
-        return promoted_seat, live_r1, live_r2, would_r1, would_r2
+        return promoted_seat, live_r1, live_r2, would_r1, would_r2, vetoed_r1, vetoed_r2
 
     if not run_ids:
+        parent_pc_empty: dict[str, float] = {}
+        pc_nf_empty = 0
+        pc_wall_e = 0.0
+        pc_inf_e = 0.0
+        if cfg.pc_weights is not None and cfg.pc_rel_min is not None:
+            cand_pmids = [
+                m for m, pm in parent_fired_meta.items() if _parent_target_seat(pm) in (1, 2)
+            ]
+            if cand_pmids:
+                _check_deadline(cfg.deadline, "pointwise_cleavage")
+                dev_e = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                sp_e = molecule_spectra(cfg.test, molecules=sorted(set(cand_pmids)))
+                clv_c: dict[str, object] = {}
+                ptasks: list[tuple[tuple, list, dict]] = []
+                p_ndb: dict[str, int] = {}
+                for m in cand_pmids:
+                    if m not in sp_e:
+                        continue
+                    built = _build_pc_single_group(
+                        parent_fired_meta[m]["smiles"], sub_lists.get(m, []), clv_c, exclude_cand=True
+                    )
+                    if built is not None:
+                        clvs_m, ndb_m = built
+                        ptasks.append((("parent", m), clvs_m, sp_e[m]))
+                        p_ndb[m] = ndb_m
+                psc, pc_nf_empty, pc_wall_e, pc_inf_e, pc_n_folds = _score_tasks_pc(
+                    ptasks,
+                    cfg.pc_weights,
+                    cfg.crv2_dir / "config" / "baseline.yaml",
+                    dev_e,
+                    expected_sha=cfg.pc_expected_sha,
+                    batch_size=cfg.pc_batch_size,
+                    deadline=cfg.deadline,
+                )
+                if pc_nf_empty != 0:
+                    raise RuntimeError(f"phase4_specsearch: non-finite logits in PC ({pc_nf_empty})")
+                for m, ndb_m in p_ndb.items():
+                    arr = psc.get(("parent", m))
+                    if arr is not None and len(arr) > ndb_m:
+                        parent_pc_empty[m] = float(arr[ndb_m] - max(arr[:ndb_m]))
         out_empty = {m: list(sub_lists[m]) for m in sub_order}
-        p_seat, p_r1, p_r2, pw_r1, pw_r2 = _apply_parent_promotions(out_empty)
+        p_seat, p_r1, p_r2, pw_r1, pw_r2, pv_r1, pv_r2 = _apply_parent_promotions(
+            out_empty, parent_pc_empty if cfg.pc_weights is not None else None
+        )
         if p_seat:
             _write_submission(sub_order, out_empty, cfg.submission_out)
         else:
@@ -862,6 +1104,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "smoke_would_insert": 0,
             "parent_promoted_r1": p_r1,
             "parent_promoted_r2": p_r2,
+            "parent_vetoed_r1": pv_r1,
+            "parent_vetoed_r2": pv_r2,
             "smoke_parent_would_r1": pw_r1,
             "smoke_parent_would_r2": pw_r2,
             "ss_inserted_r1": 0,
@@ -878,8 +1122,19 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "nonfinite_fp": 0,
             "nonfinite_sf": 0,
             "nonfinite_crv2": 0,
+            "nonfinite_pc": pc_nf_empty,
             "seconds": round(time.perf_counter() - t_start, 2),
-            "stages": {},
+            "stages": {
+                "pc_guard": {
+                    "enabled": cfg.pc_weights is not None,
+                    "n_folds": pc_n_folds,
+                    "wall_s": pc_wall_e,
+                    "infer_s": pc_inf_e,
+                    "groups_scored": len(parent_pc_empty),
+                    "parent_scored": len(parent_pc_empty),
+                    "nonfinite": pc_nf_empty,
+                }
+            },
         }
         _atomic_write_text(
             json.dumps(status, indent=2) + "\n", cfg.out / "phase4_specsearch_status.json"
@@ -1283,6 +1538,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
     nonfinite_crv2 = 0
     cr_wall_s = 0.0
     cr_inf_s = 0.0
+    spec_map: dict[str, dict] = {}
     if joint_groups:
         needed_mids = sorted({g["mid"] for g in joint_groups})
         spec_map = molecule_spectra(cfg.test, molecules=needed_mids)
@@ -1298,6 +1554,84 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "nonfinite": nonfinite_crv2,
     }
 
+    pc_scores: dict[tuple, list[float]] = {}
+    parent_pc_rel: dict[str, float] = {}
+    nonfinite_pc = 0
+    pc_wall_s = 0.0
+    pc_inf_s = 0.0
+    if cfg.pc_weights is not None:
+        _check_deadline(cfg.deadline, "pointwise_cleavage")
+        parent_prom_mids = [
+            m
+            for m, pm in parent_fired_meta.items()
+            if _parent_target_seat(pm) in (1, 2)
+        ]
+        extra_mids = sorted(
+            (set(parent_both_scored.keys()) | set(parent_prom_mids)) - set(spec_map.keys())
+        )
+        if extra_mids:
+            spec_map.update(molecule_spectra(cfg.test, molecules=extra_mids))
+        pc_tasks: list[tuple[tuple, list, dict]] = []
+        for g in joint_groups:
+            mid = g["mid"]
+            if (mid, g["group_id"]) not in cr_scores or mid not in spec_map:
+                continue
+            pc_tasks.append((("ss", mid, g["group_id"]), g["cleavages"], spec_map[mid]))
+        pc_clv_cache: dict[str, object] = {}
+        pb_ndb: dict[str, int] = {}
+        for mid, rec in parent_both_scored.items():
+            if mid not in spec_map:
+                continue
+            built = _build_pc_single_group(rec["smiles"], sub_lists[mid], pc_clv_cache, exclude_cand=False)
+            if built is not None:
+                clvs_m, ndb_m = built
+                pc_tasks.append((("pb", mid), clvs_m, spec_map[mid]))
+                pb_ndb[mid] = ndb_m
+        pm_ndb: dict[str, int] = {}
+        for mid in parent_prom_mids:
+            if mid not in spec_map:
+                continue
+            built = _build_pc_single_group(
+                parent_fired_meta[mid]["smiles"], sub_lists.get(mid, []), pc_clv_cache, exclude_cand=True
+            )
+            if built is not None:
+                clvs_m, ndb_m = built
+                pc_tasks.append((("parent", mid), clvs_m, spec_map[mid]))
+                pm_ndb[mid] = ndb_m
+        if pc_tasks:
+            pc_scores, nonfinite_pc, pc_wall_s, pc_inf_s, pc_n_folds = _score_tasks_pc(
+                pc_tasks,
+                cfg.pc_weights,
+                cfg.crv2_dir / "config" / "baseline.yaml",
+                device,
+                expected_sha=cfg.pc_expected_sha,
+                batch_size=cfg.pc_batch_size,
+                deadline=cfg.deadline,
+            )
+        if nonfinite_pc != 0:
+            raise RuntimeError(f"phase4_specsearch: non-finite logits in PC ({nonfinite_pc})")
+        for mid, ndb_m in pb_ndb.items():
+            arr = pc_scores.get(("pb", mid))
+            if arr is not None and len(arr) > ndb_m:
+                db_b = float(max(arr[:ndb_m]))
+                cv = float(arr[ndb_m])
+                parent_both_scored[mid]["pc_val"] = cv
+                parent_both_scored[mid]["db_best_pc"] = db_b
+                parent_both_scored[mid]["pc_rel"] = cv - db_b
+        for mid, ndb_m in pm_ndb.items():
+            arr = pc_scores.get(("parent", mid))
+            if arr is not None and len(arr) > ndb_m:
+                parent_pc_rel[mid] = float(arr[ndb_m] - max(arr[:ndb_m]))
+    stages["pc_guard"] = {
+        "enabled": cfg.pc_weights is not None,
+        "n_folds": pc_n_folds,
+        "wall_s": pc_wall_s,
+        "infer_s": pc_inf_s,
+        "groups_scored": len(pc_scores),
+        "parent_scored": len(parent_pc_rel),
+        "nonfinite": nonfinite_pc,
+    }
+
     by_mid: dict[str, list[dict]] = {}
     for g in joint_groups:
         sc = cr_scores.get((g["mid"], g["group_id"]))
@@ -1305,6 +1639,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             continue
         n_db = int(g["n_db"])
         db_best = float(max(sc[:n_db]))
+        pc_sc = pc_scores.get(("ss", g["mid"], g["group_id"]))
+        pc_db_best = float(max(pc_sc[:n_db])) if (pc_sc is not None and n_db > 0 and len(pc_sc) >= n_db) else None
         for off, meta in enumerate(g["ss_meta"]):
             cr_val = float(sc[n_db + off])
             rec = dict(meta)
@@ -1312,11 +1648,24 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             rec["cr_val"] = cr_val
             rec["db_best_cr"] = db_best
             rec["rel_margin"] = cr_val - db_best
+            if pc_sc is not None and pc_db_best is not None and (n_db + off) < len(pc_sc):
+                pc_v = float(pc_sc[n_db + off])
+                rec["pc_val"] = pc_v
+                rec["db_best_pc"] = pc_db_best
+                rec["pc_rel"] = pc_v - pc_db_best
             by_mid.setdefault(g["mid"], []).append(rec)
 
     out_lists = {m: list(sub_lists[m]) for m in sub_order}
-    parent_promoted_seat, parent_promoted_r1, parent_promoted_r2, smoke_parent_would_r1, smoke_parent_would_r2 = (
-        _apply_parent_promotions(out_lists)
+    (
+        parent_promoted_seat,
+        parent_promoted_r1,
+        parent_promoted_r2,
+        smoke_parent_would_r1,
+        smoke_parent_would_r2,
+        parent_vetoed_r1,
+        parent_vetoed_r2,
+    ) = _apply_parent_promotions(
+        out_lists, parent_pc_rel if cfg.pc_weights is not None else None
     )
     inserted_smiles: dict[str, str] = {}
     inserted_pos: dict[str, int] = {}
@@ -1349,9 +1698,19 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             centroid_cr_rel_tau=cfg.centroid_cr_rel_tau,
             base_smis=sub_lists[mid],
             key_cache=pick_key_cache,
+            pc_rank_w=cfg.pc_rank_w if cfg.pc_weights is not None else 0.0,
+            pc_rel_min=cfg.pc_rel_min if cfg.pc_weights is not None else None,
         )
         if pick is None and mid in parent_both_scored:
-            pick = dict(parent_both_scored[mid])
+            pb_cand = parent_both_scored[mid]
+            pb_pcr = pb_cand.get("pc_rel")
+            pb_pc_ok = (
+                cfg.pc_weights is None
+                or cfg.pc_rel_min is None
+                or (pb_pcr is not None and math.isfinite(float(pb_pcr)) and float(pb_pcr) >= cfg.pc_rel_min)
+            )
+            if pb_pc_ok:
+                pick = dict(pb_cand)
         best_any = None
         if pick is None and rows_m:
             for cand in sorted(rows_m, key=lambda r: -float(r["rel_margin"])):
@@ -1424,6 +1783,9 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
                 "best_cr5": round(float(show["cr_val"]), 4) if show else "",
                 "db_best_cr5": round(float(show["db_best_cr"]), 4) if show else "",
                 "best_rel_margin": round(float(show["rel_margin"]), 4) if show else "",
+                "best_pc": round(float(show["pc_val"]), 4) if (show and show.get("pc_val") is not None) else "",
+                "db_best_pc": round(float(show["db_best_pc"]), 4) if (show and show.get("db_best_pc") is not None) else "",
+                "best_pc_rel": round(float(show["pc_rel"]), 4) if (show and show.get("pc_rel") is not None) else "",
                 "would_insert": int(would_insert),
                 "applied_live": int(applied_live),
                 "insert_seat": seat,
@@ -1516,6 +1878,8 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "smoke_would_insert": smoke_would_insert,
         "parent_promoted_r1": parent_promoted_r1,
         "parent_promoted_r2": parent_promoted_r2,
+        "parent_vetoed_r1": parent_vetoed_r1,
+        "parent_vetoed_r2": parent_vetoed_r2,
         "smoke_parent_would_r1": smoke_parent_would_r1,
         "smoke_parent_would_r2": smoke_parent_would_r2,
         "ss_inserted_r1": ss_inserted_r1,
@@ -1532,6 +1896,7 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
         "nonfinite_fp": nonfinite_fp,
         "nonfinite_sf": nonfinite_sf + pb_nonfinite_sf,
         "nonfinite_crv2": nonfinite_crv2,
+        "nonfinite_pc": nonfinite_pc,
         "config": {
             "lib_tau": cfg.lib_tau,
             "s98_max_seeds": cfg.s98_max_seeds,
@@ -1559,6 +1924,9 @@ def run_phase4_specsearch(cfg: Phase4SpecSearchCLI) -> dict:
             "parent_r1_tau": cfg.parent_r1_tau,
             "parent_r1_cr5_min": cfg.parent_r1_cr5_min,
             "parent_r2_tau": cfg.parent_r2_tau,
+            "pc_enabled": cfg.pc_weights is not None,
+            "pc_rank_w": cfg.pc_rank_w,
+            "pc_rel_min": cfg.pc_rel_min,
         },
         "seconds": round(time.perf_counter() - t_start, 2),
         "stages": stages,

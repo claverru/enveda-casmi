@@ -9,6 +9,7 @@ import torch
 from rdkit import Chem
 
 from enveda_casmi.chemistry import (
+    ELEMENT_IDS,
     canonical_molecule,
     formula_counts,
     molecule_from_graph,
@@ -56,14 +57,19 @@ class Generation:
 
 
 def describe(
-    smiles: str, fingerprint: FingerprintConfig, need_fingerprints: bool = True
-) -> tuple[str, np.ndarray | None] | None:
+    smiles: str, fingerprint: FingerprintConfig, packed_descriptors: bool = False
+) -> tuple | None:
     canonical = canonical_molecule(smiles)
     key = None if canonical is None else molecule_key(canonical)
     if key is None:
         return None
-    if not need_fingerprints:
-        return key, None
+    if packed_descriptors:
+        if not all(atom.GetSymbol() in ELEMENT_IDS for atom in canonical.GetAtoms()):
+            return None
+        return key, (
+            packed_fingerprint(canonical, fingerprint),
+            formula_counts(canonical),
+        )
     bits = np.unpackbits(packed_fingerprint(canonical, fingerprint))
     return key, bits[: fingerprint.bits].astype(np.float32)
 
@@ -161,12 +167,12 @@ class GraphReader:
         self,
         collectors: list[Collector],
         fingerprint: FingerprintConfig,
-        need_fingerprints: bool = True,
+        packed_descriptors: bool = False,
         workers: int | None = None,
     ):
         self.collectors = collectors
         self.describer = partial(
-            describe, fingerprint=fingerprint, need_fingerprints=need_fingerprints
+            describe, fingerprint=fingerprint, packed_descriptors=packed_descriptors
         )
         self.pool = graph_pool(workers)
         self.graphs = []
