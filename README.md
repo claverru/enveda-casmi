@@ -34,7 +34,6 @@ Shared Python code lives in `src/enveda_casmi/` (`data/`, `modeling/`, `mist/`, 
 ## Navigation
 
 - [Documentation index](docs/INDEX.md): evidence, procedures, and decisions.
-- [Team merge](docs/merge/INDEX.md): teammate solution audits ([CentralyDS](docs/merge/teammate-centralyds.md), [BarryZhou](docs/merge/teammate-barryzhou.md)), leak-free merge validation ([team-merge.md](docs/merge/team-merge.md)), and merge slot proposals ([merge-proposal.md](docs/merge/merge-proposal.md)).
 - [Submissions log](docs/validation/submissions.yaml): submission history and notes.
 - [Data & Kaggle dataset registry](docs/data/registry.md): local caches, Kaggle dataset slugs, and provenance.
 - [Competition facts](docs/metadata/competition.md): rules, data, metric, and limits.

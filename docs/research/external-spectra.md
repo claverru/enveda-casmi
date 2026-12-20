@@ -213,18 +213,6 @@ and vendor libraries (commercial); LSM-MS2 (not released); MassIVE-KB (peptides)
 2.23 GB (est. 1.0M spectra, export 2026-03-29) against our 220,849 `gnps` spectra; most of the gap is MSnLib,
 MassBank, MoNA and RIKEN duplicates and the Multiplex library.
 
-## Additional external spectra notes
-
-Two public Kaggle datasets by other teams, read as data only: `<removed>` (a 100-molecule mock hidden
-set) and `<removed>` (out-of-fold lists for 7,951 training questions). All
-findings are in [External dataset note](<removed>).
-
-- **Neither is a validation set we can use as shipped:** we trained on 88 of the 100 mock molecules and on every list
-  question ([detail](<removed>#we-trained-on-88-of-the-100)).
-- **Two timsTOF sources not surveyed above** come out of the mock set: MassIVE `MSV000101494` (MetaSci standards on a
-  timsTOF Pro 2) and Zenodo `20772997` (six Enveda labdane spectra, CC BY 4.0)
-  ([detail](<removed>#the-two-outside-sources)). Size and licence of the first are unchecked.
-
 ## Unlabelled corpora
 
 | Source | Size | Polarity and instruments | Licence | Use for us |

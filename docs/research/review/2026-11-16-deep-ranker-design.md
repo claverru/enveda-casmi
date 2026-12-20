@@ -5,8 +5,7 @@ same-formula union (steps 3-6 of the inference). Candidate retrieval (step 2: de
 spectral ≤ 25, union ≤ 150 within 10 ppm) stays. Refined the same day with the decisions on the candidate side,
 neighbours, priors, query context, frozen towers and training scale. Nothing run, trained or submitted. Tags:
 **[local]** our docs, **[est.]** estimate, **[lit.]** literature, **[second-hand]** a claim not checked. No
-gradient-boosted trees, by decision. 
-(private).
+gradient-boosted trees, by decision.
 
 ## Verdict
 
