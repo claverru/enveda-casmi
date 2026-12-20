@@ -40,6 +40,7 @@ Workspace for the [Enveda CASMI 2026 competition on Kaggle](https://www.kaggle.c
 - The user launches training, detached from agent sessions.
 - Check GPU usage before launching anything in GPU.
 - Before running any expected long process (training, probe, simulation, cache build, etc.), profile and accelerate it first.
+- Do not launch or leave running GPU jobs with low GPU utilization. Before any long GPU run, profile `nvidia-smi` utilization/power and per-phase wall time, eliminate CPU starvation, small batches, redundant work, and hidden GPU-CPU syncs, and saturate GPU compute/VRAM while keeping results exact or equivalent.
 - Always give an ETA when running anything.
 - Before proposing experiments or changes, check [docs/validation/submissions.yaml](docs/validation/submissions.yaml), [docs/backlog/closed-ideas.md](docs/backlog/closed-ideas.md), [docs/ongoing/](docs/ongoing/INDEX.md) and the latest runs in `outputs/`, and answer with the top 1-3 focused, highest-impact options.
 - Never add a component that overlaps one already in the model; replace it, or find one idea that does both jobs.
